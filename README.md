@@ -1,64 +1,79 @@
-# Terraform Provider Scaffolding (Terraform Plugin Framework)
+# Terraform Provider for Kloudfuse
 
-_This template repository is built on the [Terraform Plugin Framework](https://github.com/hashicorp/terraform-plugin-framework). The template repository built on the [Terraform Plugin SDK](https://github.com/hashicorp/terraform-plugin-sdk) can be found at [terraform-provider-scaffolding](https://github.com/hashicorp/terraform-provider-scaffolding). See [Which SDK Should I Use?](https://developer.hashicorp.com/terraform/plugin/framework-benefits) in the Terraform documentation for additional information._
+Manages configuration inside a running Kloudfuse install (access, dashboards, and more over time) through Kloudfuse APIs. Installing and upgrading Kloudfuse itself stays with Helm.
 
-This repository is a *template* for a [Terraform](https://www.terraform.io) provider. It is intended as a starting point for creating Terraform providers, containing:
+Status: early development. The first release targets access (teams, users, service accounts, policies) and dashboards and folders.
 
-- A resource and a data source (`internal/provider/`),
-- Examples (`examples/`) and generated documentation (`docs/`),
-- Miscellaneous meta files.
+## Using the provider
 
-These files contain boilerplate code that you will need to edit to create your own Terraform provider. Tutorials for creating Terraform providers can be found on the [HashiCorp Developer](https://developer.hashicorp.com/terraform/tutorials/providers-plugin-framework) platform. _Terraform Plugin Framework specific guides are titled accordingly._
+```hcl
+terraform {
+  required_providers {
+    kloudfuse = {
+      source = "kloudfuse/kloudfuse"
+    }
+  }
+}
 
-Please see the [GitHub template repository documentation](https://help.github.com/en/github/creating-cloning-and-archiving-repositories/creating-a-repository-from-a-template) for how to create a new repository from this template on GitHub.
+provider "kloudfuse" {
+  url   = "https://kfuse.example.com" # or KLOUDFUSE_URL
+  token = var.kloudfuse_token         # or KLOUDFUSE_TOKEN
+}
 
-Once you've written your provider, you'll want to [publish it on the Terraform Registry](https://developer.hashicorp.com/terraform/registry/providers/publishing) so that others can use it.
+data "kloudfuse_folder" "sre" {
+  title = "SRE"
+}
+```
+
+The provider sends the token as `Authorization: Bearer <token>` to the install's URL. Requests for dashboards and folders go to `/grafana/api/...`, which user-mgmt-service proxies.
 
 ## Requirements
 
-- [Terraform](https://developer.hashicorp.com/terraform/downloads) >= 1.0
-- [Go](https://golang.org/doc/install) >= 1.24
+- [Go](https://go.dev/doc/install) (version in `go.mod`)
+- [Terraform](https://developer.hashicorp.com/terraform/downloads) 1.5 or later (the unit tests drive the real CLI)
 
-## Building the Provider
-
-1. Clone the repository
-1. Enter the repository directory
-1. Build the provider using the Go `install` command:
+## Development
 
 ```shell
-go install
+make build       # go build
+make test        # unit tests: no Kloudfuse install needed, uses a fake HTTP server
+make testacc     # acceptance tests against a real install (see below)
+make lint        # golangci-lint
+make generate    # format examples and regenerate docs/
 ```
 
-## Adding Dependencies
+### Running a local build with Terraform
 
-This provider uses [Go modules](https://github.com/golang/go/wiki/Modules).
-Please see the Go documentation for the most up to date information about using Go modules.
+Point Terraform at your local binary with a dev override in `~/.terraformrc`:
 
-To add a new dependency `github.com/author/dependency` to your Terraform provider:
-
-```shell
-go get github.com/author/dependency
-go mod tidy
+```hcl
+provider_installation {
+  dev_overrides {
+    "kloudfuse/kloudfuse" = "/Users/<you>/go/bin"
+  }
+  direct {}
+}
 ```
 
-Then commit the changes to `go.mod` and `go.sum`.
+Then `make install` and run `terraform plan` in any directory that uses the provider (skip `terraform init`).
 
-## Using the Provider
+### Acceptance tests
 
-Fill this in for each provider
-
-## Developing the Provider
-
-If you wish to work on the provider, you'll first need [Go](http://www.golang.org) installed on your machine (see [Requirements](#requirements) above).
-
-To compile the provider, run `go install`. This will build the provider and put the provider binary in the `$GOPATH/bin` directory.
-
-To generate or update documentation, run `make generate`.
-
-In order to run the full suite of Acceptance tests, run `make testacc`.
-
-*Note:* Acceptance tests create real resources, and often cost money to run.
+Acceptance tests create and read real objects, so point them at a test install:
 
 ```shell
+export KLOUDFUSE_URL=https://<test-install>
+export KLOUDFUSE_TOKEN=<token>
+export KLOUDFUSE_TEST_FOLDER_TITLE=<a folder with a unique title>
 make testacc
 ```
+
+### Layout
+
+- `internal/client`: HTTP client (bearer auth, retries on 429/502/503/504, API error mapping) and one file of calls per API area.
+- `internal/provider`: provider, resources and data sources, one file each, with tests next to them.
+- `examples/`: used for docs; `docs/` is generated by `make generate`.
+
+## Releases
+
+Releases are built by GoReleaser from `v*` tags. The release workflow and signing are not set up yet; how the provider is distributed (public Terraform Registry or private) is still being decided.

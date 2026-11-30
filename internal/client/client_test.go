@@ -1,0 +1,175 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func newTestClient(t *testing.T, srv *httptest.Server, retries int) *Client {
+	t.Helper()
+	c, err := New(Config{
+		URL:        srv.URL,
+		Token:      "secret",
+		UserAgent:  "terraform-provider-kloudfuse/test",
+		MaxRetries: retries,
+		HTTPClient: srv.Client(),
+		minBackoff: time.Millisecond,
+		maxBackoff: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestNewValidatesURL(t *testing.T) {
+	for _, bad := range []string{"", "  ", "ftp://x", "kfuse.example.com", "https://"} {
+		if _, err := New(Config{URL: bad}); err == nil {
+			t.Errorf("New(%q) succeeded, want error", bad)
+		}
+	}
+	if _, err := New(Config{URL: "https://kfuse.example.com/"}); err != nil {
+		t.Errorf("valid url: %v", err)
+	}
+}
+
+func TestGetSendsAuthAndDecodes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer secret" {
+			t.Errorf("Authorization = %q", got)
+		}
+		if got := r.Header.Get("User-Agent"); got != "terraform-provider-kloudfuse/test" {
+			t.Errorf("User-Agent = %q", got)
+		}
+		if r.URL.Path != "/grafana/api/search" || r.URL.Query().Get("type") != "dash-folder" || r.URL.Query().Get("query") != "Ops" {
+			t.Errorf("unexpected request %s", r.URL.String())
+		}
+		_ = json.NewEncoder(w).Encode([]SearchHit{{UID: "abc", Title: "Ops", Type: "dash-folder"}})
+	}))
+	defer srv.Close()
+
+	hits, err := newTestClient(t, srv, -1).SearchFolders(context.Background(), "Ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].UID != "abc" {
+		t.Fatalf("hits = %+v", hits)
+	}
+}
+
+func TestBaseURLPathIsKept(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/prefix/grafana/api/search" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+
+	c, err := New(Config{URL: srv.URL + "/prefix/", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SearchFolders(context.Background(), "x"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAPIErrorMapping(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"folder not found"}`))
+	}))
+	defer srv.Close()
+
+	err := newTestClient(t, srv, -1).Get(context.Background(), "/grafana/api/folders/x", nil, nil)
+	if !IsNotFound(err) {
+		t.Fatalf("IsNotFound(%v) = false", err)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Body != "folder not found" {
+		t.Fatalf("err = %#v", err)
+	}
+	if IsConflict(err) {
+		t.Fatal("IsConflict on a 404")
+	}
+}
+
+func TestRetriesIdempotentOn503(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	var out struct{ OK bool }
+	if err := newTestClient(t, srv, 3).Get(context.Background(), "/x", nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.OK || calls.Load() != 3 {
+		t.Fatalf("ok=%v calls=%d", out.OK, calls.Load())
+	}
+}
+
+func TestPostNotRetriedOn503ButOn429(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	err := newTestClient(t, srv, 3).Post(context.Background(), "/x", map[string]string{"a": "b"}, nil)
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("err=%v calls=%d, want one attempt", err, calls.Load())
+	}
+
+	calls.Store(0)
+	srv429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("Content-Type = %q", r.Header.Get("Content-Type"))
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv429.Close()
+
+	if err := newTestClient(t, srv429, 3).Post(context.Background(), "/x", map[string]string{"a": "b"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
+}
+
+func TestRetriesGiveUp(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	err := newTestClient(t, srv, 2).Get(context.Background(), "/x", nil, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadGateway {
+		t.Fatalf("err = %v", err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("calls = %d, want 3 (1 + 2 retries)", calls.Load())
+	}
+}

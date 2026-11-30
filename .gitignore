@@ -33,3 +33,7 @@ website/vendor
 
 # Keep windows files with windows line endings
 *.winfile eol=crlf
+
+# Terraform working files from running examples by hand
+.terraform.lock.hcl
+*.tfstate.*
