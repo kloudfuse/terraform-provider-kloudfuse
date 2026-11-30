@@ -20,17 +20,24 @@ provider "kloudfuse" {
   token = var.kloudfuse_token         # or KLOUDFUSE_TOKEN
 }
 
+variable "kloudfuse_token" {
+  type      = string
+  sensitive = true
+}
+
 data "kloudfuse_folder" "sre" {
   title = "SRE"
 }
 ```
+
+To configure only through the environment, leave `url` and `token` out of the provider block.
 
 The provider sends the token as `Authorization: Bearer <token>` to the install's URL. Requests for dashboards and folders go to `/grafana/api/...`, which user-mgmt-service proxies.
 
 ## Requirements
 
 - [Go](https://go.dev/doc/install) (version in `go.mod`)
-- [Terraform](https://developer.hashicorp.com/terraform/downloads) 1.5 or later (the unit tests drive the real CLI)
+- [Terraform](https://developer.hashicorp.com/terraform/downloads) 1.5 or later (tested in CI on 1.5, 1.13 and 1.14; the unit tests drive the real CLI)
 
 ## Development
 
