@@ -137,22 +137,19 @@ func (r *ServiceAccountResource) Create(ctx context.Context, req resource.Create
 	}
 	name := plan.Name.ValueString()
 
-	existing, err := r.client.FindServiceAccount(ctx, name)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to check for an existing service account", err.Error())
-		return
-	}
-	if existing != nil {
-		addAlreadyExists(&resp.Diagnostics, "service account", name)
+	// UMS rejects names case-insensitively, so look for any spelling.
+	if r.reportExisting(ctx, name, &resp.Diagnostics) {
 		return
 	}
 
-	_, err = r.client.CreateServiceAccount(ctx, client.ServiceAccountRequest{
+	_, err := r.client.CreateServiceAccount(ctx, client.ServiceAccountRequest{
 		Name: name, Role: plan.Role.ValueString(), IsDisabled: plan.Disabled.ValueBool(),
 	})
 	if err != nil {
 		if isAlreadyExists(err) {
-			addAlreadyExists(&resp.Diagnostics, "service account", name)
+			if !r.reportExisting(ctx, name, &resp.Diagnostics) {
+				addAlreadyExists(&resp.Diagnostics, "service account", name)
+			}
 			return
 		}
 		resp.Diagnostics.AddError("Failed to create service account", err.Error())
@@ -267,6 +264,27 @@ func (r *ServiceAccountResource) Delete(ctx context.Context, req resource.Delete
 func (r *ServiceAccountResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+}
+
+// reportExisting adds an "already exists" error naming the stored spelling
+// if an account matches name ignoring case, and reports whether it did.
+func (r *ServiceAccountResource) reportExisting(ctx context.Context, name string, diags *diag.Diagnostics) bool {
+	existing, err := r.client.FindServiceAccountFold(ctx, name)
+	if err != nil {
+		diags.AddError("Failed to check for an existing service account", err.Error())
+		return true
+	}
+	if existing == nil {
+		return false
+	}
+	if existing.Name == name {
+		addAlreadyExists(diags, "service account", name)
+		return true
+	}
+	diags.AddAttributeError(path.Root("name"), "Service account already exists",
+		fmt.Sprintf("A service account named %q already exists, and names aren't case-sensitive. To manage it, set "+
+			"name = %q and import it with: terraform import <address> %q", existing.Name, existing.Name, existing.Name))
+	return true
 }
 
 // resolve returns the account named exactly name (nil if none), after

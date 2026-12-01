@@ -50,6 +50,8 @@ output "ci_token" {
 - `has_expired` (Boolean) Whether the token has expired. Terraform doesn't replace expired tokens on its own; taint the resource or change `name` to rotate.
 - `id` (String) `<service_account>/<name>`.
 - `key` (String, Sensitive) The token secret (`glsa_…`), used as `Authorization: Bearer <key>` and as the provider's `token`. Empty for imported tokens, since the key can't be read back.
+- `service_account_id` (Number) Grafana's id for the service account the token belongs to.
+- `token_id` (Number) Grafana's id for the token. If the token is replaced outside Terraform, the id changes and `key` is cleared, since the new token's key can't be read.
 
 ## Import
 

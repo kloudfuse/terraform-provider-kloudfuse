@@ -46,6 +46,8 @@ type ServiceAccountTokenResourceModel struct {
 	Key            types.String `tfsdk:"key"`
 	Expiration     types.String `tfsdk:"expiration"`
 	HasExpired     types.Bool   `tfsdk:"has_expired"`
+	TokenID        types.Int64  `tfsdk:"token_id"`
+	AccountID      types.Int64  `tfsdk:"service_account_id"`
 }
 
 func (r *ServiceAccountTokenResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -94,6 +96,17 @@ func (r *ServiceAccountTokenResource) Schema(ctx context.Context, req resource.S
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
+			"token_id": schema.Int64Attribute{
+				MarkdownDescription: "Grafana's id for the token. If the token is replaced outside Terraform, the id " +
+					"changes and `key` is cleared, since the new token's key can't be read.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+			},
+			"service_account_id": schema.Int64Attribute{
+				MarkdownDescription: "Grafana's id for the service account the token belongs to.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+			},
 			"has_expired": schema.BoolAttribute{
 				MarkdownDescription: "Whether the token has expired. Terraform doesn't replace expired tokens on its own; " +
 					"taint the resource or change `name` to rotate.",
@@ -124,7 +137,8 @@ func (r *ServiceAccountTokenResource) Create(ctx context.Context, req resource.C
 	}
 	saName, tokenName := plan.ServiceAccount.ValueString(), plan.Name.ValueString()
 
-	if !r.checkAccount(ctx, saName, &resp.Diagnostics) {
+	sa := r.checkAccount(ctx, saName, &resp.Diagnostics)
+	if sa == nil {
 		return
 	}
 	tokens, err := r.client.ListServiceAccountTokens(ctx, saName)
@@ -152,6 +166,8 @@ func (r *ServiceAccountTokenResource) Create(ctx context.Context, req resource.C
 	plan.Key = types.StringValue(created.Key)
 	plan.Expiration = types.StringValue("")
 	plan.HasExpired = types.BoolValue(false)
+	plan.TokenID = types.Int64Value(created.ID)
+	plan.AccountID = types.Int64Value(sa.LocalGrafanaID)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -213,10 +229,11 @@ func (r *ServiceAccountTokenResource) Delete(ctx context.Context, req resource.D
 }
 
 func (r *ServiceAccountTokenResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	sa, token, ok := strings.Cut(req.ID, "/")
-	if !ok || sa == "" || token == "" {
+	sa, token, _ := strings.Cut(req.ID, "/")
+	if strings.Count(req.ID, "/") != 1 || !validImportName(sa) || !validImportName(token) {
 		resp.Diagnostics.AddError("Invalid import ID",
-			fmt.Sprintf("Expected <service_account>/<token_name>, got %q.", req.ID))
+			fmt.Sprintf("Expected <service_account>/<token_name>, each non-empty, without \"/\" or surrounding "+
+				"whitespace, got %q.", req.ID))
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
@@ -225,24 +242,24 @@ func (r *ServiceAccountTokenResource) ImportState(ctx context.Context, req resou
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("key"), "")...)
 }
 
-// checkAccount verifies the account exists and that UMS resolves its name to
-// it. It adds an error and returns false otherwise.
-func (r *ServiceAccountTokenResource) checkAccount(ctx context.Context, saName string, diags *diag.Diagnostics) bool {
+// checkAccount returns the account if it exists and UMS resolves its name to
+// it; otherwise it adds an error and returns nil.
+func (r *ServiceAccountTokenResource) checkAccount(ctx context.Context, saName string, diags *diag.Diagnostics) *client.ServiceAccount {
 	sa, err := r.client.FindServiceAccount(ctx, saName)
 	if err != nil {
 		diags.AddError("Failed to look up service account", err.Error())
-		return false
+		return nil
 	}
 	if sa == nil {
 		diags.AddAttributeError(path.Root("service_account"), "Unknown service account",
 			fmt.Sprintf("No service account named %q.", saName))
-		return false
+		return nil
 	}
 	if err := r.client.CheckResolves(ctx, sa); err != nil {
 		diags.AddError("Unsafe service account name", err.Error())
-		return false
+		return nil
 	}
-	return true
+	return sa
 }
 
 // readInto refreshes expiration fields. found is false if the account or
@@ -280,7 +297,27 @@ func (r *ServiceAccountTokenResource) readInto(ctx context.Context, m *ServiceAc
 		if m.Key.IsNull() || m.Key.IsUnknown() {
 			m.Key = types.StringValue("")
 		}
+		// A different token or account under the same names means it was
+		// replaced outside Terraform: the key in state no longer works.
+		replaced := (knownInt(m.TokenID) && m.TokenID.ValueInt64() != t.ID) ||
+			(knownInt(m.AccountID) && m.AccountID.ValueInt64() != sa.LocalGrafanaID)
+		if replaced && m.Key.ValueString() != "" {
+			m.Key = types.StringValue("")
+			diags.AddWarning("Token replaced outside Terraform",
+				fmt.Sprintf("Token %q of service account %q was recreated outside Terraform, so the key in state no longer "+
+					"works and has been cleared. To get a usable key from Terraform, replace it: "+
+					"terraform apply -replace=<address>", tokenName, saName))
+		}
+		m.TokenID = types.Int64Value(t.ID)
+		m.AccountID = types.Int64Value(sa.LocalGrafanaID)
 		return true, true
 	}
 	return false, true
+}
+
+func knownInt(v types.Int64) bool { return !v.IsNull() && !v.IsUnknown() }
+
+// validImportName applies the schema's name rules to an import ID part.
+func validImportName(s string) bool {
+	return s != "" && len(s) <= 190 && strings.TrimSpace(s) == s
 }

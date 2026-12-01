@@ -428,3 +428,106 @@ func testAccTokenWorks(t *testing.T) resource.TestCheckFunc {
 		return nil
 	}
 }
+
+// A delete of "ci" succeeds but its response is lost. A retry would resolve
+// "ci" to "ci-deploy" (substring match) and delete it; the provider must not
+// retry. The next run sees "ci" is gone.
+func TestServiceAccountResource_LostDeleteResponseNotRetried(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addSA("ci-deploy")
+	sa := providerConfig(ums.URL()) + `
+resource "kloudfuse_service_account" "test" {
+  name = "ci"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: sa},
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.loseSADeleteResponses = 1 }) },
+				Config:      providerConfig(ums.URL()),
+				ExpectError: regexp.MustCompile(`Failed to delete service account`),
+			},
+			{
+				Config: providerConfig(ums.URL()),
+				Check: func(*terraform.State) error {
+					if _, ok := ums.sa("ci-deploy"); !ok {
+						return fmt.Errorf("ci-deploy was deleted by a retried request")
+					}
+					if _, ok := ums.sa("ci"); ok {
+						return fmt.Errorf("ci still exists")
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// An existing account differing only in case is reported with its stored
+// spelling, which is what an import needs.
+func TestServiceAccountResource_CaseOnlyConflict(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addSA("Taken")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_service_account" "test" {
+  name = "taken"
+}
+`,
+			ExpectError: regexp.MustCompile(`(?s)named\s+"Taken"\s+already\s+exists.*name\s+=\s+"Taken"`),
+		}},
+	})
+}
+
+// A token deleted and recreated outside Terraform under the same name gets a
+// new id; the stale key is cleared rather than presented as current.
+func TestServiceAccountTokenResource_ReplacedOutsideClearsKey(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := tokenCfg(ums.URL(), "")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestMatchResourceAttr(tokenAddr, "key", regexp.MustCompile(`^glsa_`)),
+					resource.TestCheckResourceAttrSet(tokenAddr, "token_id"),
+					resource.TestCheckResourceAttrSet(tokenAddr, "service_account_id"),
+				),
+			},
+			{
+				PreConfig: func() { ums.recreateToken("ci", "deploy") },
+				Config:    cfg,
+				Check:     resource.TestCheckResourceAttr(tokenAddr, "key", ""),
+			},
+		},
+	})
+}
+
+func TestServiceAccountTokenResource_ImportIDStrict(t *testing.T) {
+	for name, id := range map[string]string{
+		"extra slash":   "ci/deploy/extra",
+		"leading space": " ci/deploy",
+		"empty token":   "ci/",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{Config: tokenCfg(ums.URL(), "")},
+					{
+						ResourceName:  tokenAddr,
+						ImportState:   true,
+						ImportStateId: id,
+						ExpectError:   regexp.MustCompile(`Invalid import ID`),
+					},
+				},
+			})
+		})
+	}
+}

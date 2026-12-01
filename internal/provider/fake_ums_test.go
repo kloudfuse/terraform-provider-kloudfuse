@@ -54,6 +54,9 @@ type fakeUMS struct {
 	// claimAfterFirstGet: the first GET for this team name answers 404 and
 	// then creates the team, as if another apply claimed the name.
 	claimAfterFirstGet string
+	// loseSADeleteResponses makes the next n service-account deletes take
+	// effect but answer 503 (a lost response the client could retry).
+	loseSADeleteResponses int
 }
 
 type fakeTeam struct {
@@ -579,6 +582,11 @@ func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, s
 				break
 			}
 		}
+		if f.loseSADeleteResponses > 0 {
+			f.loseSADeleteResponses--
+			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = w.Write([]byte(`{"message":"Service account deleted"}`))
 	case len(seg) == 2 && seg[1] == "tokens" && r.Method == http.MethodGet:
 		out := struct {
@@ -703,4 +711,23 @@ func (f *fakeUMS) saMappings(name string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// recreateToken deletes and recreates a token under the same name (new id
+// and key), as if someone did it in the UI.
+func (f *fakeUMS) recreateToken(saName, tokenName string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, sa := range f.sas {
+		if sa.Name != saName {
+			continue
+		}
+		for _, t := range sa.tokens {
+			if t.Name == tokenName {
+				f.nextID++
+				t.ID, t.key = f.nextID, fmt.Sprintf("glsa_recreated%d", f.nextID)
+				return
+			}
+		}
+	}
 }

@@ -4,13 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
 // Service accounts and their tokens, reached at /rbac/service-accounts.
 // See user-mgmt-service api/service-accounts.yaml and
 // pkg/handlers/service_account_handler.go.
+//
+// Writes through by-name endpoints are never retried automatically: if a
+// DELETE of "ci" succeeds but its response is lost, a retry could resolve to
+// another account. The remaining window between CheckResolves and a write
+// can only be closed by UMS addressing accounts by id.
 //
 // UMS resolves every by-name endpoint (GET/PUT/DELETE /service-accounts/{name}
 // and /tokens) through Grafana's substring search, taking the first hit
@@ -82,6 +89,21 @@ func (c *Client) ListServiceAccounts(ctx context.Context) ([]ServiceAccount, err
 	return out.ServiceAccounts, nil
 }
 
+// FindServiceAccountFold returns the account whose name matches name ignoring
+// case (UMS rejects names case-insensitively), or nil.
+func (c *Client) FindServiceAccountFold(ctx context.Context, name string) (*ServiceAccount, error) {
+	all, err := c.ListServiceAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if strings.EqualFold(all[i].Name, name) {
+			return &all[i], nil
+		}
+	}
+	return nil, nil
+}
+
 // FindServiceAccount returns the account named exactly name, or nil if there
 // is none. It errors if several accounts share the name (possible through
 // renames, see bugzilla#1831).
@@ -134,7 +156,7 @@ func (c *Client) CreateServiceAccount(ctx context.Context, req ServiceAccountReq
 // CheckResolves first.
 func (c *Client) UpdateServiceAccount(ctx context.Context, name string, req ServiceAccountRequest) (*ServiceAccount, error) {
 	var out ServiceAccount
-	if err := c.Put(ctx, serviceAccountPath(name), req, &out); err != nil {
+	if err := c.DoOnce(ctx, http.MethodPut, serviceAccountPath(name), nil, req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -142,7 +164,7 @@ func (c *Client) UpdateServiceAccount(ctx context.Context, name string, req Serv
 
 // DeleteServiceAccount deletes the named account. Call CheckResolves first.
 func (c *Client) DeleteServiceAccount(ctx context.Context, name string) error {
-	return c.Delete(ctx, serviceAccountPath(name))
+	return c.DoOnce(ctx, http.MethodDelete, serviceAccountPath(name), nil, nil, nil)
 }
 
 // ListServiceAccountTokens lists the account's tokens. Call CheckResolves
@@ -165,7 +187,7 @@ func (c *Client) CreateServiceAccountToken(ctx context.Context, saName, tokenNam
 		SecondsToLive int64  `json:"secondsToLive,omitempty"`
 	}{tokenName, secondsToLive}
 	var out CreatedServiceAccountToken
-	if err := c.Post(ctx, serviceAccountPath(saName)+"/tokens", body, &out); err != nil {
+	if err := c.DoOnce(ctx, http.MethodPost, serviceAccountPath(saName)+"/tokens", nil, body, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -173,5 +195,5 @@ func (c *Client) CreateServiceAccountToken(ctx context.Context, saName, tokenNam
 
 // DeleteServiceAccountToken deletes a token. Call CheckResolves first.
 func (c *Client) DeleteServiceAccountToken(ctx context.Context, saName, tokenName string) error {
-	return c.Delete(ctx, serviceAccountPath(saName)+"/tokens/"+url.PathEscape(tokenName))
+	return c.DoOnce(ctx, http.MethodDelete, serviceAccountPath(saName)+"/tokens/"+url.PathEscape(tokenName), nil, nil, nil)
 }
