@@ -23,6 +23,7 @@ provider "kloudfuse" {
 variable "kloudfuse_token" {
   type      = string
   sensitive = true
+  default   = null # unset: the provider falls back to KLOUDFUSE_TOKEN
 }
 
 data "kloudfuse_folder" "sre" {
@@ -30,7 +31,7 @@ data "kloudfuse_folder" "sre" {
 }
 ```
 
-To configure only through the environment, leave `url` and `token` out of the provider block.
+Arguments left unset (or null) fall back to the environment, so with only `KLOUDFUSE_URL` and `KLOUDFUSE_TOKEN` exported this example works as is, or you can leave `url` and `token` out of the provider block entirely.
 
 The provider sends the token as `Authorization: Bearer <token>` to the install's URL. Requests for dashboards and folders go to `/grafana/api/...`, which user-mgmt-service proxies.
 

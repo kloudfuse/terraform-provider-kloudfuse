@@ -30,6 +30,7 @@ provider "kloudfuse" {
 variable "kloudfuse_token" {
   type      = string
   sensitive = true
+  default   = null # unset: the provider falls back to KLOUDFUSE_TOKEN
 }
 ```
 

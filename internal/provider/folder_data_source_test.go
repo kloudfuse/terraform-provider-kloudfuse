@@ -158,3 +158,32 @@ data "kloudfuse_folder" "x" {
 		}},
 	})
 }
+
+// A null token (for example an unset variable with default = null) falls
+// back to KLOUDFUSE_TOKEN, as the README example relies on.
+func TestProvider_NullTokenFallsBackToEnv(t *testing.T) {
+	srv := fakeServer(t, folderRoutes(t))
+	t.Setenv(envToken, "test-token")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: `
+variable "kloudfuse_token" {
+  type      = string
+  sensitive = true
+  default   = null
+}
+
+provider "kloudfuse" {
+  url   = "` + srv.URL + `"
+  token = var.kloudfuse_token
+}
+
+data "kloudfuse_folder" "sre" {
+  title = "SRE"
+}
+`,
+			Check: resource.TestCheckResourceAttr("data.kloudfuse_folder.sre", "uid", "sre"),
+		}},
+	})
+}
