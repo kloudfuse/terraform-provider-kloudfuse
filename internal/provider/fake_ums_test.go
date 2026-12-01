@@ -62,6 +62,7 @@ type fakeUMS struct {
 	dashboards               map[string]*fakeDashboard
 	grafanaIDs               int64
 	loseFolderCreateResponse bool // create the folder, then answer 502
+	failFolderCreate502      bool // answer 502 without creating
 
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
@@ -1239,6 +1240,10 @@ func (f *fakeUMS) serveFolders(w http.ResponseWriter, r *http.Request, seg []str
 		var raw map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&raw)
 		req.UID, req.Title, req.ParentUID = raw["uid"], raw["title"], raw["parentUid"]
+		if f.failFolderCreate502 {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
 		if f.titleTaken(req.Title, req.ParentUID, "") {
 			http.Error(w, "Folder with this title already exists", http.StatusConflict)
 			return

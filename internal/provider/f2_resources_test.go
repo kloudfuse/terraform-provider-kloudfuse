@@ -175,6 +175,8 @@ func TestFolderResource_ExistingFolderNotAdopted(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.set(func(f *fakeUMS) {
 		f.folders["pre"] = &client.Folder{UID: "pre", ID: 900, Title: "Pre", URL: "/grafana/dashboards/f/pre", Version: 1}
+		// A failure that looks like a lost response must still not adopt it.
+		f.failFolderCreate502 = true
 	})
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
@@ -185,12 +187,31 @@ resource "kloudfuse_folder" "test" {
   title = "Pre"
 }
 `,
-			ExpectError: regexp.MustCompile(`Failed to create folder`),
+			ExpectError: regexp.MustCompile(`(?s)Folder already exists.*terraform import`),
 		}},
 	})
 	if ums.folder("pre") == nil {
 		t.Error("pre-existing folder deleted")
 	}
+}
+
+// Same with a configured uid.
+func TestFolderResource_LostCreateResponseAdopted_ConfiguredUID(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.loseFolderCreateResponse = true
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "test" {
+  uid   = "fixed"
+  title = "Adopted"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: resource.TestCheckResourceAttr(folderAddr, "uid", "fixed")},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
 }
 
 // Moving and renaming at once where only one order works.

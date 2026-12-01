@@ -133,17 +133,28 @@ func (r *FolderResource) Create(ctx context.Context, req resource.CreateRequest,
 	if !plan.UID.IsUnknown() && !plan.UID.IsNull() {
 		uid = plan.UID.ValueString()
 	}
-	generated := uid == ""
-	if generated {
+	if uid == "" {
 		uid = newFolderUID()
+	} else {
+		// A configured uid may already exist; that's an import, not a
+		// create. Checking first means any folder found after an ambiguous
+		// failure below was created by this call.
+		if _, err := r.client.GetFolder(ctx, uid); err == nil {
+			resp.Diagnostics.AddAttributeError(path.Root("uid"), "Folder already exists",
+				fmt.Sprintf("A folder with uid %q already exists. To manage it with Terraform, import it: "+
+					"terraform import <address> %s", uid, uid))
+			return
+		} else if !client.IsNotFound(err) {
+			resp.Diagnostics.AddError("Failed to create folder", err.Error())
+			return
+		}
 	}
 	f, err := r.client.CreateFolder(ctx, uid, plan.Title.ValueString(), plan.ParentFolderUID.ValueString())
 	if err != nil {
 		// Adopt only when the response may have been lost (transport error
-		// or 5xx) and the uid is one this create picked, so it can't be a
-		// folder that existed before. Anything else (e.g. a conflict with
-		// an existing folder) is an error: existing folders are imported.
-		if !generated || !ambiguousFailure(err) {
+		// or 5xx); the uid didn't exist before this call (generated, or
+		// checked above). Anything else is an error.
+		if !ambiguousFailure(err) {
 			resp.Diagnostics.AddError("Failed to create folder", folderError(err, plan.Title.ValueString()))
 			return
 		}
