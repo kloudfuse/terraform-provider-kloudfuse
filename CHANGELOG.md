@@ -13,5 +13,8 @@ FEATURES:
 * **New resource:** `kloudfuse_user`: name, role and policies. Can be declared before the user's first sign-in (policies apply at sign-in; name and role on the next apply).
 * **New guide:** "Users, teams, roles and policies".
 * **New data source:** `kloudfuse_capabilities`.
+* **New resource:** `kloudfuse_folder` (nested folders, move, rename).
+* **New resource:** `kloudfuse_dashboard`: any Grafana dashboard JSON as is, including Kloudfuse panels; Grafana's own changes on save never show as drift.
+* **New resource:** `kloudfuse_folder_permission`: grants by team name, user email or role.
 * Every run checks that the install supports the provider (capabilities query and edit lock) and stops otherwise; each resource is checked for availability before it's planned (destroy always allowed).
 * Writes send `X-Kloudfuse-Managed-By: terraform` so user-mgmt-service can mark objects as Terraform-managed.

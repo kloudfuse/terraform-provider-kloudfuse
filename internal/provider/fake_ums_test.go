@@ -55,6 +55,13 @@ type fakeUMS struct {
 	lockMissing      bool              // no /rbac/managed-objects endpoint
 	capsRequestCount int
 
+	// Grafana (through the UMS proxy).
+	folders         map[string]*client.Folder
+	folderKFObjects map[string]bool // folder uid -> holds Kloudfuse objects (delete refused)
+	folderPerms     map[string][]client.FolderPermissionItem
+	dashboards      map[string]*fakeDashboard
+	grafanaIDs      int64
+
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
 	// failGets makes the next n policy GETs return 500 (not retried).
@@ -82,6 +89,7 @@ type fakeUMS struct {
 type fakeTeam struct {
 	email   string
 	members map[string]client.TeamMember // lower(email) -> member
+	id      int64                        // Grafana team id
 }
 
 type mappingKey struct{ policy, entityType, entityName string }
@@ -99,13 +107,17 @@ type fakeToken struct {
 func newFakeUMS(t *testing.T) *fakeUMS {
 	t.Helper()
 	f := &fakeUMS{
-		t:        t,
-		policies: map[string]client.Policy{},
-		teams:    map[string]*fakeTeam{},
-		users:    map[string]string{},
-		userInfo: map[string]*client.User{},
-		mappings: map[mappingKey]bool{},
-		qp:       map[string]client.QuerySlots{},
+		t:               t,
+		policies:        map[string]client.Policy{},
+		teams:           map[string]*fakeTeam{},
+		users:           map[string]string{},
+		userInfo:        map[string]*client.User{},
+		mappings:        map[mappingKey]bool{},
+		qp:              map[string]client.QuerySlots{},
+		folders:         map[string]*client.Folder{},
+		folderKFObjects: map[string]bool{},
+		folderPerms:     map[string][]client.FolderPermissionItem{},
+		dashboards:      map[string]*fakeDashboard{},
 		classDefaults: client.QuerySlots{
 			client.QueryClassInteractive: {"*": qslot("medium", 60000)},
 			client.QueryClassMachine:     {"*": qslot("low", 120000)},
@@ -153,6 +165,10 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"managed_objects":[],"total":0}`))
+		return
+	}
+	if len(seg) >= 3 && seg[0] == "grafana" && seg[1] == "api" {
+		f.serveGrafana(w, r, seg[2:])
 		return
 	}
 	if len(seg) < 2 || seg[0] != "rbac" {
@@ -308,7 +324,8 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 			http.Error(w, "Group already exists", http.StatusConflict)
 			return
 		}
-		f.teams[req.Name] = &fakeTeam{email: req.Email, members: map[string]client.TeamMember{}}
+		f.grafanaIDs++
+		f.teams[req.Name] = &fakeTeam{email: req.Email, members: map[string]client.TeamMember{}, id: f.grafanaIDs}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(client.Team{Name: req.Name, Email: req.Email})
 		return
@@ -354,7 +371,7 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 
 	switch {
 	case len(seg) == 1 && r.Method == http.MethodGet:
-		_ = json.NewEncoder(w).Encode(client.Team{Name: name, Email: team.email, MemberCount: len(team.members)})
+		_ = json.NewEncoder(w).Encode(client.Team{Name: name, Email: team.email, MemberCount: len(team.members), LocalGrafanaID: team.id})
 
 	case len(seg) == 1 && r.Method == http.MethodPut:
 		var req client.TeamRequest
@@ -476,8 +493,10 @@ func (f *fakeUMS) addUser(email string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.users[strings.ToLower(email)] = email
+	f.grafanaIDs++
 	f.userInfo[strings.ToLower(email)] = &client.User{
-		Email: strings.ToLower(email), Name: email, Role: client.RoleViewer,
+		LocalGrafanaID: f.grafanaIDs,
+		Email:          strings.ToLower(email), Name: email, Role: client.RoleViewer,
 		Login: strings.Split(strings.ToLower(email), "@")[0], AuthType: "sso",
 	}
 }
@@ -1144,6 +1163,9 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_query_priority", "resource"},
 	{"kloudfuse_query_class_defaults", "resource"},
 	{"kloudfuse_user", "resource"},
+	{"kloudfuse_folder", "resource"},
+	{"kloudfuse_folder_permission", "resource"},
+	{"kloudfuse_dashboard", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1179,4 +1201,242 @@ func (f *fakeUMS) serveCapabilities(w http.ResponseWriter) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(capabilitiesJSON(f.capsAPIVersion, f.capsUnavailable, f.capsOmit))
+}
+
+type fakeDashboard struct {
+	model     map[string]any
+	folderUID string
+	version   int64
+}
+
+// serveGrafana mimics the Grafana folder, dashboard and permission APIs as
+// reached through UMS, including the folder proxy's duplicate-title and
+// Kloudfuse-objects rules.
+func (f *fakeUMS) serveGrafana(w http.ResponseWriter, r *http.Request, seg []string) {
+	switch seg[0] {
+	case "folders":
+		f.serveFolders(w, r, seg[1:])
+	case "dashboards":
+		f.serveDashboards(w, r, seg[1:])
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+func (f *fakeUMS) titleTaken(title, parent, except string) bool {
+	for uid, fl := range f.folders {
+		if uid != except && fl.Title == title && fl.ParentUID == parent {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeUMS) serveFolders(w http.ResponseWriter, r *http.Request, seg []string) {
+	if len(seg) == 0 && r.Method == http.MethodPost {
+		var req struct{ UID, Title, ParentUID string }
+		var raw map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		req.UID, req.Title, req.ParentUID = raw["uid"], raw["title"], raw["parentUid"]
+		if f.titleTaken(req.Title, req.ParentUID, "") {
+			http.Error(w, "Folder with this title already exists", http.StatusConflict)
+			return
+		}
+		if req.UID == "" {
+			f.grafanaIDs++
+			req.UID = fmt.Sprintf("gen%d", f.grafanaIDs)
+		}
+		if _, exists := f.folders[req.UID]; exists {
+			http.Error(w, "a folder with the same uid already exists", http.StatusPreconditionFailed)
+			return
+		}
+		f.grafanaIDs++
+		fl := &client.Folder{UID: req.UID, ID: f.grafanaIDs, Title: req.Title, ParentUID: req.ParentUID,
+			URL: "/grafana/dashboards/f/" + req.UID, Version: 1}
+		f.folders[req.UID] = fl
+		f.folderPerms[req.UID] = append([]client.FolderPermissionItem(nil), defaultFolderPermissions...)
+		_ = json.NewEncoder(w).Encode(fl)
+		return
+	}
+	if len(seg) == 0 {
+		f.unexpected(w, r)
+		return
+	}
+	uid := seg[0]
+	fl, ok := f.folders[uid]
+	if !ok {
+		http.Error(w, "folder not found", http.StatusNotFound)
+		return
+	}
+	switch {
+	case len(seg) == 1 && r.Method == http.MethodGet:
+		_ = json.NewEncoder(w).Encode(fl)
+	case len(seg) == 1 && r.Method == http.MethodPut:
+		var raw map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		title, _ := raw["title"].(string)
+		if f.titleTaken(title, fl.ParentUID, uid) {
+			http.Error(w, "Folder with this title already exists", http.StatusConflict)
+			return
+		}
+		fl.Title = title
+		fl.Version++
+		_ = json.NewEncoder(w).Encode(fl)
+	case len(seg) == 1 && r.Method == http.MethodDelete:
+		if f.folderKFObjects[uid] {
+			http.Error(w, "Folder contains KF objects and cannot be deleted", http.StatusConflict)
+			return
+		}
+		delete(f.folders, uid)
+		delete(f.folderPerms, uid)
+		for duid, d := range f.dashboards { // Grafana deletes a folder's dashboards
+			if d.folderUID == uid {
+				delete(f.dashboards, duid)
+			}
+		}
+		_, _ = w.Write([]byte(`{"message":"Folder deleted"}`))
+	case len(seg) == 2 && seg[1] == "move" && r.Method == http.MethodPost:
+		var raw map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		if f.titleTaken(fl.Title, raw["parentUid"], uid) {
+			http.Error(w, "Folder with this title already exists", http.StatusConflict)
+			return
+		}
+		fl.ParentUID = raw["parentUid"]
+		_ = json.NewEncoder(w).Encode(fl)
+	case len(seg) == 2 && seg[1] == "permissions" && r.Method == http.MethodGet:
+		out := []client.FolderPermission{}
+		for _, it := range f.folderPerms[uid] {
+			p := client.FolderPermission{Role: it.Role, TeamID: it.TeamID, UserID: it.UserID, Permission: it.Permission}
+			for name, t := range f.teams {
+				if it.TeamID != 0 && t.id == it.TeamID {
+					p.Team = name
+				}
+			}
+			for _, u := range f.userInfo {
+				if it.UserID != 0 && u.LocalGrafanaID == it.UserID {
+					p.UserEmail = u.Email
+				}
+			}
+			out = append(out, p)
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case len(seg) == 2 && seg[1] == "permissions" && r.Method == http.MethodPost:
+		var body struct {
+			Items []client.FolderPermissionItem `json:"items"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		f.folderPerms[uid] = body.Items
+		_, _ = w.Write([]byte(`{"message":"Folder permissions updated"}`))
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+func (f *fakeUMS) serveDashboards(w http.ResponseWriter, r *http.Request, seg []string) {
+	switch {
+	case len(seg) == 1 && seg[0] == "db" && r.Method == http.MethodPost:
+		var body struct {
+			Dashboard map[string]any `json:"dashboard"`
+			FolderUID string         `json:"folderUid"`
+			Overwrite bool           `json:"overwrite"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Dashboard == nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if body.FolderUID != "" {
+			if _, ok := f.folders[body.FolderUID]; !ok {
+				http.Error(w, "folder not found", http.StatusBadRequest)
+				return
+			}
+		}
+		uid, _ := body.Dashboard["uid"].(string)
+		existing, exists := f.dashboards[uid]
+		if exists && !body.Overwrite {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			_, _ = w.Write([]byte(`{"message":"A dashboard with the same uid already exists","status":"name-exists"}`))
+			return
+		}
+		if uid == "" {
+			f.grafanaIDs++
+			uid = fmt.Sprintf("dash%d", f.grafanaIDs)
+		}
+		version := int64(1)
+		if exists {
+			version = existing.version + 1
+		}
+		model := map[string]any{}
+		for k, v := range body.Dashboard {
+			model[k] = v
+		}
+		f.grafanaIDs++
+		model["uid"], model["id"], model["version"] = uid, f.grafanaIDs, version
+		f.dashboards[uid] = &fakeDashboard{model: model, folderUID: body.FolderUID, version: version}
+		_ = json.NewEncoder(w).Encode(client.DashboardSaveResult{UID: uid, ID: f.grafanaIDs, URL: "/grafana/d/" + uid, Version: version})
+	case len(seg) == 2 && seg[0] == "uid":
+		d, ok := f.dashboards[seg[1]]
+		if !ok {
+			http.Error(w, "Dashboard not found", http.StatusNotFound)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			out := map[string]any{"dashboard": d.model, "meta": map[string]any{"folderUid": d.folderUID, "url": "/grafana/d/" + seg[1]}}
+			_ = json.NewEncoder(w).Encode(out)
+		case http.MethodDelete:
+			delete(f.dashboards, seg[1])
+			_, _ = w.Write([]byte(`{"title":"deleted"}`))
+		default:
+			f.unexpected(w, r)
+		}
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+// --- Grafana helpers for tests ---
+
+func (f *fakeUMS) folder(uid string) *client.Folder {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fl, ok := f.folders[uid]; ok {
+		c := *fl
+		return &c
+	}
+	return nil
+}
+
+func (f *fakeUMS) dashboard(uid string) map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if d, ok := f.dashboards[uid]; ok {
+		return d.model
+	}
+	return nil
+}
+
+func (f *fakeUMS) dashboardFolder(uid string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dashboards[uid].folderUID
+}
+
+// editDashboard changes a stored dashboard behind Terraform's back.
+func (f *fakeUMS) editDashboard(uid, key string, value any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	d := f.dashboards[uid]
+	d.model[key] = value
+	d.version++
+	d.model["version"] = d.version
+}
+
+func (f *fakeUMS) perms(uid string) []client.FolderPermissionItem {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]client.FolderPermissionItem(nil), f.folderPerms[uid]...)
 }

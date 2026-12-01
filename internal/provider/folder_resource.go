@@ -1,0 +1,239 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+var (
+	_ resource.Resource                = &FolderResource{}
+	_ resource.ResourceWithConfigure   = &FolderResource{}
+	_ resource.ResourceWithImportState = &FolderResource{}
+	_ resource.ResourceWithModifyPlan  = &FolderResource{}
+)
+
+// NewFolderResource returns the kloudfuse_folder resource.
+func NewFolderResource() resource.Resource {
+	return &FolderResource{}
+}
+
+// FolderResource manages a dashboard folder.
+type FolderResource struct {
+	client *client.Client
+}
+
+// FolderResourceModel is the resource's state.
+type FolderResourceModel struct {
+	ID              types.String `tfsdk:"id"`
+	UID             types.String `tfsdk:"uid"`
+	Title           types.String `tfsdk:"title"`
+	ParentFolderUID types.String `tfsdk:"parent_folder_uid"`
+	URL             types.String `tfsdk:"url"`
+	GrafanaID       types.Int64  `tfsdk:"grafana_id"`
+}
+
+func (r *FolderResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_folder"
+}
+
+func (r *FolderResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "A dashboard folder. Titles are unique within a parent folder. Deleting a folder also " +
+			"deletes the dashboards in it (Terraform removes dashboards that reference the folder first), and a " +
+			"folder that still holds other Kloudfuse objects (saved views, scheduled searches, SLO alerts and the " +
+			"like) can't be deleted until they are moved or removed.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				MarkdownDescription: "Same as `uid`.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"uid": schema.StringAttribute{
+				MarkdownDescription: "Folder uid. Generated if not set; changing it creates a new folder.",
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+					stringplanmodifier.RequiresReplaceIfConfigured(),
+				},
+				Validators: []validator.String{stringvalidator.LengthBetween(1, 40), noSlash()},
+			},
+			"title": schema.StringAttribute{
+				MarkdownDescription: "Folder title, unique within its parent.",
+				Required:            true,
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+			},
+			"parent_folder_uid": schema.StringAttribute{
+				MarkdownDescription: "uid of the parent folder for a nested folder; empty for a top-level folder. " +
+					"Changing it moves the folder.",
+				Optional: true,
+				Computed: true,
+				Default:  stringdefault.StaticString(""),
+			},
+			"url": schema.StringAttribute{
+				MarkdownDescription: "Path of the folder page.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"grafana_id": schema.Int64Attribute{
+				MarkdownDescription: "Grafana's numeric id for the folder.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+			},
+		},
+	}
+}
+
+func (r *FolderResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requireAvailable(ctx, r.client, "kloudfuse_folder", kindResource, &resp.Diagnostics)
+}
+
+func (r *FolderResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	c, ok := req.ProviderData.(*client.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected provider data",
+			fmt.Sprintf("Expected *client.Client, got %T. Please report this issue.", req.ProviderData))
+		return
+	}
+	r.client = c
+}
+
+func (r *FolderResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan FolderResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	uid := ""
+	if !plan.UID.IsUnknown() && !plan.UID.IsNull() {
+		uid = plan.UID.ValueString()
+	}
+	f, err := r.client.CreateFolder(ctx, uid, plan.Title.ValueString(), plan.ParentFolderUID.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to create folder", folderError(err, plan.Title.ValueString()))
+		return
+	}
+	plan.fromAPI(f)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *FolderResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state FolderResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	uid := state.UID.ValueString()
+	if uid == "" {
+		uid = state.ID.ValueString()
+	}
+	f, err := r.client.GetFolder(ctx, uid)
+	if err != nil {
+		if client.IsNotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		resp.Diagnostics.AddError("Failed to read folder", err.Error())
+		return
+	}
+	state.fromAPI(f)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *FolderResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state FolderResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	uid := state.UID.ValueString()
+
+	if !plan.ParentFolderUID.Equal(state.ParentFolderUID) {
+		if err := r.client.MoveFolder(ctx, uid, plan.ParentFolderUID.ValueString()); err != nil {
+			resp.Diagnostics.AddError("Failed to move folder", folderError(err, plan.Title.ValueString()))
+			return
+		}
+	}
+	if !plan.Title.Equal(state.Title) {
+		if _, err := r.client.UpdateFolderTitle(ctx, uid, plan.Title.ValueString()); err != nil {
+			resp.Diagnostics.AddError("Failed to rename folder", folderError(err, plan.Title.ValueString()))
+			return
+		}
+	}
+	f, err := r.client.GetFolder(ctx, uid)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read folder after update", err.Error())
+		return
+	}
+	plan.fromAPI(f)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *FolderResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state FolderResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := r.client.DeleteFolder(ctx, state.UID.ValueString()); err != nil && !client.IsNotFound(err) {
+		if client.IsConflict(err) {
+			resp.Diagnostics.AddError("Folder still holds Kloudfuse objects",
+				fmt.Sprintf("Folder %q (%s) contains Kloudfuse objects such as saved views, scheduled searches or SLO "+
+					"alerts. Move or delete them, then destroy the folder.", state.Title.ValueString(), state.UID.ValueString()))
+			return
+		}
+		resp.Diagnostics.AddError("Failed to delete folder", err.Error())
+	}
+}
+
+func (r *FolderResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+}
+
+func (m *FolderResourceModel) fromAPI(f *client.Folder) {
+	m.ID = types.StringValue(f.UID)
+	m.UID = types.StringValue(f.UID)
+	m.Title = types.StringValue(f.Title)
+	m.ParentFolderUID = types.StringValue(f.ParentUID)
+	m.URL = types.StringValue(f.URL)
+	m.GrafanaID = types.Int64Value(f.ID)
+}
+
+// folderError explains the folder proxy's duplicate-title 409.
+func folderError(err error, title string) string {
+	if client.IsConflict(err) && strings.Contains(strings.ToLower(err.Error()), "title already exists") {
+		return fmt.Sprintf("A folder titled %q already exists in that parent folder. Titles must be unique within a "+
+			"parent: pick another title, or import the existing folder with: terraform import <address> <uid>", title)
+	}
+	return err.Error()
+}
+
+// noSlash rejects "/" (UMS routes on the decoded path, bugzilla#1855).
+func noSlash() validator.String {
+	return stringvalidator.RegexMatches(noSlashRE, `must not contain "/"`)
+}
+
+var noSlashRE = regexp.MustCompile(`^[^/]*$`)
