@@ -29,14 +29,17 @@ var (
 	_ resource.ResourceWithImportState = &UserResource{}
 )
 
-// userEmailRE: a lowercase email with exactly one "@", something on both
-// sides, no whitespace and no "/" (UMS routes on the decoded path, so a "/"
-// would make the user unreachable; bugzilla#1855). The domain needn't contain a dot: Grafana's
-// built-in admin is admin@localhost, and internal domains can be bare.
+// userEmailRE: a user's email as UMS stores it. That's a lowercase address
+// with one "@" and something on both sides, or, for local (htpasswd) users,
+// who have no email, their username, which UMS stores in the email field
+// (e.g. "testuser"). No whitespace, no "/" (UMS routes on the decoded path,
+// so a "/" would make the user unreachable; bugzilla#1855) and no second "@".
+// The domain needn't contain a dot: Grafana's built-in admin is
+// admin@localhost, and internal domains can be bare.
 // UMS stores user emails lowercased and trimmed, so anything else would show
 // as permanent drift; and since policies can be assigned before the user
-// exists, a malformed address would otherwise fail silently.
-var userEmailRE = regexp.MustCompile(`^[^\sA-Z@/]+@[^\sA-Z@/]+$`)
+// exists, a malformed value would otherwise fail silently.
+var userEmailRE = regexp.MustCompile(`^[^\sA-Z@/]+(@[^\sA-Z@/]+)?$`)
 
 // NewUserResource returns the kloudfuse_user resource.
 func NewUserResource() resource.Resource {
@@ -87,12 +90,12 @@ func (r *UserResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"email": schema.StringAttribute{
-				MarkdownDescription: "The user's email, in lowercase (Kloudfuse stores emails lowercased).",
+				MarkdownDescription: "The user's email, in lowercase (Kloudfuse stores emails lowercased). For a local user (htpasswd login) it's their username, e.g. `testuser`, as shown in the Email column of Admin > Users.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators: []validator.String{
-					stringvalidator.LengthBetween(3, 254),
-					stringvalidator.RegexMatches(userEmailRE, "must be a valid, lowercase email address without \"/\""),
+					stringvalidator.LengthBetween(1, 254),
+					stringvalidator.RegexMatches(userEmailRE, "must be a lowercase email address, or a local user's username, without spaces or \"/\""),
 				},
 			},
 			"name": schema.StringAttribute{
@@ -296,7 +299,7 @@ func policiesManaged(ctx context.Context, get func(context.Context, string) ([]b
 
 func (r *UserResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	if !userEmailRE.MatchString(req.ID) {
-		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("Expected a lowercase email address, got %q.", req.ID))
+		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("Expected a lowercase email address or local username, got %q.", req.ID))
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
