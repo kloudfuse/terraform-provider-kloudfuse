@@ -36,23 +36,40 @@ func (planManagedTrue) Description(context.Context) string {
 func (m planManagedTrue) MarkdownDescription(ctx context.Context) string { return m.Description(ctx) }
 
 func (planManagedTrue) PlanModifyBool(_ context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
-	if req.Plan.Raw.IsNull() { // destroy
+	// Destroy; or create, where it stays unknown: a create whose lock fails
+	// saves false without an error (see lockAfterCreate).
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return
 	}
 	resp.PlanValue = types.BoolValue(true)
 }
 
-// lockObject sets the lock after a successful write and returns the value
-// for "managed". If it fails, the write itself stands: "managed" is saved as
-// false, so the next plan retries the lock.
+// lockObject sets the lock after a successful update and returns the value
+// for "managed". If it fails, the update itself stands: "managed" is saved
+// as false, so the next plan retries the lock.
 func lockObject(ctx context.Context, c *client.Client, entityType, name string, diags *diag.Diagnostics) types.Bool {
 	if err := c.MarkManagedObject(ctx, entityType, name); err != nil {
-		diags.AddError("Failed to lock the object as Managed by Terraform",
-			fmt.Sprintf("The %s %q was saved, but the \"Managed by Terraform\" lock couldn't be set, so it can "+
-				"still be changed in the UI. The next apply retries. Error: %s", entityType, name, err))
+		diags.AddError("Failed to lock the object as Managed by Terraform", lockFailureDetail(entityType, name, err))
 		return types.BoolValue(false)
 	}
 	return types.BoolValue(true)
+}
+
+// lockAfterCreate is lockObject for Create. A failure is only a warning:
+// an error from Create would taint the new object, and the next apply would
+// replace it (a new service account loses its tokens) instead of retrying
+// the lock with an in-place update.
+func lockAfterCreate(ctx context.Context, c *client.Client, entityType, name string, diags *diag.Diagnostics) types.Bool {
+	if err := c.MarkManagedObject(ctx, entityType, name); err != nil {
+		diags.AddWarning("Failed to lock the object as Managed by Terraform", lockFailureDetail(entityType, name, err))
+		return types.BoolValue(false)
+	}
+	return types.BoolValue(true)
+}
+
+func lockFailureDetail(entityType, name string, err error) string {
+	return fmt.Sprintf("The %s %q was saved, but the \"Managed by Terraform\" lock couldn't be set, so it can "+
+		"still be changed in the UI. The next apply retries. Error: %s", entityType, name, err)
 }
 
 // readLocked reads whether the object carries the lock.

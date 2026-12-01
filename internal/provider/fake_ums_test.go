@@ -383,6 +383,11 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 				return
 			}
 			delete(f.teams, name) // mappings stay under the old name (UMS behaviour)
+			// UMS moves the lock with the name and drops any stale one on
+			// the new name.
+			oldKey, newKey := client.ManagedTypeGroup+"/"+name, client.ManagedTypeGroup+"/"+req.Name
+			f.markers[newKey] = f.markers[oldKey]
+			delete(f.markers, oldKey)
 		}
 		team.email = req.Email
 		f.teams[req.Name] = team

@@ -205,7 +205,7 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	// Lock by email whether or not the user has signed in yet, so the
 	// policies are protected too (they're stored by email).
-	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeUser, plan.Email.ValueString(), &resp.Diagnostics)
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeUser, plan.Email.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

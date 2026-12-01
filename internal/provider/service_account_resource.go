@@ -188,7 +188,7 @@ func (r *ServiceAccountResource) Create(ctx context.Context, req resource.Create
 		resp.Diagnostics.AddError("Service account missing after create", fmt.Sprintf("Created %q but can't find it.", name))
 		return
 	}
-	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeServiceAccount, name, &resp.Diagnostics)
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeServiceAccount, name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
