@@ -59,6 +59,7 @@ resource "kloudfuse_dashboard" "errors" {
 ### Read-Only
 
 - `id` (String) Same as `uid`.
+- `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
 - `uid` (String) The dashboard's uid: the one in `config_json`, or generated.
 - `url` (String) Path of the dashboard page.
 - `version` (Number) Grafana's version number, incremented on each save.

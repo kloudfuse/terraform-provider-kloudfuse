@@ -47,6 +47,7 @@ type FolderResourceModel struct {
 	ParentFolderUID types.String `tfsdk:"parent_folder_uid"`
 	URL             types.String `tfsdk:"url"`
 	GrafanaID       types.Int64  `tfsdk:"grafana_id"`
+	Managed         types.Bool   `tfsdk:"managed"`
 }
 
 func (r *FolderResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -60,6 +61,7 @@ func (r *FolderResource) Schema(ctx context.Context, req resource.SchemaRequest,
 			"folder that still holds other Kloudfuse objects (saved views, scheduled searches, SLO alerts and the " +
 			"like) can't be deleted until they are moved or removed.",
 		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `uid`.",
 				Computed:            true,
@@ -166,6 +168,7 @@ func (r *FolderResource) Create(ctx context.Context, req resource.CreateRequest,
 		f = existing // created, but the response was lost
 	}
 	plan.fromAPI(f)
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeFolder, f.UID, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -189,6 +192,7 @@ func (r *FolderResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 	state.fromAPI(f)
+	state.Managed = readLocked(ctx, r.client, client.ManagedTypeFolder, f.UID, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -251,6 +255,7 @@ func (r *FolderResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 	plan.fromAPI(f)
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeFolder, f.UID, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

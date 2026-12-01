@@ -60,6 +60,7 @@ type FolderPermissionResourceModel struct {
 	ID          types.String `tfsdk:"id"`
 	FolderUID   types.String `tfsdk:"folder_uid"`
 	Permissions types.Set    `tfsdk:"permissions"`
+	Managed     types.Bool   `tfsdk:"managed"`
 }
 
 // PermissionModel is one grant.
@@ -86,6 +87,7 @@ func (r *FolderPermissionResource) Schema(ctx context.Context, req resource.Sche
 			"permissions can't be changed in the UI (the folder itself still can, unless it's a kloudfuse_folder). " +
 			"Destroying the resource restores those defaults and unlocks them. Teams are named by team name and users by email; the provider looks up their ids.",
 		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `folder_uid`.",
 				Computed:            true,
@@ -205,6 +207,7 @@ func (r *FolderPermissionResource) Create(ctx context.Context, req resource.Crea
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeFolderPermission, plan.FolderUID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -220,6 +223,7 @@ func (r *FolderPermissionResource) Read(ctx context.Context, req resource.ReadRe
 		}
 		return
 	}
+	state.Managed = readLocked(ctx, r.client, client.ManagedTypeFolderPermission, state.FolderUID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -233,6 +237,7 @@ func (r *FolderPermissionResource) Update(ctx context.Context, req resource.Upda
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeFolderPermission, plan.FolderUID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

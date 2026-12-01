@@ -50,6 +50,7 @@ type DashboardResourceModel struct {
 	Message    types.String       `tfsdk:"message"`
 	URL        types.String       `tfsdk:"url"`
 	Version    types.Int64        `tfsdk:"version"`
+	Managed    types.Bool         `tfsdk:"managed"`
 }
 
 func (r *DashboardResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -65,6 +66,7 @@ func (r *DashboardResource) Schema(ctx context.Context, req resource.SchemaReque
 			"in your own configuration shows an in-place update (\"whitespace changes\") that re-saves the same " +
 			"content. Set `uid` inside the JSON to keep a stable uid (and links); changing it creates a new dashboard.",
 		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `uid`.",
 				Computed:            true,
@@ -163,6 +165,7 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeDashboard, plan.UID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -178,6 +181,7 @@ func (r *DashboardResource) Read(ctx context.Context, req resource.ReadRequest, 
 		}
 		return
 	}
+	state.Managed = readLocked(ctx, r.client, client.ManagedTypeDashboard, state.UID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -186,6 +190,14 @@ func (r *DashboardResource) Update(ctx context.Context, req resource.UpdateReque
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Only the lock is missing (imported, or detached in the UI): lock it
+	// without saving, which would add a dashboard version.
+	if plan.ConfigJSON.Equal(state.ConfigJSON) && plan.Folder.Equal(state.Folder) && plan.Message.Equal(state.Message) {
+		state.Overwrite = plan.Overwrite
+		state.Managed = lockObject(ctx, r.client, client.ManagedTypeDashboard, state.UID.ValueString(), &resp.Diagnostics)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		return
 	}
 	model, err := parseDashboard(plan.ConfigJSON.ValueString())
@@ -208,6 +220,7 @@ func (r *DashboardResource) Update(ctx context.Context, req resource.UpdateReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeDashboard, plan.UID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

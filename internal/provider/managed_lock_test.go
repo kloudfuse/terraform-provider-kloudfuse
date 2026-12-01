@@ -189,3 +189,50 @@ resource "kloudfuse_team" "t" {
 		},
 	})
 }
+
+// Folders, dashboards and folder permissions are locked on create; a
+// detached dashboard plans as an update and is locked again.
+func TestManaged_GrafanaTypes(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "f" {
+  uid   = "lockf"
+  title = "Lock"
+}
+
+resource "kloudfuse_dashboard" "d" {
+  folder      = kloudfuse_folder.f.uid
+  config_json = jsonencode({ uid = "lockd", title = "Lock", panels = [] })
+}
+
+resource "kloudfuse_folder_permission" "p" {
+  folder_uid  = kloudfuse_folder.f.uid
+  permissions = [{ role = "Viewer", permission = "View" }]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectMarked(ums, client.ManagedTypeFolder, "lockf"),
+					expectMarked(ums, client.ManagedTypeDashboard, "lockd"),
+					expectMarked(ums, client.ManagedTypeFolderPermission, "lockf"),
+					resource.TestCheckResourceAttr("kloudfuse_dashboard.d", "managed", "true"),
+					resource.TestCheckResourceAttr("kloudfuse_folder.f", "managed", "true"),
+					resource.TestCheckResourceAttr("kloudfuse_folder_permission.p", "managed", "true"),
+				),
+			},
+			{
+				PreConfig: func() { ums.detachMarker(client.ManagedTypeDashboard, "lockd") },
+				Config:    cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kloudfuse_dashboard.d", plancheck.ResourceActionUpdate),
+					plancheck.ExpectResourceAction("kloudfuse_folder.f", plancheck.ResourceActionNoop),
+				}},
+				Check: expectMarked(ums, client.ManagedTypeDashboard, "lockd"),
+			},
+		},
+	})
+}
