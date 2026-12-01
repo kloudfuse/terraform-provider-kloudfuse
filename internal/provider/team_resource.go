@@ -77,6 +77,7 @@ type TeamResourceModel struct {
 	Email    types.String `tfsdk:"email"`
 	Members  types.Set    `tfsdk:"members"`
 	Policies types.Set    `tfsdk:"policies"`
+	Managed  types.Bool   `tfsdk:"managed"`
 }
 
 func (r *TeamResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -89,6 +90,7 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"`members` and `policies` are each managed only when set. Leave one out and Terraform reads it but never " +
 			"changes it, which suits teams whose members come from SSO group sync.",
 		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `name`.",
 				Computed:            true,
@@ -214,6 +216,7 @@ func (r *TeamResource) Create(ctx context.Context, req resource.CreateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeGroup, name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -320,6 +323,7 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeGroup, newName, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -607,6 +611,7 @@ func (r *TeamResource) readInto(ctx context.Context, name string, m *TeamResourc
 		diags.AddError("Failed to read team policies", err.Error())
 		return
 	}
+	m.Managed = readLocked(ctx, r.client, client.ManagedTypeGroup, name, diags)
 
 	known := map[string]string{}
 	if !m.Members.IsNull() && !m.Members.IsUnknown() {

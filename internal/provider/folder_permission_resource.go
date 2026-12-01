@@ -39,10 +39,6 @@ func permissionName(level int) string {
 	return fmt.Sprint(level)
 }
 
-// managedTypeFolderPermission is the edit-lock marker type for a folder's
-// permissions (keyed by folder uid), separate from the folder's own marker.
-const managedTypeFolderPermission = "folder_permission"
-
 // Grafana's defaults for a new folder, restored on destroy.
 var defaultFolderPermissions = []client.FolderPermissionItem{
 	{Role: "Editor", Permission: client.PermissionEdit},
@@ -254,7 +250,7 @@ func (r *FolderPermissionResource) Delete(ctx context.Context, req resource.Dele
 	}
 	// The folder stays, so its permissions stop being Terraform-managed:
 	// remove the edit-lock marker so they can be changed in the UI again.
-	if err := r.client.DetachManagedObject(ctx, managedTypeFolderPermission, uid); err != nil {
+	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeFolderPermission, uid); err != nil {
 		resp.Diagnostics.AddError("Failed to unlock folder permissions",
 			"Default permissions were restored, but the \"Managed by Terraform\" lock couldn't be removed: "+
 				err.Error()+". An admin can detach it in the UI.")

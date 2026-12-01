@@ -1,0 +1,66 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+// managedAttribute is the computed "managed" attribute of every resource
+// whose object can carry the "Managed by Terraform" lock. Read reports
+// whether the object is locked; the plan always wants true. So an object
+// that isn't locked (just imported, or detached by an admin in the UI) shows
+// as "managed = false -> true", and the apply locks it.
+func managedAttribute() schema.BoolAttribute {
+	return schema.BoolAttribute{
+		MarkdownDescription: "Whether the object carries the \"Managed by Terraform\" lock, which blocks changes " +
+			"from the UI and other API clients. Terraform sets it on every create and update. It reads `false` " +
+			"after an import, or after an admin detaches the object in the UI; the next apply locks it again.",
+		Computed:      true,
+		PlanModifiers: []planmodifier.Bool{planManagedTrue{}},
+	}
+}
+
+type planManagedTrue struct{}
+
+func (planManagedTrue) Description(context.Context) string {
+	return "Plans the lock as set."
+}
+
+func (m planManagedTrue) MarkdownDescription(ctx context.Context) string { return m.Description(ctx) }
+
+func (planManagedTrue) PlanModifyBool(_ context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
+	if req.Plan.Raw.IsNull() { // destroy
+		return
+	}
+	resp.PlanValue = types.BoolValue(true)
+}
+
+// lockObject sets the lock after a successful write and returns the value
+// for "managed". If it fails, the write itself stands: "managed" is saved as
+// false, so the next plan retries the lock.
+func lockObject(ctx context.Context, c *client.Client, entityType, name string, diags *diag.Diagnostics) types.Bool {
+	if err := c.MarkManagedObject(ctx, entityType, name); err != nil {
+		diags.AddError("Failed to lock the object as Managed by Terraform",
+			fmt.Sprintf("The %s %q was saved, but the \"Managed by Terraform\" lock couldn't be set, so it can "+
+				"still be changed in the UI. The next apply retries. Error: %s", entityType, name, err))
+		return types.BoolValue(false)
+	}
+	return types.BoolValue(true)
+}
+
+// readLocked reads whether the object carries the lock.
+func readLocked(ctx context.Context, c *client.Client, entityType, name string, diags *diag.Diagnostics) types.Bool {
+	locked, err := c.IsManagedObject(ctx, entityType, name)
+	if err != nil {
+		diags.AddError("Failed to read the Managed by Terraform lock", err.Error())
+		return types.BoolNull()
+	}
+	return types.BoolValue(locked)
+}

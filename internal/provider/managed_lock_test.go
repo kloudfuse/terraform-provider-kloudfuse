@@ -1,0 +1,191 @@
+package provider
+
+import (
+	"fmt"
+	"regexp"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+func expectMarked(ums *fakeUMS, typ, name string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		if !ums.isMarked(typ, name) {
+			return fmt.Errorf("%s/%s isn't locked", typ, name)
+		}
+		return nil
+	}
+}
+
+// Every lockable resource is locked on create, whatever it writes.
+func TestManaged_LockedOnCreate(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + twoPolicies + `
+resource "kloudfuse_team" "t" {
+  name = "sre"
+}
+
+resource "kloudfuse_service_account" "sa" {
+  name = "ci"
+}
+
+# Only policies, and the user hasn't signed in: nothing is written to the
+# user itself, but it's still locked.
+resource "kloudfuse_user" "u" {
+  email    = "new@example.com"
+  policies = [kloudfuse_policy.logs.name]
+}
+`,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				expectMarked(ums, client.ManagedTypePolicy, "logs-read"),
+				expectMarked(ums, client.ManagedTypeGroup, "sre"),
+				expectMarked(ums, client.ManagedTypeServiceAccount, "ci"),
+				expectMarked(ums, client.ManagedTypeUser, "new@example.com"),
+				resource.TestCheckResourceAttr("kloudfuse_policy.logs", "managed", "true"),
+				resource.TestCheckResourceAttr("kloudfuse_team.t", "managed", "true"),
+				resource.TestCheckResourceAttr("kloudfuse_service_account.sa", "managed", "true"),
+				resource.TestCheckResourceAttr("kloudfuse_user.u", "managed", "true"),
+			),
+		}},
+	})
+}
+
+// An admin detach shows as drift ("managed = false -> true"), and the apply
+// locks the object again.
+func TestManaged_DetachIsDrift(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "t" {
+  name = "sre"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() { ums.detachMarker(client.ManagedTypeGroup, "sre") },
+				Config:    cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kloudfuse_team.t", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectMarked(ums, client.ManagedTypeGroup, "sre"),
+					resource.TestCheckResourceAttr("kloudfuse_team.t", "managed", "true"),
+				),
+			},
+		},
+	})
+}
+
+// An imported object isn't locked until the first apply, which the plan
+// shows.
+func TestManaged_ImportThenApplyLocks(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.setPolicy(client.Policy{Name: "p", Scope: &client.PolicyScope{Type: "custom", Filters: []client.PolicyFilter{
+		{Key: client.PolicyStreamKey, Op: "=~", Value: "logs"},
+	}}})
+	cfg := providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_policy.p
+  id = "p"
+}
+
+resource "kloudfuse_policy" "p" {
+  name    = "p"
+  streams = ["logs"]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: cfg,
+			ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+				plancheck.ExpectResourceAction("kloudfuse_policy.p", plancheck.ResourceActionUpdate),
+			}},
+			Check: resource.ComposeAggregateTestCheckFunc(
+				expectMarked(ums, client.ManagedTypePolicy, "p"),
+				resource.TestCheckResourceAttr("kloudfuse_policy.p", "managed", "true"),
+			),
+		}},
+	})
+}
+
+// If locking fails, the object is still saved and the next apply retries.
+func TestManaged_LockFailureRetried(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.failMarks = 1
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "t" {
+  name = "sre"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, ExpectError: regexp.MustCompile(`Failed to lock the object as Managed by Terraform`)},
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					func(*terraform.State) error {
+						if !ums.hasTeam("sre") {
+							return fmt.Errorf("team missing")
+						}
+						return nil
+					},
+					expectMarked(ums, client.ManagedTypeGroup, "sre"),
+				),
+			},
+		},
+	})
+}
+
+// Destroying a kloudfuse_user keeps the user, so it must unlock them.
+func TestManaged_UserDestroyUnlocks(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if ums.isMarked(client.ManagedTypeUser, "alice@example.com") {
+				return fmt.Errorf("user still locked after destroy")
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_user" "u" {
+  email = "alice@example.com"
+  role  = "Viewer"
+}
+`,
+			Check: expectMarked(ums, client.ManagedTypeUser, "alice@example.com"),
+		}},
+	})
+}
+
+// A team rename locks the new name.
+func TestManaged_TeamRenameLocksNewName(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "t" {
+  name = "` + name + `"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("sre")},
+			{Config: cfg("platform"), Check: expectMarked(ums, client.ManagedTypeGroup, "platform")},
+		},
+	})
+}
