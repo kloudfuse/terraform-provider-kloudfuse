@@ -132,7 +132,10 @@ resource "kloudfuse_policy" "test" {
 func TestPolicyResource_Validation(t *testing.T) {
 	cases := map[string]struct{ body, want string }{
 		"no streams":        {`streams = []`, `at least 1`},
-		"pipe in stream":    {`streams = ["logs|metrics"]`, `must not contain "\|"`},
+		"pipe in stream":    {`streams = ["logs|metrics"]`, `must contain only letters`},
+		"regex in stream":   {`streams = ["logs.*"]`, `must contain only letters`},
+		"empty stream":      {`streams = [""]`, `must contain only letters`},
+		"slash in name":     {`name = "a/b"` + "\n" + `streams = ["logs"]`, `must not contain "/"`},
 		"kf_stream as data": {`streams = ["logs"]` + "\n" + `filters = [{ key = "kf_stream", op = "=", value = "x" }]`, `kf_stream`},
 		"bad op":            {`streams = ["logs"]` + "\n" + `filters = [{ key = "a", op = "==", value = "x" }]`, `value must be one of`},
 	}
@@ -143,8 +146,7 @@ func TestPolicyResource_Validation(t *testing.T) {
 				Steps: []resource.TestStep{{
 					Config: providerConfig("https://kfuse.example.com") + `
 resource "kloudfuse_policy" "test" {
-  name = "x"
-  ` + tc.body + `
+  ` + nameLine(tc.body) + tc.body + `
 }
 `,
 					PlanOnly:    true,
@@ -315,4 +317,110 @@ resource "kloudfuse_policy" "test" {
 			{ResourceName: policyAddr, ImportState: true, ImportStateId: name, ImportStateVerify: true},
 		},
 	})
+}
+
+// Names with characters that need escaping reach the API as one segment,
+// escaped once, through create, update, import and destroy.
+func TestPolicyResource_NameNeedsEscaping(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(streams string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_policy" "test" {
+  name    = "payments read 100%"
+  streams = [` + streams + `]
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if _, ok := ums.policy("payments read 100%"); ok {
+				return fmt.Errorf("policy still exists after destroy")
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{Config: cfg(`"logs"`), Check: resource.TestCheckResourceAttr(policyAddr, "id", "payments read 100%")},
+			{Config: cfg(`"logs", "apm"`), Check: resource.TestCheckResourceAttr(policyAddr, "streams.#", "2")},
+			{ResourceName: policyAddr, ImportState: true, ImportStateId: "payments read 100%", ImportStateVerify: true},
+		},
+	})
+}
+
+// filters = [] stays an empty list: no inconsistent result after apply and
+// no diff on the next plan (the test framework checks both).
+func TestPolicyResource_EmptyFiltersList(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_policy" "test" {
+  name    = "empty-filters"
+  streams = ["logs"]
+  filters = []
+}
+`,
+				Check: resource.TestCheckResourceAttr(policyAddr, "filters.#", "0"),
+			},
+			// Dropping the attribute is also stable (null).
+			{
+				Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_policy" "test" {
+  name    = "empty-filters"
+  streams = ["logs"]
+}
+`,
+				Check: resource.TestCheckNoResourceAttr(policyAddr, "filters"),
+			},
+		},
+	})
+}
+
+// If the read-back after a successful create fails, the policy is still in
+// state (tainted), so the next apply replaces it rather than failing with
+// "already exists".
+func TestPolicyResource_ReadBackFailureKeepsState(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_policy" "test" {
+  name    = "flaky"
+  streams = ["logs"]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					ums.failGets = 1
+					ums.mu.Unlock()
+				},
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Failed to read policy after write`),
+			},
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(policyAddr, "id", "flaky"),
+					func(*terraform.State) error {
+						if _, ok := ums.policy("flaky"); !ok {
+							return fmt.Errorf("policy missing after recovery")
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+// nameLine adds a default name unless the case sets its own.
+func nameLine(body string) string {
+	if regexp.MustCompile(`(?m)^\s*name\s*=`).MatchString(body) {
+		return ""
+	}
+	return "name = \"x\"\n  "
 }

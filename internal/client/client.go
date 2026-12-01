@@ -178,7 +178,10 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 		}
 	}
 
-	target := c.resolve(path, query)
+	target, err := c.resolve(path, query)
+	if err != nil {
+		return err
+	}
 	idempotent := method != http.MethodPost && method != http.MethodPatch
 
 	for attempt := 0; ; attempt++ {
@@ -209,13 +212,21 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 	}
 }
 
-func (c *Client) resolve(path string, query url.Values) string {
+// resolve joins the base URL and path. path is already escaped: callers
+// escape each name segment (url.PathEscape), so a name containing "/" or "%"
+// stays one segment. Setting RawPath keeps url.URL from escaping it again.
+func (c *Client) resolve(path string, query url.Values) (string, error) {
+	rawPath := c.baseURL.EscapedPath() + "/" + strings.TrimLeft(path, "/")
+	decoded, err := url.PathUnescape(rawPath)
+	if err != nil {
+		return "", fmt.Errorf("invalid request path %q: %w", path, err)
+	}
 	u := *c.baseURL
-	u.Path = c.baseURL.Path + "/" + strings.TrimLeft(path, "/")
+	u.Path, u.RawPath = decoded, rawPath
 	if len(query) > 0 {
 		u.RawQuery = query.Encode()
 	}
-	return u.String()
+	return u.String(), nil
 }
 
 func (c *Client) send(ctx context.Context, method, target string, payload []byte) (*http.Response, error) {

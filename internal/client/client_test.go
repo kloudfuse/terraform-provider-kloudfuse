@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -171,5 +172,27 @@ func TestRetriesGiveUp(t *testing.T) {
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("calls = %d, want 3 (1 + 2 retries)", calls.Load())
+	}
+}
+
+func TestPathSegmentsEscapedOnce(t *testing.T) {
+	var gotRaw, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRaw, gotPath = r.URL.EscapedPath(), r.URL.Path
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, -1)
+	for _, name := range []string{"payments read", "a/b", "100%", "ünï"} {
+		if _, err := c.GetPolicy(context.Background(), name); err != nil {
+			t.Fatal(err)
+		}
+		if want := "/rbac/policies/" + url.PathEscape(name); gotRaw != want {
+			t.Errorf("%q: escaped path = %q, want %q", name, gotRaw, want)
+		}
+		if want := "/rbac/policies/" + name; gotPath != want {
+			t.Errorf("%q: decoded path = %q, want %q", name, gotPath, want)
+		}
 	}
 }

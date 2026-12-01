@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -63,6 +64,11 @@ var policyFilterAttrTypes = map[string]attr.Type{
 
 var policyFilterOps = []string{"=", "!=", "=~", "!~"}
 
+// streamNameRE limits stream names to literal identifiers. Streams are
+// joined into one "=~ a|b" regex, so a name like "logs.*" would otherwise
+// match every stream.
+var streamNameRE = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 func (r *PolicyResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_policy"
 }
@@ -78,11 +84,16 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Unique policy name. Policies can't be renamed: changing it replaces the policy " +
+				MarkdownDescription: "Unique policy name, without `/`. Policies can't be renamed: changing it replaces the policy " +
 					"and drops its assignments, which Terraform re-adds where they are managed.",
 				Required:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:    []validator.String{stringvalidator.LengthBetween(1, 255)},
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(1, 255),
+					// UMS routes on the decoded path, so a name containing "/"
+					// can be created but never read, updated or deleted.
+					stringvalidator.RegexMatches(regexp.MustCompile(`^[^/]+$`), `must not contain "/"`),
+				},
 			},
 			"type": schema.StringAttribute{
 				MarkdownDescription: "`custom` (data limited by `filters`), `all` (all data in `streams`) or " +
@@ -94,15 +105,16 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 			},
 			"streams": schema.SetAttribute{
 				MarkdownDescription: "Data streams the policy applies to, such as `logs`, `metrics`, `apm`, `events`, `rum`. " +
-					"Not checked against a fixed list, since installs can have more.",
+					"Not checked against a fixed list, since installs can have more, but names may only contain " +
+					"letters, digits, `_` and `-`.",
 				ElementType: types.StringType,
 				Required:    true,
 				Validators: []validator.Set{
 					setvalidator.SizeAtLeast(1),
 					setvalidator.ValueStringsAre(
-						stringvalidator.LengthAtLeast(1),
-						stringvalidator.NoneOf(""),
-						noPipeValidator{},
+						stringvalidator.RegexMatches(streamNameRE,
+							"must contain only letters, digits, \"_\" and \"-\" (streams are matched as a regex "+
+								"alternation, so other characters could widen the policy)"),
 					),
 				},
 			},
@@ -191,6 +203,15 @@ func (r *PolicyResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
+	// The policy exists now. Save it to state before reading it back, so a
+	// failed read leaves it tracked (Terraform marks it tainted and replaces
+	// it next time) instead of orphaned and blocking the next create with 409.
+	plan.ID = types.StringValue(p.Name)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	r.readInto(ctx, p.Name, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
@@ -241,6 +262,12 @@ func (r *PolicyResource) Update(ctx context.Context, req resource.UpdateRequest,
 
 	if _, err := r.client.UpdatePolicy(ctx, p); err != nil {
 		resp.Diagnostics.AddError("Failed to update policy", err.Error())
+		return
+	}
+
+	// Record what was written before reading it back (see Create).
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -309,10 +336,12 @@ func (m *PolicyResourceModel) toAPI(ctx context.Context) (client.Policy, diag.Di
 
 // fromAPI copies the server's policy into the model. The kf_stream filter
 // becomes streams; every other filter, for custom policies, becomes filters.
-// An empty filter list is stored as null so a config without filters shows
-// no diff.
+// The API can't tell "no filters" from "filters = []", so when there are none
+// the model keeps whichever of the two it already held (the config's value
+// after a write, the prior state on refresh, null on import).
 func (m *PolicyResourceModel) fromAPI(p *client.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
+	hadEmptyList := !m.Filters.IsNull() && !m.Filters.IsUnknown()
 
 	m.ID = types.StringValue(p.Name)
 	m.Name = types.StringValue(p.Name)
@@ -359,30 +388,15 @@ func (m *PolicyResourceModel) fromAPI(p *client.Policy) diag.Diagnostics {
 	diags.Append(d...)
 	m.Streams = set
 
-	if len(data) == 0 {
+	switch {
+	case len(data) == 0 && hadEmptyList:
+		m.Filters = types.ListValueMust(types.ObjectType{AttrTypes: policyFilterAttrTypes}, []attr.Value{})
+	case len(data) == 0:
 		m.Filters = types.ListNull(types.ObjectType{AttrTypes: policyFilterAttrTypes})
-	} else {
+	default:
 		list, d := types.ListValue(types.ObjectType{AttrTypes: policyFilterAttrTypes}, data)
 		diags.Append(d...)
 		m.Filters = list
 	}
 	return diags
-}
-
-// noPipeValidator rejects "|" in a stream name: streams are stored joined by
-// "|" in one filter value.
-type noPipeValidator struct{}
-
-func (noPipeValidator) Description(context.Context) string { return "must not contain \"|\"" }
-func (v noPipeValidator) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-func (noPipeValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	if strings.Contains(req.ConfigValue.ValueString(), "|") {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid stream name",
-			fmt.Sprintf("Stream %q must not contain \"|\". List each stream separately.", req.ConfigValue.ValueString()))
-	}
 }

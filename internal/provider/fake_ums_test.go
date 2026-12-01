@@ -24,6 +24,8 @@ type fakeUMS struct {
 	policies map[string]client.Policy
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
+	// failGets makes the next n policy GETs return 500 (not retried).
+	failGets int
 }
 
 func newFakeUMS(t *testing.T) *fakeUMS {
@@ -81,6 +83,11 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.Method {
 		case http.MethodGet:
+			if f.failGets > 0 {
+				f.failGets--
+				http.Error(w, "Failed to get policy", http.StatusInternalServerError)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(p)
 		case http.MethodPut:
 			var in client.Policy
