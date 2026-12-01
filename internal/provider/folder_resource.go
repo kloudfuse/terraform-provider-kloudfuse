@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"regexp"
 	"strings"
@@ -125,14 +126,23 @@ func (r *FolderResource) Create(ctx context.Context, req resource.CreateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Pick the uid here when none is configured, so a create whose response
+	// is lost can still be found (and adopted) by uid.
 	uid := ""
 	if !plan.UID.IsUnknown() && !plan.UID.IsNull() {
 		uid = plan.UID.ValueString()
 	}
+	if uid == "" {
+		uid = newFolderUID()
+	}
 	f, err := r.client.CreateFolder(ctx, uid, plan.Title.ValueString(), plan.ParentFolderUID.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Failed to create folder", folderError(err, plan.Title.ValueString()))
-		return
+		existing, gerr := r.client.GetFolder(ctx, uid)
+		if gerr != nil || existing.Title != plan.Title.ValueString() || existing.ParentUID != plan.ParentFolderUID.ValueString() {
+			resp.Diagnostics.AddError("Failed to create folder", folderError(err, plan.Title.ValueString()))
+			return
+		}
+		f = existing // created, but the response was lost
 	}
 	plan.fromAPI(f)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -170,15 +180,47 @@ func (r *FolderResource) Update(ctx context.Context, req resource.UpdateRequest,
 	}
 	uid := state.UID.ValueString()
 
-	if !plan.ParentFolderUID.Equal(state.ParentFolderUID) {
-		if err := r.client.MoveFolder(ctx, uid, plan.ParentFolderUID.ValueString()); err != nil {
-			resp.Diagnostics.AddError("Failed to move folder", folderError(err, plan.Title.ValueString()))
+	moving := !plan.ParentFolderUID.Equal(state.ParentFolderUID)
+	renaming := !plan.Title.Equal(state.Title)
+	newTitle, oldTitle := plan.Title.ValueString(), state.Title.ValueString()
+	newParent := plan.ParentFolderUID.ValueString()
+	move := func(title string) bool {
+		if err := r.client.MoveFolder(ctx, uid, newParent); err != nil {
+			resp.Diagnostics.AddError("Failed to move folder", folderError(err, title))
+			return false
+		}
+		return true
+	}
+	rename := func() bool {
+		if _, err := r.client.UpdateFolderTitle(ctx, uid, newTitle); err != nil {
+			resp.Diagnostics.AddError("Failed to rename folder", folderError(err, newTitle))
+			return false
+		}
+		return true
+	}
+	switch {
+	case moving && renaming:
+		// Titles are unique per parent, so the order matters: rename first
+		// (it collides only if the old parent has the new title), and if
+		// that collides, move first (which collides only if the new parent
+		// has the old title).
+		if _, err := r.client.UpdateFolderTitle(ctx, uid, newTitle); err != nil {
+			if !client.IsConflict(err) {
+				resp.Diagnostics.AddError("Failed to rename folder", err.Error())
+				return
+			}
+			if !move(oldTitle) || !rename() {
+				return
+			}
+		} else if !move(newTitle) {
 			return
 		}
-	}
-	if !plan.Title.Equal(state.Title) {
-		if _, err := r.client.UpdateFolderTitle(ctx, uid, plan.Title.ValueString()); err != nil {
-			resp.Diagnostics.AddError("Failed to rename folder", folderError(err, plan.Title.ValueString()))
+	case moving:
+		if !move(newTitle) {
+			return
+		}
+	case renaming:
+		if !rename() {
 			return
 		}
 	}
@@ -237,3 +279,17 @@ func noSlash() validator.String {
 }
 
 var noSlashRE = regexp.MustCompile(`^[^/]*$`)
+
+// newFolderUID returns a random uid in Grafana's style (14 lowercase
+// alphanumerics).
+func newFolderUID() string {
+	const letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+	b := make([]byte, 14)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	for i := range b {
+		b[i] = letters[int(b[i])%len(letters)]
+	}
+	return string(b)
+}

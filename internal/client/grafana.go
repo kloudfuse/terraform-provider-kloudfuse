@@ -172,7 +172,7 @@ func NormalizeDashboardJSON(model map[string]any, keepUID bool) (string, error) 
 	}
 	delete(m, "id")
 	delete(m, "version")
-	if !keepUID {
+	if uid, ok := m["uid"].(string); !keepUID || !ok || uid == "" {
 		delete(m, "uid")
 	}
 	b, err := json.Marshal(m)

@@ -260,6 +260,21 @@ func (r *FolderPermissionResource) apply(ctx context.Context, plan *FolderPermis
 	if diags.HasError() {
 		return
 	}
+	// Re-check now that every value is known: validation skips grants with
+	// unknown values at plan time.
+	for _, p := range perms {
+		n := 0
+		for _, v := range []types.String{p.Role, p.Team, p.User} {
+			if !v.IsNull() && v.ValueString() != "" {
+				n++
+			}
+		}
+		if n != 1 {
+			diags.AddAttributeError(path.Root("permissions"), "Invalid grant",
+				"Each permission names exactly one of role, team or user.")
+			return
+		}
+	}
 	items := make([]client.FolderPermissionItem, 0, len(perms))
 	for _, p := range perms {
 		item := client.FolderPermissionItem{Permission: permissionLevels[p.Permission.ValueString()]}

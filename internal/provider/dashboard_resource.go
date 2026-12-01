@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -251,7 +252,7 @@ func (r *DashboardResource) readInto(ctx context.Context, m *DashboardResourceMo
 	if !m.ConfigJSON.IsNull() && !m.ConfigJSON.IsUnknown() && m.ConfigJSON.ValueString() != "" {
 		if parsed, err := parseDashboard(m.ConfigJSON.ValueString()); err == nil {
 			current = parsed
-			_, keepUID = parsed["uid"]
+			_, keepUID = configuredUID(parsed)
 		}
 	}
 	server, err := client.NormalizeDashboardJSON(d.Dashboard, keepUID)
@@ -281,10 +282,17 @@ func (r *DashboardResource) readInto(ctx context.Context, m *DashboardResourceMo
 	return true
 }
 
+// parseDashboard decodes a dashboard model, keeping numbers exact
+// (json.Number) so large integers aren't rounded through float64.
 func parseDashboard(s string) (map[string]any, error) {
 	var m map[string]any
-	if err := json.Unmarshal([]byte(s), &m); err != nil {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("config_json must be a JSON object: %w", err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("config_json must be a single JSON object")
 	}
 	if m == nil {
 		return nil, fmt.Errorf("config_json must be a JSON object, not null")
@@ -340,11 +348,30 @@ func (dashboardUIDChangeReplaces) PlanModifyString(ctx context.Context, req plan
 	if err1 != nil || err2 != nil {
 		return
 	}
-	newUID, hasNew := planned["uid"]
-	oldUID, hasOld := prior["uid"]
-	if hasNew && hasOld && newUID != oldUID {
+	newUID, hasNew := configuredUID(planned)
+	if !hasNew {
+		return
+	}
+	oldUID, hasOld := configuredUID(prior)
+	if !hasOld {
+		// The dashboard was created without a uid (Grafana generated one):
+		// a newly configured uid must match it, or it's a new dashboard.
+		var stateUID types.String
+		if d := req.State.GetAttribute(ctx, path.Root("uid"), &stateUID); d.HasError() || stateUID.IsNull() || stateUID.IsUnknown() {
+			return
+		}
+		oldUID = stateUID.ValueString()
+	}
+	if newUID != oldUID {
 		resp.RequiresReplace = true
 	}
 }
 
 func errorsAs(err error, target any) bool { return errors.As(err, target) }
+
+// configuredUID returns the dashboard's uid when the model sets one: a
+// non-empty string. "" and null mean "let Grafana generate it".
+func configuredUID(model map[string]any) (string, bool) {
+	uid, ok := model["uid"].(string)
+	return uid, ok && uid != ""
+}

@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,7 +83,7 @@ resource "kloudfuse_folder" "test" {
   title = "Generated"
 }
 `,
-			Check: resource.TestMatchResourceAttr(folderAddr, "uid", regexp.MustCompile(`^gen\d+$`)),
+			Check: resource.TestMatchResourceAttr(folderAddr, "uid", regexp.MustCompile(`^[a-z0-9]{14}$`)),
 		}},
 	})
 }
@@ -138,6 +139,86 @@ resource "kloudfuse_folder" "test" {
 			},
 		},
 	})
+}
+
+// Grafana creates the folder but the response is lost: the provider picked
+// the uid, so it finds and adopts the folder instead of orphaning it.
+func TestFolderResource_LostCreateResponseAdopted(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.loseFolderCreateResponse = true
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "test" {
+  title = "Adopted"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: func(s *terraform.State) error {
+					uid := s.RootModule().Resources[folderAddr].Primary.Attributes["uid"]
+					if f := ums.folder(uid); f == nil || f.Title != "Adopted" {
+						return fmt.Errorf("folder %q not adopted", uid)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// Moving and renaming at once where only one order works.
+func TestFolderResource_MoveAndRenameOrder(t *testing.T) {
+	cases := map[string]struct{ blocker, blockerParent string }{
+		// New parent already has a folder with the OLD title: rename first.
+		"rename first": {"Old", "dst"},
+		// Old parent already has a folder with the NEW title: move first.
+		"move first": {"New", ""},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			cfg := func(title, parent string) string {
+				return providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "dst" {
+  uid   = "dst"
+  title = "Destination"
+}
+
+resource "kloudfuse_folder" "blocker" {
+  uid               = "blocker"
+  title             = "` + tc.blocker + `"
+  parent_folder_uid = "` + tc.blockerParent + `"
+  depends_on        = [kloudfuse_folder.dst]
+}
+
+resource "kloudfuse_folder" "test" {
+  uid               = "mover"
+  title             = "` + title + `"
+  parent_folder_uid = ` + parent + `
+  depends_on        = [kloudfuse_folder.blocker]
+}
+`
+			}
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{Config: cfg("Old", `""`)},
+					{
+						Config: cfg("New", `kloudfuse_folder.dst.uid`),
+						Check: func(*terraform.State) error {
+							if f := ums.folder("mover"); f.Title != "New" || f.ParentUID != "dst" {
+								return fmt.Errorf("folder = %+v", f)
+							}
+							return nil
+						},
+					},
+				},
+			})
+		})
+	}
 }
 
 // --- dashboards ---
@@ -342,6 +423,58 @@ func TestDashboardResource_GeneratedUID(t *testing.T) {
 	})
 }
 
+// "uid": "" (or null) means "generate one", same as leaving it out: stable
+// after apply, no replacement loop.
+func TestDashboardResource_EmptyUIDIsGenerated(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := dashCfg(ums.URL(), `jsonencode({ uid = "", title = "Empty uid", panels = [] })`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: resource.TestMatchResourceAttr(dashAddr, "uid", regexp.MustCompile(`^dash\d+$`))},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// Adding a uid to a dashboard created without one: a different uid is a new
+// dashboard.
+func TestDashboardResource_AddedUIDReplaces(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: dashCfg(ums.URL(), `jsonencode({ title = "T", panels = [] })`)},
+			{
+				Config: dashCfg(ums.URL(), `jsonencode({ uid = "chosen", title = "T", panels = [] })`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(dashAddr, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.TestCheckResourceAttr(dashAddr, "uid", "chosen"),
+			},
+		},
+	})
+}
+
+func TestDashboardJSONEquivalent_LargeIntegers(t *testing.T) {
+	a := `{"uid":"x","panels":[{"id":9007199254740992}]}`
+	b := `{"uid":"x","panels":[{"id":9007199254740993}]}`
+	if dashboardJSONEquivalent(a, b) {
+		t.Error("distinct large integers compared equal")
+	}
+	if !dashboardJSONEquivalent(a, `{ "panels": [ {"id": 9007199254740992} ], "uid": "x" }`) {
+		t.Error("same content compared different")
+	}
+	m, err := parseDashboard(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := client.NormalizeDashboardJSON(m, true)
+	if err != nil || !strings.Contains(out, "9007199254740993") {
+		t.Errorf("large integer not preserved: %s (%v)", out, err)
+	}
+}
+
 // Changing the uid inside the JSON creates a new dashboard.
 func TestDashboardResource_UIDChangeReplaces(t *testing.T) {
 	ums := newFakeUMS(t)
@@ -424,6 +557,28 @@ resource "kloudfuse_dashboard" "first" {
 resource "kloudfuse_dashboard" "test" {
   config_json = jsonencode({ uid = "taken", title = "Second", panels = [] })
   depends_on  = [kloudfuse_dashboard.first]
+}
+`,
+				ExpectError: regexp.MustCompile(`(?s)already\s+exists.*overwrite\s+=\s+true`),
+			},
+		},
+	})
+}
+
+// Same title in the same folder, no uid: refused without overwrite.
+func TestDashboardResource_ExistingTitleInFolder(t *testing.T) {
+	ums := newFakeUMS(t)
+	base := dashCfg(ums.URL(), `jsonencode({ uid = "orig", title = "Same", panels = [] })`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: base},
+			{
+				Config: base + `
+resource "kloudfuse_dashboard" "dup" {
+  folder      = kloudfuse_folder.f.uid
+  config_json = jsonencode({ title = "Same", panels = [] })
+  depends_on  = [kloudfuse_dashboard.test]
 }
 `,
 				ExpectError: regexp.MustCompile(`(?s)already\s+exists.*overwrite\s+=\s+true`),

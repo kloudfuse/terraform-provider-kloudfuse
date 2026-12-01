@@ -79,8 +79,8 @@ func dashboardJSONEquivalent(a, b string) bool {
 	if errA != nil || errB != nil {
 		return a == b
 	}
-	_, ua := ma["uid"]
-	_, ub := mb["uid"]
+	_, ua := configuredUID(ma)
+	_, ub := configuredUID(mb)
 	keepUID := ua && ub
 	na, errA := client.NormalizeDashboardJSON(ma, keepUID)
 	nb, errB := client.NormalizeDashboardJSON(mb, keepUID)

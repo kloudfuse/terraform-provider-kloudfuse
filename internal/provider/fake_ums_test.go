@@ -56,11 +56,12 @@ type fakeUMS struct {
 	capsRequestCount int
 
 	// Grafana (through the UMS proxy).
-	folders         map[string]*client.Folder
-	folderKFObjects map[string]bool // folder uid -> holds Kloudfuse objects (delete refused)
-	folderPerms     map[string][]client.FolderPermissionItem
-	dashboards      map[string]*fakeDashboard
-	grafanaIDs      int64
+	folders                  map[string]*client.Folder
+	folderKFObjects          map[string]bool // folder uid -> holds Kloudfuse objects (delete refused)
+	folderPerms              map[string][]client.FolderPermissionItem
+	dashboards               map[string]*fakeDashboard
+	grafanaIDs               int64
+	loseFolderCreateResponse bool // create the folder, then answer 502
 
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
@@ -1255,6 +1256,11 @@ func (f *fakeUMS) serveFolders(w http.ResponseWriter, r *http.Request, seg []str
 			URL: "/grafana/dashboards/f/" + req.UID, Version: 1}
 		f.folders[req.UID] = fl
 		f.folderPerms[req.UID] = append([]client.FolderPermissionItem(nil), defaultFolderPermissions...)
+		if f.loseFolderCreateResponse {
+			f.loseFolderCreateResponse = false
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(fl)
 		return
 	}
@@ -1356,6 +1362,24 @@ func (f *fakeUMS) serveDashboards(w http.ResponseWriter, r *http.Request, seg []
 		}
 		uid, _ := body.Dashboard["uid"].(string)
 		existing, exists := f.dashboards[uid]
+		if !exists { // Grafana also matches by title within the folder
+			title, _ := body.Dashboard["title"].(string)
+			for duid, d := range f.dashboards {
+				if d.model["title"] == title && d.folderUID == body.FolderUID {
+					existing, exists = d, true
+					if uid == "" || body.Overwrite {
+						if body.Overwrite {
+							delete(f.dashboards, duid)
+							exists = false
+							if uid == "" {
+								uid = duid
+							}
+						}
+					}
+					break
+				}
+			}
+		}
 		if exists && !body.Overwrite {
 			w.WriteHeader(http.StatusPreconditionFailed)
 			_, _ = w.Write([]byte(`{"message":"A dashboard with the same uid already exists","status":"name-exists"}`))
