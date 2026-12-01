@@ -223,6 +223,8 @@ func TestUserResource_Validation(t *testing.T) {
 		"no local":        {"@example.com", `lowercase email`},
 		"two ats":         {"a@b@example.com", `lowercase email`},
 		"slash":           {"alice/ops@example.com", `lowercase email`},
+		"dot":             {".", `none of`},
+		"dot dot":         {"..", `none of`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{
@@ -478,4 +480,24 @@ resource "kloudfuse_user" "test" {
 `,
 		}},
 	})
+}
+
+// "." and ".." would be path segments a proxy can normalize away, so import
+// refuses them too.
+func TestUserResource_ImportDotSegment(t *testing.T) {
+	ums := newFakeUMS(t)
+	for _, id := range []string{".", ".."} {
+		t.Run(id, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config:        userConfig(ums.URL(), ""),
+					ResourceName:  userAddr,
+					ImportState:   true,
+					ImportStateId: id,
+					ExpectError:   regexp.MustCompile(`(?i)invalid`),
+				}},
+			})
+		})
+	}
 }
