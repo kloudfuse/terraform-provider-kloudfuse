@@ -1,0 +1,1 @@
+terraform import kloudfuse_query_class_defaults.this class-defaults

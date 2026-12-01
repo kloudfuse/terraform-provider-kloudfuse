@@ -1,0 +1,295 @@
+package provider
+
+import (
+	"fmt"
+
+	"regexp"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+const (
+	qpAddr = "kloudfuse_query_priority.test"
+	cdAddr = "kloudfuse_query_class_defaults.test"
+)
+
+func teamQPConfig(url, slots string) string {
+	return providerConfig(url) + `
+resource "kloudfuse_team" "t" {
+  name = "payments"
+}
+
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "team"
+  entity_name = kloudfuse_team.t.name
+  slots = [` + slots + `]
+}
+`
+}
+
+func TestQueryPriorityResource_Lifecycle(t *testing.T) {
+	ums := newFakeUMS(t)
+	rows := func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") }
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if r := rows(); len(r) != 0 {
+				return fmt.Errorf("rows left after destroy: %v", r)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: teamQPConfig(ums.URL(), `
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 60000 },
+    { class = "interactive", stream = "logs", priority = "medium" },
+    { class = "machine", stream = "metrics", priority = "low", timeout_ms = 30000 },`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(qpAddr, "id", "team/payments"),
+					resource.TestCheckResourceAttr(qpAddr, "slots.#", "3"),
+					expectStrings("rows", rows,
+						"interactive/*=high,60000", "interactive/logs=medium,-", "machine/metrics=low,30000"),
+				),
+			},
+			{
+				// logs: priority removed, timeout added (needs delete+rewrite,
+				// since a merge PUT can't clear a field); machine row dropped;
+				// "*" unchanged.
+				Config: teamQPConfig(ums.URL(), `
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 60000 },
+    { class = "interactive", stream = "logs", timeout_ms = 90000 },`),
+				Check: expectStrings("rows", rows, "interactive/*=high,60000", "interactive/logs=-,90000"),
+			},
+			{ResourceName: qpAddr, ImportState: true, ImportStateId: "team/payments", ImportStateVerify: true},
+		},
+	})
+	if ums.writesWithoutHeader != 0 {
+		t.Errorf("%d writes were sent without %s", ums.writesWithoutHeader, client.HeaderManagedBy)
+	}
+}
+
+// A row added outside Terraform is drift: the next apply removes it.
+func TestQueryPriorityResource_DriftRemoved(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "high" },`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() {
+					ums.setQPRow(client.EntityTypeTeam, "payments", "machine", "logs", qslot("blocked", 1))
+				},
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg,
+				Check: expectStrings("rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") },
+					"interactive/*=high,-"),
+			},
+		},
+	})
+}
+
+func TestQueryPriorityResource_ServiceAccount(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_service_account" "ci" {
+  name = "ci"
+}
+
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "service_account"
+  entity_name = kloudfuse_service_account.ci.name
+  slots = [{ class = "machine", stream = "*", priority = "low", timeout_ms = 300000 }]
+}
+`,
+			Check: expectStrings("rows", func() []string { return ums.qpRows(client.EntityTypeServiceAccount, "ci") },
+				"machine/*=low,300000"),
+		}},
+	})
+}
+
+// UMS checks a service account exists with a substring search, so "ci"
+// passes when only "aci" exists. The provider checks the exact name.
+func TestQueryPriorityResource_ServiceAccountExactName(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addSA("aci")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "service_account"
+  entity_name = "ci"
+  slots = [{ class = "machine", stream = "*", priority = "low" }]
+}
+`,
+			ExpectError: regexp.MustCompile(`No service account named "ci"`),
+		}},
+	})
+	if r := ums.qpRows(client.EntityTypeServiceAccount, "ci"); len(r) != 0 {
+		t.Errorf("rows written for a missing account: %v", r)
+	}
+}
+
+func TestQueryPriorityResource_Validation(t *testing.T) {
+	cases := map[string]struct{ entity, slots, want string }{
+		"interactive on SA": {"service_account", `{ class = "interactive", stream = "*", priority = "low" }`, `machine`},
+		"empty slot":        {"team", `{ class = "interactive", stream = "*" }`, `sets\s+neither`},
+		"duplicate":         {"team", `{ class = "interactive", stream = "*", priority = "low" }, { class = "interactive", stream = "*", priority = "high" }`, `more\s+than\s+once`},
+		"bad priority":      {"team", `{ class = "interactive", stream = "*", priority = "urgent" }`, `value must be one of`},
+		"scheduled class":   {"team", `{ class = "scheduled", stream = "*", priority = "low" }`, `value must be one of`},
+		"no slots":          {"team", ``, `at least 1`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: providerConfig("https://kfuse.example.com") + `
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "` + tc.entity + `"
+  entity_name = "x"
+  slots = [` + tc.slots + `]
+}
+`,
+					PlanOnly:    true,
+					ExpectError: regexp.MustCompile(tc.want),
+				}},
+			})
+		})
+	}
+}
+
+// --- class defaults ---
+
+const defaultSlots = `
+    { class = "interactive", stream = "*", priority = "medium", timeout_ms = 60000 },
+    { class = "machine", stream = "*", priority = "low", timeout_ms = 120000 },
+    { class = "scheduled", stream = "*", priority = "low", timeout_ms = 300000 },`
+
+func cdConfig(url, extra string) string {
+	return providerConfig(url) + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [` + defaultSlots + extra + `]
+}
+`
+}
+
+func TestQueryClassDefaultsResource_Lifecycle(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			// Destroy leaves the defaults in place.
+			if r := ums.defaultRows(); len(r) == 0 {
+				return fmt.Errorf("defaults removed on destroy")
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				// Adopt the seeded defaults and add a per-stream row.
+				Config: cdConfig(ums.URL(), `
+    { class = "interactive", stream = "metrics", priority = "high", timeout_ms = 120000 },`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(cdAddr, "id", "class-defaults"),
+					expectStrings("defaults", ums.defaultRows,
+						"interactive/*=medium,60000", "interactive/metrics=high,120000",
+						"machine/*=low,120000", "scheduled/*=low,300000"),
+				),
+			},
+			{
+				// Change a wildcard (rewritten in place: it can't be deleted)
+				// and drop the per-stream row.
+				Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 45000 },
+    { class = "machine", stream = "*", priority = "low", timeout_ms = 120000 },
+    { class = "scheduled", stream = "*", priority = "low", timeout_ms = 300000 },
+  ]
+}
+`,
+				Check: expectStrings("defaults", ums.defaultRows,
+					"interactive/*=high,45000", "machine/*=low,120000", "scheduled/*=low,300000"),
+			},
+			{ResourceName: cdAddr, ImportState: true, ImportStateId: "class-defaults", ImportStateVerify: true},
+		},
+	})
+}
+
+func TestQueryClassDefaultsResource_RequiresWildcards(t *testing.T) {
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig("https://kfuse.example.com") + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [{ class = "interactive", stream = "*", priority = "medium", timeout_ms = 60000 }]
+}
+`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`(?s)Missing "\*" rows.*machine, scheduled`),
+		}},
+	})
+}
+
+func TestQueryClassDefaultsResource_BothFieldsRequired(t *testing.T) {
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig("https://kfuse.example.com") + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [{ class = "interactive", stream = "*", priority = "medium" }]
+}
+`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`timeout_ms`),
+		}},
+	})
+}
+
+// TestAccQueryPriority sets per-team rows on a real install, changes them,
+// imports, and destroys. Class defaults are read and re-applied unchanged so
+// the test doesn't alter cluster behaviour. Needs TF_ACC=1 and an Admin token.
+func TestAccQueryPriority(t *testing.T) {
+	name := fmt.Sprintf("tf-acc-qp-%d", time.Now().UnixNano())
+	cfg := func(timeout string) string {
+		return `
+resource "kloudfuse_team" "t" {
+  name = "` + name + `"
+}
+
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "team"
+  entity_name = kloudfuse_team.t.name
+  slots = [
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = ` + timeout + ` },
+    { class = "machine", stream = "logs", priority = "low" },
+  ]
+}
+`
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+		},
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("60000"), Check: resource.TestCheckResourceAttr(qpAddr, "slots.#", "2")},
+			{Config: cfg("90000"), Check: resource.TestCheckResourceAttr(qpAddr, "slots.#", "2")},
+			{ResourceName: qpAddr, ImportState: true, ImportStateId: "team/" + name, ImportStateVerify: true},
+		},
+	})
+}

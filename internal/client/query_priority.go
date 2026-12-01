@@ -1,0 +1,92 @@
+package client
+
+import (
+	"context"
+	"net/url"
+)
+
+// Query priority and timeouts, per entity and as cluster-wide class
+// defaults. See user-mgmt-service api/query_priority.yaml.
+//
+// Slots are keyed by class then stream. A PUT merges: a slot object writes
+// only the fields present, null deletes the row, and omitted keys are left
+// alone. UMS validates and writes slot by slot without a transaction, so
+// callers should validate everything before sending.
+
+// Query classes.
+const (
+	QueryClassInteractive = "interactive"
+	QueryClassMachine     = "machine"
+	QueryClassScheduled   = "scheduled"
+)
+
+// QueryStreamAll is the wildcard stream: the fallback for streams without
+// their own row. For class defaults it can't be deleted.
+const QueryStreamAll = "*"
+
+// QueryPriorities in descending rank; "blocked" rejects the query.
+var QueryPriorities = []string{"blocked", "high", "medium", "low"}
+
+// QuerySlot is one (class, stream) row. Either field may be unset for
+// per-entity rows; class defaults need both.
+type QuerySlot struct {
+	Priority  *string `json:"priority,omitempty"`
+	TimeoutMs *int64  `json:"timeout_ms,omitempty"`
+}
+
+// QuerySlots maps class -> stream -> slot.
+type QuerySlots map[string]map[string]QuerySlot
+
+// QuerySlotsUpdate maps class -> stream -> slot, where a nil slot deletes
+// the row.
+type QuerySlotsUpdate map[string]map[string]*QuerySlot
+
+var queryPriorityEntityPath = map[string]string{
+	EntityTypeUser:           "/rbac/users",
+	EntityTypeTeam:           teamsPath,
+	EntityTypeServiceAccount: serviceAccountsPath,
+}
+
+func queryPriorityPath(entityType, entityName string) string {
+	return queryPriorityEntityPath[entityType] + "/" + url.PathEscape(entityName) + "/query-priority"
+}
+
+// GetQueryPriority returns the rows configured directly on an entity (not
+// the effective, inherited values).
+func (c *Client) GetQueryPriority(ctx context.Context, entityType, entityName string) (QuerySlots, error) {
+	var out struct {
+		Slots QuerySlots `json:"slots"`
+	}
+	if err := c.Get(ctx, queryPriorityPath(entityType, entityName), nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Slots == nil {
+		out.Slots = QuerySlots{}
+	}
+	return out.Slots, nil
+}
+
+// UpdateQueryPriority applies a merge update to an entity's rows.
+func (c *Client) UpdateQueryPriority(ctx context.Context, entityType, entityName string, update QuerySlotsUpdate) error {
+	return c.Put(ctx, queryPriorityPath(entityType, entityName), update, nil)
+}
+
+const classDefaultsPath = "/rbac/admin/class-defaults"
+
+// GetClassDefaults returns the cluster-wide class defaults.
+func (c *Client) GetClassDefaults(ctx context.Context) (QuerySlots, error) {
+	var out QuerySlots
+	if err := c.Get(ctx, classDefaultsPath, nil, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = QuerySlots{}
+	}
+	return out, nil
+}
+
+// UpdateClassDefaults applies a merge update to the class defaults. The "*"
+// row of a class can't be deleted.
+func (c *Client) UpdateClassDefaults(ctx context.Context, update QuerySlotsUpdate) error {
+	return c.Put(ctx, classDefaultsPath, update, nil)
+}

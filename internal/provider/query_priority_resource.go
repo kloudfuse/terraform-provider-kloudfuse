@@ -1,0 +1,309 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+var (
+	_ resource.Resource                   = &QueryPriorityResource{}
+	_ resource.ResourceWithConfigure      = &QueryPriorityResource{}
+	_ resource.ResourceWithImportState    = &QueryPriorityResource{}
+	_ resource.ResourceWithValidateConfig = &QueryPriorityResource{}
+)
+
+// entityTypes maps the provider's entity_type names to UMS's.
+var entityTypes = map[string]string{
+	"user":            client.EntityTypeUser,
+	"team":            client.EntityTypeTeam,
+	"service_account": client.EntityTypeServiceAccount,
+}
+
+// NewQueryPriorityResource returns the kloudfuse_query_priority resource.
+func NewQueryPriorityResource() resource.Resource {
+	return &QueryPriorityResource{}
+}
+
+// QueryPriorityResource manages the query priority and timeout rows set
+// directly on one user, team or service account.
+type QueryPriorityResource struct {
+	client *client.Client
+}
+
+// QueryPriorityResourceModel is the resource's state.
+type QueryPriorityResourceModel struct {
+	ID         types.String `tfsdk:"id"`
+	EntityType types.String `tfsdk:"entity_type"`
+	EntityName types.String `tfsdk:"entity_name"`
+	Slots      types.Set    `tfsdk:"slots"`
+}
+
+func (r *QueryPriorityResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_query_priority"
+}
+
+func querySlotsAttribute(description string, classes []string, requireBoth bool) schema.SetNestedAttribute {
+	prio := schema.StringAttribute{
+		MarkdownDescription: "`blocked` (reject the query), `high`, `medium` or `low`.",
+		Optional:            !requireBoth,
+		Required:            requireBoth,
+		Validators:          []validator.String{stringvalidator.OneOf(client.QueryPriorities...)},
+	}
+	timeout := schema.Int64Attribute{
+		MarkdownDescription: "Timeout for each query call, in milliseconds.",
+		Optional:            !requireBoth,
+		Required:            requireBoth,
+		Validators:          []validator.Int64{int64validator.AtLeast(1)},
+	}
+	return schema.SetNestedAttribute{
+		MarkdownDescription: description,
+		Required:            true,
+		NestedObject: schema.NestedAttributeObject{
+			Attributes: map[string]schema.Attribute{
+				"class": schema.StringAttribute{
+					MarkdownDescription: "Request class: " + strings.Join(classes, ", ") + ".",
+					Required:            true,
+					Validators:          []validator.String{stringvalidator.OneOf(classes...)},
+				},
+				"stream": schema.StringAttribute{
+					MarkdownDescription: "Data stream, such as `logs`, `metrics`, `apm`, `events`, `rum` or `agent`, " +
+						"or `*` for every stream without its own row.",
+					Required:   true,
+					Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
+				},
+				"priority":   prio,
+				"timeout_ms": timeout,
+			},
+		},
+	}
+}
+
+func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "Query priority and timeout set directly on a user, team or service account. The resource " +
+			"owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's " +
+			"own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`).",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				MarkdownDescription: "`<entity_type>/<entity_name>`.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"entity_type": schema.StringAttribute{
+				MarkdownDescription: "`user`, `team` or `service_account`.",
+				Required:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:          []validator.String{stringvalidator.OneOf("user", "team", "service_account")},
+			},
+			"entity_name": schema.StringAttribute{
+				MarkdownDescription: "User email, team name or service account name.",
+				Required:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:          nameNoSlashTrimmed,
+			},
+			"slots": func() schema.SetNestedAttribute {
+				a := querySlotsAttribute("Rows by class and stream. Set `priority`, `timeout_ms` or both on each.",
+					[]string{client.QueryClassInteractive, client.QueryClassMachine}, false)
+				a.Validators = []validator.Set{setvalidator.SizeAtLeast(1)}
+				return a
+			}(),
+		},
+	}
+}
+
+func (r *QueryPriorityResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var data QueryPriorityResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if k, dup := duplicateSlot(ctx, data.Slots, &resp.Diagnostics); dup {
+		resp.Diagnostics.AddAttributeError(path.Root("slots"), "Duplicate slot",
+			fmt.Sprintf("Class and stream %s are listed more than once.", k))
+	}
+	if data.Slots.IsNull() || data.Slots.IsUnknown() {
+		return
+	}
+	var models []QuerySlotModel
+	resp.Diagnostics.Append(data.Slots.ElementsAs(ctx, &models, false)...)
+	for _, m := range models {
+		if m.Priority.IsNull() && m.TimeoutMs.IsNull() {
+			resp.Diagnostics.AddAttributeError(path.Root("slots"), "Empty slot",
+				fmt.Sprintf("Slot (%s, %s) sets neither priority nor timeout_ms.", m.Class.ValueString(), m.Stream.ValueString()))
+		}
+		if data.EntityType.ValueString() == "service_account" && m.Class.ValueString() == client.QueryClassInteractive {
+			resp.Diagnostics.AddAttributeError(path.Root("slots"), "Interactive class on a service account",
+				"Service accounts only make machine queries: use class = \"machine\".")
+		}
+	}
+}
+
+func (r *QueryPriorityResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	c, ok := req.ProviderData.(*client.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected provider data",
+			fmt.Sprintf("Expected *client.Client, got %T. Please report this issue.", req.ProviderData))
+		return
+	}
+	r.client = c
+}
+
+func (r *QueryPriorityResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan QueryPriorityResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	plan.ID = types.StringValue(plan.EntityType.ValueString() + "/" + plan.EntityName.ValueString())
+	r.apply(ctx, &plan, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *QueryPriorityResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state QueryPriorityResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	have, err := r.client.GetQueryPriority(ctx, entityTypes[state.EntityType.ValueString()], state.EntityName.ValueString())
+	if err != nil {
+		if client.IsNotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		resp.Diagnostics.AddError("Failed to read query priority", err.Error())
+		return
+	}
+	slots := slotsFromAPI(have)
+	if len(slots) == 0 {
+		// No rows left (removed outside Terraform, or the entity was deleted,
+		// which deletes its rows): recreate on the next apply.
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	state.Slots = slotsToSet(slots, &resp.Diagnostics)
+	state.ID = types.StringValue(state.EntityType.ValueString() + "/" + state.EntityName.ValueString())
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *QueryPriorityResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan QueryPriorityResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	r.apply(ctx, &plan, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *QueryPriorityResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state QueryPriorityResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	entityType, name := entityTypes[state.EntityType.ValueString()], state.EntityName.ValueString()
+	have, err := r.client.GetQueryPriority(ctx, entityType, name)
+	if err != nil {
+		if !client.IsNotFound(err) {
+			resp.Diagnostics.AddError("Failed to read query priority", err.Error())
+		}
+		return
+	}
+	deletes, _ := slotUpdates(nil, slotsFromAPI(have), nil)
+	if len(deletes) == 0 {
+		return
+	}
+	if err := r.client.UpdateQueryPriority(ctx, entityType, name, deletes); err != nil && !client.IsNotFound(err) {
+		resp.Diagnostics.AddError("Failed to remove query priority", err.Error())
+	}
+}
+
+func (r *QueryPriorityResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	typ, name, _ := strings.Cut(req.ID, "/")
+	if _, ok := entityTypes[typ]; !ok || strings.Count(req.ID, "/") != 1 || !validImportName(name) {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("Expected <entity_type>/<entity_name> with entity_type user, team or service_account, got %q.", req.ID))
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("entity_type"), typ)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("entity_name"), name)...)
+}
+
+// apply makes the entity's rows exactly the planned slots, then reads them
+// back into the model.
+func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityResourceModel, diags *diag.Diagnostics) {
+	entityType, name := entityTypes[plan.EntityType.ValueString()], plan.EntityName.ValueString()
+
+	// UMS checks service accounts exist with a substring search
+	// (bugzilla#1831), so confirm the exact account here.
+	if entityType == client.EntityTypeServiceAccount {
+		sa, err := r.client.FindServiceAccount(ctx, name)
+		if err != nil {
+			diags.AddError("Failed to look up service account", err.Error())
+			return
+		}
+		if sa == nil {
+			diags.AddAttributeError(path.Root("entity_name"), "Unknown service account",
+				fmt.Sprintf("No service account named %q.", name))
+			return
+		}
+	}
+
+	have, err := r.client.GetQueryPriority(ctx, entityType, name)
+	if err != nil {
+		diags.AddError("Failed to read query priority", err.Error())
+		return
+	}
+	want := slotsFromSet(ctx, plan.Slots, diags)
+	if diags.HasError() {
+		return
+	}
+	deletes, writes := slotUpdates(want, slotsFromAPI(have), nil)
+	for _, u := range []client.QuerySlotsUpdate{deletes, writes} {
+		if len(u) == 0 {
+			continue
+		}
+		if err := r.client.UpdateQueryPriority(ctx, entityType, name, u); err != nil {
+			if client.IsNotFound(err) {
+				diags.AddAttributeError(path.Root("entity_name"), "Unknown entity",
+					fmt.Sprintf("No %s named %q.", plan.EntityType.ValueString(), name))
+				return
+			}
+			diags.AddError("Failed to update query priority", err.Error())
+			return
+		}
+	}
+
+	got, err := r.client.GetQueryPriority(ctx, entityType, name)
+	if err != nil {
+		diags.AddError("Failed to read query priority after update", err.Error())
+		return
+	}
+	plan.Slots = slotsToSet(slotsFromAPI(got), diags)
+}
