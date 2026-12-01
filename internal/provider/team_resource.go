@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
@@ -31,6 +32,10 @@ var (
 	_ resource.ResourceWithImportState = &TeamResource{}
 	_ resource.ResourceWithModifyPlan  = &TeamResource{}
 )
+
+// privateKeyPendingRename holds a rename target whose outcome couldn't be
+// confirmed, so Read can find the team under either name.
+const privateKeyPendingRename = "pending_rename"
 
 // teamNameRE is user-mgmt-service's group name rule (validGroupNameRegex)
 // without "/": UMS routes on the decoded path, so a name containing "/" can
@@ -198,13 +203,35 @@ func (r *TeamResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		name = state.ID.ValueString()
 	}
 
+	// A rename whose outcome couldn't be confirmed leaves the new name here.
+	pending := ""
+	if raw, d := req.Private.GetKey(ctx, privateKeyPendingRename); !d.HasError() && len(raw) > 0 {
+		if v, err := strconv.Unquote(string(raw)); err == nil {
+			pending = v
+		}
+	}
+
 	if _, err := r.client.GetTeam(ctx, name); err != nil {
-		if client.IsNotFound(err) {
+		if !client.IsNotFound(err) {
+			resp.Diagnostics.AddError("Failed to read team", err.Error())
+			return
+		}
+		if pending == "" {
 			resp.State.RemoveResource(ctx)
 			return
 		}
-		resp.Diagnostics.AddError("Failed to read team", err.Error())
-		return
+		if _, err := r.client.GetTeam(ctx, pending); err != nil {
+			if client.IsNotFound(err) {
+				resp.State.RemoveResource(ctx)
+				return
+			}
+			resp.Diagnostics.AddError("Failed to read team", err.Error())
+			return
+		}
+		name = pending // the rename did happen
+	}
+	if pending != "" {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, nil)...)
 	}
 
 	r.readInto(ctx, name, &state, &resp.Diagnostics)
@@ -237,7 +264,10 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 
 	switch {
 	case oldName != newName:
-		if !r.rename(ctx, oldName, newName, plan.Email.ValueString(), checkpoint, &resp.Diagnostics) {
+		setPending := func(name string) {
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, []byte(strconv.Quote(name)))...)
+		}
+		if !r.rename(ctx, oldName, newName, plan.Email.ValueString(), checkpoint, setPending, &resp.Diagnostics) {
 			return
 		}
 	case !plan.Email.Equal(state.Email):
@@ -261,51 +291,92 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// rename renames a team, keeping its policy assignments. UMS renames the
-// Grafana team but leaves policy mappings under the old name, which would
-// silently strip the team's access, so:
+// rename renames a team, keeping exactly its policy assignments. UMS renames
+// the Grafana team but leaves policy mappings under the old name (and lets
+// mappings exist for names no team has), so:
 //
-//  1. assign the team's policies to the new name first (UMS doesn't check
-//     the entity exists, and assigning is idempotent), so the renamed team
-//     never runs without its access;
-//  2. rename;
-//  3. checkpoint the new name in state;
-//  4. remove the old-name mappings.
+//  1. refuse if a team already uses the new name, before touching anything;
+//  2. make the mappings stored under the new name exactly the team's current
+//     set: remove leftovers from a deleted team of that name, add the rest
+//     (UMS doesn't check the entity exists, so this works before the rename),
+//     so the renamed team never runs without its access or with extra access;
+//  3. rename;
+//  4. checkpoint the new name in state;
+//  5. remove the old-name mappings.
 //
-// If the rename's outcome is unclear (for example the response was lost and
-// the client's retry hit the already-renamed team with a 404), both names
-// are checked to find out whether it happened.
-func (r *TeamResource) rename(ctx context.Context, oldName, newName, email string, checkpoint func(string) bool, diags *diag.Diagnostics) bool {
+// An unclear rename result (for example a lost response whose retried PUT
+// hits the already-renamed team with 404) is classified by looking at both
+// names. Assignments are undone only when the rename provably didn't happen;
+// if it can't be told, the pending name is kept in private state so the next
+// refresh can find the team under either name.
+func (r *TeamResource) rename(ctx context.Context, oldName, newName, email string, checkpoint func(string) bool,
+	setPending func(string), diags *diag.Diagnostics) bool {
+	if _, err := r.client.GetTeam(ctx, newName); err == nil {
+		diags.AddAttributeError(path.Root("name"), "Team name already in use",
+			fmt.Sprintf("Can't rename %q to %q: a team named %q already exists. Choose another name, or import that team.", oldName, newName, newName))
+		return false
+	} else if !client.IsNotFound(err) {
+		diags.AddError("Failed to check the new team name", err.Error())
+		return false
+	}
+
 	policies, err := r.client.GetEntityPolicyNames(ctx, client.EntityTypeTeam, oldName)
 	if err != nil {
 		diags.AddError("Failed to read team policies before rename", err.Error())
 		return false
 	}
-	// Only assignments we add get undone if the rename doesn't happen.
-	existing, err := r.client.GetEntityPolicyNames(ctx, client.EntityTypeTeam, newName)
+	stale, err := r.client.GetEntityPolicyNames(ctx, client.EntityTypeTeam, newName)
 	if err != nil {
-		diags.AddError("Failed to read policies under the new team name", err.Error())
+		diags.AddError("Failed to read policies stored under the new team name", err.Error())
 		return false
 	}
-	added, _ := diffExact(policies, existing)
+	added, leftover := diffExact(policies, stale)
+	// Leftovers belong to no team (a deleted team of that name); removing them
+	// is cleanup and isn't undone.
+	for _, p := range leftover {
+		if err := r.client.UnassignPolicy(ctx, p, client.EntityTypeTeam, newName); err != nil && !client.IsNotFound(err) {
+			diags.AddError("Failed to clear leftover policy under the new team name",
+				fmt.Sprintf("Policy %q is still assigned to the unused name %q from an earlier team, and removing it failed: %s. "+
+					"The team was not renamed.", p, newName, err))
+			return false
+		}
+	}
 	undo := func() {
+		var failed []string
 		for _, p := range added {
-			_ = r.client.UnassignPolicy(ctx, p, client.EntityTypeTeam, newName) // best effort
+			if err := r.client.UnassignPolicy(ctx, p, client.EntityTypeTeam, newName); err != nil && !client.IsNotFound(err) {
+				failed = append(failed, p)
+			}
+		}
+		if len(failed) > 0 {
+			diags.AddError("Failed to undo policy assignments",
+				fmt.Sprintf("The rename didn't happen, and policies %s are still assigned to the unused name %q. Remove them by hand.",
+					strings.Join(failed, ", "), newName))
 		}
 	}
 	for _, p := range added {
 		if err := r.client.AssignPolicy(ctx, p, client.EntityTypeTeam, newName); err != nil {
-			undo()
 			diags.AddError("Failed to assign policy to the new team name",
 				fmt.Sprintf("Before renaming %q to %q, assigning policy %q to the new name failed: %s. The team was not renamed.", oldName, newName, p, err))
+			undo()
 			return false
 		}
 	}
 
 	if _, err := r.client.UpdateTeam(ctx, oldName, client.TeamRequest{Name: newName, Email: email}); err != nil {
-		if !r.renamed(ctx, oldName, newName) {
-			undo()
+		switch r.renameOutcome(ctx, oldName, newName) {
+		case renameDone:
+			// The rename took effect; only its response was lost.
+		case renameNotDone:
 			diags.AddError("Failed to rename team", err.Error())
+			undo()
+			return false
+		default:
+			setPending(newName)
+			diags.AddError("Couldn't confirm the team rename",
+				fmt.Sprintf("Renaming %q to %q returned %s, and checking both names didn't settle whether it happened. "+
+					"The team has its policies under both names. Run apply again: the next refresh finds the team under "+
+					"whichever name it has.", oldName, newName, err))
 			return false
 		}
 	}
@@ -324,14 +395,41 @@ func (r *TeamResource) rename(ctx context.Context, oldName, newName, email strin
 	return true
 }
 
-// renamed reports whether a rename from oldName to newName took effect: the
-// new name exists and the old one is gone.
-func (r *TeamResource) renamed(ctx context.Context, oldName, newName string) bool {
-	if _, err := r.client.GetTeam(ctx, newName); err != nil {
-		return false
+type renameResult int
+
+const (
+	renameUnknown renameResult = iota
+	renameDone
+	renameNotDone
+)
+
+// renameOutcome looks at both names after an unclear rename. Only a clean
+// "new exists, old gone" or "old exists, new gone" decides it; any error or
+// other combination is unknown.
+func (r *TeamResource) renameOutcome(ctx context.Context, oldName, newName string) renameResult {
+	exists := func(name string) (bool, bool) { // (exists, known)
+		_, err := r.client.GetTeam(ctx, name)
+		switch {
+		case err == nil:
+			return true, true
+		case client.IsNotFound(err):
+			return false, true
+		default:
+			return false, false
+		}
 	}
-	_, err := r.client.GetTeam(ctx, oldName)
-	return client.IsNotFound(err)
+	newExists, newKnown := exists(newName)
+	oldExists, oldKnown := exists(oldName)
+	switch {
+	case !newKnown || !oldKnown:
+		return renameUnknown
+	case newExists && !oldExists:
+		return renameDone
+	case oldExists && !newExists:
+		return renameNotDone
+	default:
+		return renameUnknown
+	}
 }
 
 func (r *TeamResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

@@ -489,9 +489,9 @@ func TestTeamResource_RenameCheckpointsBeforeCleanup(t *testing.T) {
 	})
 }
 
-// A rename that definitely fails (the new name is taken) undoes the policy
-// assignments made to the new name in advance and leaves the team as it was.
-func TestTeamResource_FailedRenameUndoesPreassignment(t *testing.T) {
+// Renaming onto a name another team uses is refused before anything is
+// assigned, so the other team never gains this team's policies.
+func TestTeamResource_RenameOntoExistingTeamIsRefused(t *testing.T) {
 	ums := newFakeWithSharedPolicy(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
@@ -500,17 +500,105 @@ func TestTeamResource_FailedRenameUndoesPreassignment(t *testing.T) {
 			{
 				PreConfig:   func() { ums.createTeam("taken", "") },
 				Config:      renameCfg(ums.URL(), "taken"),
-				ExpectError: regexp.MustCompile(`Failed to rename team`),
-				Check:       nil,
+				ExpectError: regexp.MustCompile(`(?s)Team name already in use.*a team named "taken" already exists`),
 			},
 			{
-				// Back to the original name: nothing to do, and the taken team
-				// gained no policy along the way.
+				Config: renameCfg(ums.URL(), "mine"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectStrings("taken team mappings", func() []string { return ums.mappingsFor("taken") }),
+					expectStrings("original mappings", func() []string { return ums.mappingsFor("mine") }, "shared"),
+				),
+			},
+		},
+	})
+}
+
+// A rename the server rejects (without applying it) undoes the policy
+// assignments made to the new name in advance.
+func TestTeamResource_FailedRenameUndoesPreassignment(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: renameCfg(ums.URL(), "mine")},
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failRenames = 1 }) },
+				Config:      renameCfg(ums.URL(), "elsewhere"),
+				ExpectError: regexp.MustCompile(`Failed to rename team`),
+			},
+			{
 				Config: renameCfg(ums.URL(), "mine"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(teamAddr, "id", "mine"),
-					expectStrings("taken team mappings", func() []string { return ums.mappingsFor("taken") }),
+					expectStrings("unused-name mappings", func() []string { return ums.mappingsFor("elsewhere") }),
 					expectStrings("original mappings", func() []string { return ums.mappingsFor("mine") }, "shared"),
+				),
+			},
+		},
+	})
+}
+
+// Mappings left under the destination name by a deleted team (UMS keeps
+// them) don't become live on rename: the renamed team ends up with exactly
+// its own policies, even with policies unmanaged.
+func TestTeamResource_RenameClearsDestinationLeftovers(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	ums.setPolicy(client.Policy{Name: "admin-ish", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs|metrics"}}}})
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name = "` + name + `"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("before")},
+			{
+				PreConfig: func() {
+					ums.addMapping("shared", "before")   // the team's own (unmanaged) policy
+					ums.addMapping("admin-ish", "after") // leftover from a deleted team "after"
+				},
+				Config: cfg("after"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectStrings("renamed team mappings", func() []string { return ums.mappingsFor("after") }, "shared"),
+					expectStrings("old-name mappings", func() []string { return ums.mappingsFor("before") }),
+				),
+			},
+		},
+	})
+}
+
+// The rename takes effect, its response is lost, and checking the names then
+// fails too: the outcome is unknown, so nothing is undone and the pending name
+// is remembered. The next refresh finds the team under its new name instead of
+// dropping it from state.
+func TestTeamResource_UnconfirmedRenameRecoversOnRefresh(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: renameCfg(ums.URL(), "before")},
+			{
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) { f.loseRenameResponses, f.failTeamGetsAfterLostRename = 1, 1 })
+				},
+				Config:      renameCfg(ums.URL(), "after"),
+				ExpectError: regexp.MustCompile(`(?s)Couldn't confirm the team rename.*Run apply again`),
+			},
+			{
+				Config: renameCfg(ums.URL(), "after"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "id", "after"),
+					expectStrings("renamed team mappings", func() []string { return ums.mappingsFor("after") }, "shared"),
+					func(*terraform.State) error {
+						if !ums.hasTeam("after") || ums.hasTeam("before") {
+							return fmt.Errorf("unexpected teams")
+						}
+						return nil
+					},
 				),
 			},
 		},

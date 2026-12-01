@@ -40,6 +40,12 @@ type fakeUMS struct {
 	loseRenameResponses int
 	// failUnassigns makes the next n mapping DELETEs return 500.
 	failUnassigns int
+	// failRenames makes the next n team renames fail with 500, unapplied.
+	failRenames int
+	// failTeamGetsAfterLostRename arms that many 500s on GET /groups/{name}
+	// when a rename response is lost, so confirming the rename fails too.
+	failTeamGetsAfterLostRename int
+	failTeamGets                int
 }
 
 type fakeTeam struct {
@@ -246,6 +252,12 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 		return
 	}
 
+	if len(seg) == 1 && r.Method == http.MethodGet && f.failTeamGets > 0 {
+		f.failTeamGets--
+		http.Error(w, "Failed to get group", http.StatusInternalServerError)
+		return
+	}
+
 	team, ok := f.teams[name]
 	if !ok {
 		http.Error(w, "Group not found", http.StatusNotFound)
@@ -262,6 +274,11 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 			http.Error(w, "Group name is required in request body", http.StatusBadRequest)
 			return
 		}
+		if req.Name != name && f.failRenames > 0 {
+			f.failRenames--
+			http.Error(w, "Failed to update group", http.StatusInternalServerError)
+			return
+		}
 		if req.Name != name {
 			if _, taken := f.teams[req.Name]; taken {
 				http.Error(w, "Failed to update group", http.StatusInternalServerError)
@@ -273,6 +290,7 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 		f.teams[req.Name] = team
 		if req.Name != name && f.loseRenameResponses > 0 {
 			f.loseRenameResponses--
+			f.failTeamGets = f.failTeamGetsAfterLostRename
 			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
 			return
 		}
