@@ -28,11 +28,13 @@ var (
 	_ resource.ResourceWithImportState = &UserResource{}
 )
 
-// userEmailRE: a plausible, lowercase email with no surrounding whitespace.
+// userEmailRE: a lowercase email with exactly one "@", something on both
+// sides and no whitespace. The domain needn't contain a dot: Grafana's
+// built-in admin is admin@localhost, and internal domains can be bare.
 // UMS stores user emails lowercased and trimmed, so anything else would show
 // as permanent drift; and since policies can be assigned before the user
 // exists, a malformed address would otherwise fail silently.
-var userEmailRE = regexp.MustCompile(`^[^\sA-Z@]+@[^\sA-Z@]+\.[^\sA-Z@]+$`)
+var userEmailRE = regexp.MustCompile(`^[^\sA-Z@]+@[^\sA-Z@]+$`)
 
 // NewUserResource returns the kloudfuse_user resource.
 func NewUserResource() resource.Resource {

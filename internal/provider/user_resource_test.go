@@ -218,7 +218,9 @@ func TestUserResource_Validation(t *testing.T) {
 		"uppercase": {"Alice@example.com", `lowercase email`},
 		"no at":     {"alice.example.com", `lowercase email`},
 		"spaces":    {" alice@example.com", `lowercase email`},
-		"no domain": {"alice@example", `lowercase email`},
+		"no domain": {"alice@", `lowercase email`},
+		"no local":  {"@example.com", `lowercase email`},
+		"two ats":   {"a@b@example.com", `lowercase email`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{
@@ -334,6 +336,24 @@ resource "kloudfuse_user" "test" {
 }
 `,
 			Check: expectStrings("policies", func() []string { return ums.userMappings("bob@example.com") }, "shared"),
+		}},
+	})
+}
+
+// Emails without a dot in the domain are valid (Grafana's built-in admin is
+// admin@localhost).
+func TestUserResource_DotlessDomain(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("admin@localhost")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_user" "test" {
+  email = "admin@localhost"
+}
+`,
+			Check: resource.TestCheckResourceAttr(userAddr, "exists", "true"),
 		}},
 	})
 }
