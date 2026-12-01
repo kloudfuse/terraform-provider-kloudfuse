@@ -687,3 +687,35 @@ func TestTeamResource_NameClaimedDuringRename(t *testing.T) {
 		},
 	})
 }
+
+// Destroying the team after an unconfirmed rename (instead of retrying the
+// apply) also clears the copy left on the losing name.
+func TestTeamResource_DestroyAfterUnconfirmedRename(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: renameCfg(ums.URL(), "before")},
+			{
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) { f.loseRenameResponses, f.failTeamGetsAfterRenameError = 1, 1 })
+				},
+				Config:      renameCfg(ums.URL(), "after"),
+				ExpectError: regexp.MustCompile(`Couldn't confirm the team rename`),
+			},
+			{
+				Config: providerConfig(ums.URL()), // team removed from config: destroy
+				Check: resource.ComposeAggregateTestCheckFunc(
+					func(*terraform.State) error {
+						if ums.hasTeam("after") || ums.hasTeam("before") {
+							return fmt.Errorf("team not destroyed")
+						}
+						return nil
+					},
+					expectStrings("losing-name mappings", func() []string { return ums.mappingsFor("before") }),
+					expectStrings("team-name mappings", func() []string { return ums.mappingsFor("after") }),
+				),
+			},
+		},
+	})
+}

@@ -504,6 +504,15 @@ func (r *TeamResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	}
 	name := state.Name.ValueString()
 
+	// An unconfirmed rename may have left the team's policies on the other
+	// name too; clean that up first, or a later team with that name would
+	// inherit them. If it fails, keep the team so the next attempt retries.
+	if p := getPendingRename(ctx, req.Private.GetKey); p != nil {
+		if !r.cleanUpPendingRename(ctx, name, p, &resp.Diagnostics) {
+			return
+		}
+	}
+
 	// UMS deletes the team but not its policy mappings, so a team created
 	// later with the same name would inherit them. Remove them first.
 	policies, err := r.client.GetEntityPolicyNames(ctx, client.EntityTypeTeam, name)
