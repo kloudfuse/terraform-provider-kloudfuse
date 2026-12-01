@@ -583,7 +583,7 @@ func TestTeamResource_UnconfirmedRenameRecoversOnRefresh(t *testing.T) {
 			{Config: renameCfg(ums.URL(), "before")},
 			{
 				PreConfig: func() {
-					ums.set(func(f *fakeUMS) { f.loseRenameResponses, f.failTeamGetsAfterLostRename = 1, 1 })
+					ums.set(func(f *fakeUMS) { f.loseRenameResponses, f.failTeamGetsAfterRenameError = 1, 1 })
 				},
 				Config:      renameCfg(ums.URL(), "after"),
 				ExpectError: regexp.MustCompile(`(?s)Couldn't confirm the team rename.*Run apply again`),
@@ -593,12 +593,95 @@ func TestTeamResource_UnconfirmedRenameRecoversOnRefresh(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(teamAddr, "id", "after"),
 					expectStrings("renamed team mappings", func() []string { return ums.mappingsFor("after") }, "shared"),
+					// The copy kept under the losing name during the unclear
+					// rename is cleaned up by this apply.
+					expectStrings("old-name mappings", func() []string { return ums.mappingsFor("before") }),
 					func(*terraform.State) error {
 						if !ums.hasTeam("after") || ums.hasTeam("before") {
 							return fmt.Errorf("unexpected teams")
 						}
 						return nil
 					},
+				),
+			},
+		},
+	})
+}
+
+// The rename did NOT happen, and confirming that failed too: the next apply
+// finds the team under its old name, clears the copy left on the unused new
+// name, and then renames properly.
+func TestTeamResource_UnconfirmedRenameThatDidNotHappen(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: renameCfg(ums.URL(), "before")},
+			{
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) { f.failRenames, f.failTeamGetsAfterRenameError = 1, 1 })
+				},
+				Config:      renameCfg(ums.URL(), "after"),
+				ExpectError: regexp.MustCompile(`Couldn't confirm the team rename`),
+			},
+			{
+				Config: renameCfg(ums.URL(), "after"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "id", "after"),
+					expectStrings("renamed team mappings", func() []string { return ums.mappingsFor("after") }, "shared"),
+					expectStrings("old-name mappings", func() []string { return ums.mappingsFor("before") }),
+				),
+			},
+		},
+	})
+}
+
+// Going back to the old name after an unconfirmed rename that didn't happen
+// still cleans the copy left on the never-used new name.
+func TestTeamResource_UnconfirmedRenameAbandoned(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: renameCfg(ums.URL(), "before")},
+			{
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) { f.failRenames, f.failTeamGetsAfterRenameError = 1, 1 })
+				},
+				Config:      renameCfg(ums.URL(), "after"),
+				ExpectError: regexp.MustCompile(`Couldn't confirm the team rename`),
+			},
+			{
+				Config: renameCfg(ums.URL(), "before"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "id", "before"),
+					expectStrings("unused-name mappings", func() []string { return ums.mappingsFor("after") }),
+					expectStrings("team mappings", func() []string { return ums.mappingsFor("before") }, "shared"),
+				),
+			},
+		},
+	})
+}
+
+// Another apply claims the destination name between the first check and the
+// rename: the re-check catches it, nothing is renamed, and the other team
+// doesn't keep this team's policies.
+func TestTeamResource_NameClaimedDuringRename(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: renameCfg(ums.URL(), "mine")},
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.claimAfterFirstGet = "contested" }) },
+				Config:      renameCfg(ums.URL(), "contested"),
+				ExpectError: regexp.MustCompile(`Team name taken during rename`),
+			},
+			{
+				Config: renameCfg(ums.URL(), "mine"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectStrings("other team's mappings", func() []string { return ums.mappingsFor("contested") }),
+					expectStrings("team mappings", func() []string { return ums.mappingsFor("mine") }, "shared"),
 				),
 			},
 		},
