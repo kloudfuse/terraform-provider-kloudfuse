@@ -310,6 +310,9 @@ func TestTeamResource_NameValidation(t *testing.T) {
 		"slash":    {"a/b", `not "/"`},
 		"too long": {string(make([]byte, 129)), `length`},
 		"bad char": {"team!", `may contain only`},
+		"spaces":   {"   ", `must not start or end with whitespace`},
+		"leading":  {" ops", `must not start or end with whitespace`},
+		"trailing": {"ops ", `must not start or end with whitespace`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := tc.name
@@ -404,5 +407,112 @@ resource "kloudfuse_team" "test" {
 `,
 			Check: expectStrings("mappings", func() []string { return ums.mappingsFor("temp") }, "shared"),
 		}},
+	})
+}
+
+func TestTeamResource_DuplicateMembersIgnoringCase(t *testing.T) {
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig("https://kfuse.example.com") + `
+resource "kloudfuse_team" "test" {
+  name    = "t"
+  members = ["alice@example.com", "Alice@Example.com"]
+}
+`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`(?s)Duplicate member.*not case-sensitive`),
+		}},
+	})
+}
+
+func renameCfg(url, name string) string {
+	return providerConfig(url) + `
+resource "kloudfuse_team" "test" {
+  name     = "` + name + `"
+  policies = ["shared"]
+}
+`
+}
+
+func newFakeWithSharedPolicy(t *testing.T) *fakeUMS {
+	ums := newFakeUMS(t)
+	ums.setPolicy(client.Policy{Name: "shared", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs"}}}})
+	return ums
+}
+
+// The rename takes effect but its response is lost; the client's retried PUT
+// hits the old name with 404. The provider checks both names, sees the rename
+// happened, and finishes moving the policies.
+func TestTeamResource_RenameResponseLost(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: renameCfg(ums.URL(), "before")},
+			{
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.loseRenameResponses = 1 }) },
+				Config:    renameCfg(ums.URL(), "after"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "id", "after"),
+					expectStrings("new-name mappings", func() []string { return ums.mappingsFor("after") }, "shared"),
+					expectStrings("old-name mappings", func() []string { return ums.mappingsFor("before") }),
+				),
+			},
+		},
+	})
+}
+
+// Removing the old-name mapping fails after the rename: the error says so,
+// but state already names the renamed team (with its policy), so the next
+// apply converges instead of losing track of the team.
+func TestTeamResource_RenameCheckpointsBeforeCleanup(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: renameCfg(ums.URL(), "before")},
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failUnassigns = 1 }) },
+				Config:      renameCfg(ums.URL(), "after"),
+				ExpectError: regexp.MustCompile(`(?s)renamed to "after" and has its policies.*by hand`),
+			},
+			{
+				Config: renameCfg(ums.URL(), "after"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "id", "after"),
+					expectStrings("new-name mappings", func() []string { return ums.mappingsFor("after") }, "shared"),
+				),
+			},
+		},
+	})
+}
+
+// A rename that definitely fails (the new name is taken) undoes the policy
+// assignments made to the new name in advance and leaves the team as it was.
+func TestTeamResource_FailedRenameUndoesPreassignment(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: renameCfg(ums.URL(), "mine")},
+			{
+				PreConfig:   func() { ums.createTeam("taken", "") },
+				Config:      renameCfg(ums.URL(), "taken"),
+				ExpectError: regexp.MustCompile(`Failed to rename team`),
+				Check:       nil,
+			},
+			{
+				// Back to the original name: nothing to do, and the taken team
+				// gained no policy along the way.
+				Config: renameCfg(ums.URL(), "mine"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "id", "mine"),
+					expectStrings("taken team mappings", func() []string { return ums.mappingsFor("taken") }),
+					expectStrings("original mappings", func() []string { return ums.mappingsFor("mine") }, "shared"),
+				),
+			},
+		},
 	})
 }

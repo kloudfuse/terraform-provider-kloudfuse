@@ -35,6 +35,11 @@ type fakeUMS struct {
 	writesWithoutHeader int
 	// failGets makes the next n policy GETs return 500 (not retried).
 	failGets int
+	// loseRenameResponses makes the next n team renames take effect but
+	// answer 503, as if the response was lost (the client retries the PUT).
+	loseRenameResponses int
+	// failUnassigns makes the next n mapping DELETEs return 500.
+	failUnassigns int
 }
 
 type fakeTeam struct {
@@ -182,6 +187,11 @@ func (f *fakeUMS) servePolicies(w http.ResponseWriter, r *http.Request, seg []st
 		_, _ = w.Write([]byte(`{"message":"RbacPolicy mapping created successfully"}`))
 
 	case len(seg) == 4 && seg[1] == "mappings" && r.Method == http.MethodDelete:
+		if f.failUnassigns > 0 {
+			f.failUnassigns--
+			http.Error(w, "Failed to delete policy mapping", http.StatusInternalServerError)
+			return
+		}
 		k := mappingKey{seg[0], seg[2], seg[3]}
 		if !f.mappings[k] {
 			http.Error(w, "mapping not found", http.StatusNotFound)
@@ -261,6 +271,11 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 		}
 		team.email = req.Email
 		f.teams[req.Name] = team
+		if req.Name != name && f.loseRenameResponses > 0 {
+			f.loseRenameResponses--
+			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(client.Team{Name: req.Name, Email: team.email})
 
 	case len(seg) == 1 && r.Method == http.MethodDelete:
@@ -407,4 +422,10 @@ func (f *fakeUMS) createTeam(name, email string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.teams[name] = &fakeTeam{email: email, members: map[string]client.TeamMember{}}
+}
+
+func (f *fakeUMS) set(fn func(f *fakeUMS)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
 }

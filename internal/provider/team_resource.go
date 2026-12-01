@@ -79,6 +79,10 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 					stringvalidator.LengthBetween(1, 128),
 					stringvalidator.RegexMatches(teamNameRE,
 						`may contain only letters, digits, spaces and _ - ( ) . \ : @ & # , (not "/")`),
+					// UMS trims names, so " ops" would be stored as "ops" (permanent
+					// drift) and "   " rejected only at apply.
+					stringvalidator.RegexMatches(regexp.MustCompile(`^\S(.*\S)?$`),
+						"must not start or end with whitespace"),
 				},
 			},
 			"email": schema.StringAttribute{
@@ -95,7 +99,10 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
-				Validators:    []validator.Set{setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(3))},
+				Validators: []validator.Set{
+					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(3)),
+					uniqueFoldValidator{},
+				},
 			},
 			"policies": schema.SetAttribute{
 				MarkdownDescription: "Names of the policies assigned to the team. When set, Terraform assigns and unassigns " +
@@ -216,43 +223,31 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	oldName, newName := state.Name.ValueString(), plan.Name.ValueString()
 
-	if oldName != newName || !plan.Email.Equal(state.Email) {
-		// UMS renames the Grafana team but leaves policy mappings under the old
-		// name, which would silently strip the team's access. Read them first
-		// and move them after the rename.
-		var moved []string
-		if oldName != newName {
-			var err error
-			if moved, err = r.client.GetEntityPolicyNames(ctx, client.EntityTypeTeam, oldName); err != nil {
-				resp.Diagnostics.AddError("Failed to read team policies before rename", err.Error())
-				return
-			}
+	// Record the current identity as we go, so a failure at any point leaves
+	// state naming the team as it now exists on the server.
+	checkpoint := func(name string) bool {
+		partial := state
+		partial.ID, partial.Name = types.StringValue(name), types.StringValue(name)
+		if name == newName {
+			partial.Email = plan.Email
 		}
-		if _, err := r.client.UpdateTeam(ctx, oldName, client.TeamRequest{Name: newName, Email: plan.Email.ValueString()}); err != nil {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
+		return !resp.Diagnostics.HasError()
+	}
+
+	switch {
+	case oldName != newName:
+		if !r.rename(ctx, oldName, newName, plan.Email.ValueString(), checkpoint, &resp.Diagnostics) {
+			return
+		}
+	case !plan.Email.Equal(state.Email):
+		if _, err := r.client.UpdateTeam(ctx, oldName, client.TeamRequest{Name: oldName, Email: plan.Email.ValueString()}); err != nil {
 			resp.Diagnostics.AddError("Failed to update team", err.Error())
 			return
 		}
-		for _, p := range moved {
-			if err := r.client.AssignPolicy(ctx, p, client.EntityTypeTeam, newName); err != nil {
-				resp.Diagnostics.AddError("Failed to move policy to renamed team",
-					fmt.Sprintf("Team renamed from %q to %q, but assigning policy %q failed: %s", oldName, newName, p, err))
-				return
-			}
-			if err := r.client.UnassignPolicy(ctx, p, client.EntityTypeTeam, oldName); err != nil && !client.IsNotFound(err) {
-				resp.Diagnostics.AddError("Failed to remove old policy assignment",
-					fmt.Sprintf("Team renamed to %q; removing policy %q from old name %q failed: %s", newName, p, oldName, err))
-				return
-			}
+		if !checkpoint(newName) {
+			return
 		}
-	}
-
-	// Record the rename before reconciling, so a later failure leaves state
-	// pointing at the team's current name.
-	partial := state
-	partial.ID, partial.Name, partial.Email = types.StringValue(newName), plan.Name, plan.Email
-	resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
-	if resp.Diagnostics.HasError() {
-		return
 	}
 
 	r.reconcile(ctx, newName, req.Config, &plan, &resp.Diagnostics)
@@ -264,6 +259,79 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// rename renames a team, keeping its policy assignments. UMS renames the
+// Grafana team but leaves policy mappings under the old name, which would
+// silently strip the team's access, so:
+//
+//  1. assign the team's policies to the new name first (UMS doesn't check
+//     the entity exists, and assigning is idempotent), so the renamed team
+//     never runs without its access;
+//  2. rename;
+//  3. checkpoint the new name in state;
+//  4. remove the old-name mappings.
+//
+// If the rename's outcome is unclear (for example the response was lost and
+// the client's retry hit the already-renamed team with a 404), both names
+// are checked to find out whether it happened.
+func (r *TeamResource) rename(ctx context.Context, oldName, newName, email string, checkpoint func(string) bool, diags *diag.Diagnostics) bool {
+	policies, err := r.client.GetEntityPolicyNames(ctx, client.EntityTypeTeam, oldName)
+	if err != nil {
+		diags.AddError("Failed to read team policies before rename", err.Error())
+		return false
+	}
+	// Only assignments we add get undone if the rename doesn't happen.
+	existing, err := r.client.GetEntityPolicyNames(ctx, client.EntityTypeTeam, newName)
+	if err != nil {
+		diags.AddError("Failed to read policies under the new team name", err.Error())
+		return false
+	}
+	added, _ := diffExact(policies, existing)
+	undo := func() {
+		for _, p := range added {
+			_ = r.client.UnassignPolicy(ctx, p, client.EntityTypeTeam, newName) // best effort
+		}
+	}
+	for _, p := range added {
+		if err := r.client.AssignPolicy(ctx, p, client.EntityTypeTeam, newName); err != nil {
+			undo()
+			diags.AddError("Failed to assign policy to the new team name",
+				fmt.Sprintf("Before renaming %q to %q, assigning policy %q to the new name failed: %s. The team was not renamed.", oldName, newName, p, err))
+			return false
+		}
+	}
+
+	if _, err := r.client.UpdateTeam(ctx, oldName, client.TeamRequest{Name: newName, Email: email}); err != nil {
+		if !r.renamed(ctx, oldName, newName) {
+			undo()
+			diags.AddError("Failed to rename team", err.Error())
+			return false
+		}
+	}
+	if !checkpoint(newName) {
+		return false
+	}
+
+	for _, p := range policies {
+		if err := r.client.UnassignPolicy(ctx, p, client.EntityTypeTeam, oldName); err != nil && !client.IsNotFound(err) {
+			diags.AddError("Failed to remove policy assignment from the old team name",
+				fmt.Sprintf("Team renamed to %q and has its policies, but removing policy %q from the old name %q failed: %s. "+
+					"Remove that leftover assignment by hand.", newName, p, oldName, err))
+			return false
+		}
+	}
+	return true
+}
+
+// renamed reports whether a rename from oldName to newName took effect: the
+// new name exists and the old one is gone.
+func (r *TeamResource) renamed(ctx context.Context, oldName, newName string) bool {
+	if _, err := r.client.GetTeam(ctx, newName); err != nil {
+		return false
+	}
+	_, err := r.client.GetTeam(ctx, oldName)
+	return client.IsNotFound(err)
 }
 
 func (r *TeamResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -467,4 +535,35 @@ func diffBy(want, have []string, key func(string) string) (add, remove []string)
 	sort.Strings(add)
 	sort.Strings(remove)
 	return add, remove
+}
+
+// uniqueFoldValidator rejects set elements that differ only in case. Emails
+// compare case-insensitively, so "a@x.com" and "A@x.com" are one member and a
+// set holding both could never match what the server returns.
+type uniqueFoldValidator struct{}
+
+func (uniqueFoldValidator) Description(context.Context) string {
+	return "values must be unique, ignoring case"
+}
+func (v uniqueFoldValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+func (uniqueFoldValidator) ValidateSet(ctx context.Context, req validator.SetRequest, resp *validator.SetResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	seen := map[string]string{}
+	for _, e := range req.ConfigValue.Elements() {
+		s, ok := e.(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() {
+			continue
+		}
+		k := strings.ToLower(s.ValueString())
+		if first, dup := seen[k]; dup {
+			resp.Diagnostics.AddAttributeError(req.Path, "Duplicate member",
+				fmt.Sprintf("%q and %q are the same email (emails are not case-sensitive). List it once.", first, s.ValueString()))
+			return
+		}
+		seen[k] = s.ValueString()
+	}
 }
