@@ -115,7 +115,7 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Default:             stringdefault.StaticString(""),
 			},
 			"members": schema.SetAttribute{
-				MarkdownDescription: "Emails of the team's members. When set, Terraform adds and removes members to match " +
+				MarkdownDescription: "Emails of the team's members (a local user's username, for users without an email). When set, Terraform adds and removes members to match " +
 					"(`[]` removes everyone). When left out, members are not managed. Users must already exist in Kloudfuse. " +
 					"Members are added with the Member role; members someone made team Admin keep that role.",
 				ElementType:   types.StringType,
@@ -123,7 +123,7 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Computed:      true,
 				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
 				Validators: []validator.Set{
-					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(3)),
+					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 					uniqueFoldValidator{},
 				},
 			},

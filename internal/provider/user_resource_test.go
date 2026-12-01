@@ -215,13 +215,14 @@ func TestUserResource_DeleteOnDestroy(t *testing.T) {
 
 func TestUserResource_Validation(t *testing.T) {
 	for name, tc := range map[string]struct{ email, want string }{
-		"uppercase": {"Alice@example.com", `lowercase email`},
-		"no at":     {"alice.example.com", `lowercase email`},
-		"spaces":    {" alice@example.com", `lowercase email`},
-		"no domain": {"alice@", `lowercase email`},
-		"no local":  {"@example.com", `lowercase email`},
-		"two ats":   {"a@b@example.com", `lowercase email`},
-		"slash":     {"alice/ops@example.com", `lowercase email`},
+		"uppercase":       {"Alice@example.com", `lowercase email`},
+		"uppercase local": {"TestUser", `lowercase email`},
+		"empty":           {"", `lowercase email|length`},
+		"spaces":          {" alice@example.com", `lowercase email`},
+		"no domain":       {"alice@", `lowercase email`},
+		"no local":        {"@example.com", `lowercase email`},
+		"two ats":         {"a@b@example.com", `lowercase email`},
+		"slash":           {"alice/ops@example.com", `lowercase email`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{
@@ -356,6 +357,40 @@ resource "kloudfuse_user" "test" {
 `,
 			Check: resource.TestCheckResourceAttr(userAddr, "exists", "true"),
 		}},
+	})
+}
+
+// Local (htpasswd) users have no email: UMS keeps their username in the
+// email field, so a bare username is a valid identifier, including for
+// import and for policies.
+func TestUserResource_LocalUser(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("testuser")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(ums.URL()) + twoPolicies + `
+resource "kloudfuse_user" "test" {
+  email    = "testuser"
+  role     = "Viewer"
+  policies = [kloudfuse_policy.logs.name]
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(userAddr, "exists", "true"),
+					resource.TestCheckResourceAttr(userAddr, "id", "testuser"),
+					func(*terraform.State) error {
+						if got := ums.userMappings("testuser"); len(got) != 1 {
+							return fmt.Errorf("policies for testuser: %v, want one", got)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: userAddr, ImportState: true, ImportStateId: "testuser", ImportStateVerify: true,
+				ImportStateVerifyIgnore: []string{"delete_on_destroy"}},
+		},
 	})
 }
 
