@@ -41,6 +41,13 @@ var (
 // exists, a malformed value would otherwise fail silently.
 var userEmailRE = regexp.MustCompile(`^[^\sA-Z@/]+(@[^\sA-Z@/]+)?$`)
 
+// notDotSegment rejects "." and "..", which userEmailRE allows as usernames:
+// the user is addressed as a path segment, and a proxy or server may
+// normalize /rbac/users/.. to a different route.
+func notDotSegment() validator.String { return stringvalidator.NoneOf(".", "..") }
+
+func validUserID(s string) bool { return userEmailRE.MatchString(s) && s != "." && s != ".." }
+
 // NewUserResource returns the kloudfuse_user resource.
 func NewUserResource() resource.Resource {
 	return &UserResource{}
@@ -98,6 +105,7 @@ func (r *UserResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 254),
 					stringvalidator.RegexMatches(userEmailRE, "must be a lowercase email address, or a local user's username, without spaces or \"/\""),
+					notDotSegment(),
 				},
 			},
 			"name": schema.StringAttribute{
@@ -197,7 +205,7 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	// Lock by email whether or not the user has signed in yet, so the
 	// policies are protected too (they're stored by email).
-	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeUser, plan.Email.ValueString(), &resp.Diagnostics)
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeUser, plan.Email.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -318,7 +326,7 @@ func policiesManaged(ctx context.Context, get func(context.Context, string) ([]b
 }
 
 func (r *UserResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	if !userEmailRE.MatchString(req.ID) {
+	if !validUserID(req.ID) {
 		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("Expected a lowercase email address or local username, got %q.", req.ID))
 		return
 	}

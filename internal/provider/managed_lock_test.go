@@ -2,7 +2,6 @@ package provider
 
 import (
 	"fmt"
-	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -118,7 +117,9 @@ resource "kloudfuse_policy" "p" {
 	})
 }
 
-// If locking fails, the object is still saved and the next apply retries.
+// If locking fails on create, the object is saved with managed = false and
+// only a warning, so it isn't tainted: the next apply locks it in place
+// rather than replacing it.
 func TestManaged_LockFailureRetried(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.failMarks = 1
@@ -130,17 +131,30 @@ resource "kloudfuse_team" "t" {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
-			{Config: cfg, ExpectError: regexp.MustCompile(`Failed to lock the object as Managed by Terraform`)},
 			{
-				Config: cfg,
+				Config:             cfg,
+				ExpectNonEmptyPlan: true,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					func(*terraform.State) error {
 						if !ums.hasTeam("sre") {
 							return fmt.Errorf("team missing")
 						}
+						if ums.isMarked(client.ManagedTypeGroup, "sre") {
+							return fmt.Errorf("team locked although the lock failed")
+						}
 						return nil
 					},
+					resource.TestCheckResourceAttr("kloudfuse_team.t", "managed", "false"),
+				),
+			},
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kloudfuse_team.t", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
 					expectMarked(ums, client.ManagedTypeGroup, "sre"),
+					resource.TestCheckResourceAttr("kloudfuse_team.t", "managed", "true"),
 				),
 			},
 		},
@@ -171,7 +185,8 @@ resource "kloudfuse_user" "u" {
 	})
 }
 
-// A team rename locks the new name.
+// A team rename locks the new name, and the old name is left unlocked
+// (UMS moves the lock with the rename).
 func TestManaged_TeamRenameLocksNewName(t *testing.T) {
 	ums := newFakeUMS(t)
 	cfg := func(name string) string {
@@ -185,7 +200,15 @@ resource "kloudfuse_team" "t" {
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{Config: cfg("sre")},
-			{Config: cfg("platform"), Check: expectMarked(ums, client.ManagedTypeGroup, "platform")},
+			{Config: cfg("platform"), Check: resource.ComposeAggregateTestCheckFunc(
+				expectMarked(ums, client.ManagedTypeGroup, "platform"),
+				func(*terraform.State) error {
+					if ums.isMarked(client.ManagedTypeGroup, "sre") {
+						return fmt.Errorf("old name still locked after rename")
+					}
+					return nil
+				},
+			)},
 		},
 	})
 }
