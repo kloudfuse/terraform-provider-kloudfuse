@@ -19,3 +19,10 @@ resource "kloudfuse_user" "bob" {
   email    = "bob@example.com"
   policies = [kloudfuse_policy.payments_read.name]
 }
+
+# A local (htpasswd) user has no email: use their username, as shown in the
+# Email column of Admin > Users.
+resource "kloudfuse_user" "testuser" {
+  email    = "testuser"
+  policies = [kloudfuse_policy.payments_read.name]
+}

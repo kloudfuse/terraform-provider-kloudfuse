@@ -10,7 +10,7 @@ FEATURES:
 * **New resource:** `kloudfuse_service_account_token`. The key is kept in state (sensitive); any change creates a new token.
 * **New resource:** `kloudfuse_query_priority`: priority and timeout rows on a user, team or service account.
 * **New resource:** `kloudfuse_query_class_defaults`: the cluster-wide defaults.
-* **New resource:** `kloudfuse_user`: name, role and policies. Can be declared before the user's first sign-in (policies apply at sign-in; name and role on the next apply).
+* **New resource:** `kloudfuse_user`: name, role and policies. Can be declared before the user's first sign-in (policies apply at sign-in; name and role on the next apply). Local (htpasswd) users are named by their username.
 * **New guide:** "Users, teams, roles and policies".
 * **New data source:** `kloudfuse_capabilities`.
 * Every run checks that the install supports the provider (capabilities query and edit lock) and stops otherwise; each resource is checked for availability before it's planned (destroy always allowed).
