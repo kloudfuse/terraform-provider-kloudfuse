@@ -406,7 +406,11 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 			// UMS moves the lock with the name and drops any stale one on
 			// the new name.
 			oldKey, newKey := client.ManagedTypeGroup+"/"+name, client.ManagedTypeGroup+"/"+req.Name
-			f.markers[newKey] = f.markers[oldKey]
+			if f.markers[oldKey] {
+				f.markers[newKey] = true
+			} else {
+				delete(f.markers, newKey)
+			}
 			delete(f.markers, oldKey)
 		}
 		team.email = req.Email

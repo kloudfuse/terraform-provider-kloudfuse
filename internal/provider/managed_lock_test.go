@@ -288,6 +288,23 @@ resource "kloudfuse_dashboard" "d" {
 					resource.TestCheckResourceAttr("kloudfuse_dashboard.d", "version", "1"),
 				),
 			},
+// A team whose create-time lock failed can be renamed; the apply locks the
+// new name.
+func TestManaged_RenameAfterLockFailure(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.failMarks = 1
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "t" {
+  name = "` + name + `"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("sre"), ExpectNonEmptyPlan: true},
+			{Config: cfg("platform"), Check: expectMarked(ums, client.ManagedTypeGroup, "platform")},
 		},
 	})
 }
