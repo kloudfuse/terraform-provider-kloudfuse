@@ -91,6 +91,11 @@ func (d *FolderDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		return
 	}
 
+	requireAvailable(ctx, d.client, "kloudfuse_folder", kindDataSource, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	title := data.Title.ValueString()
 	hits, err := d.client.SearchFolders(ctx, title)
 	if err != nil {

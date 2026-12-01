@@ -45,6 +45,7 @@ The provider sends the token as `Authorization: Bearer <token>` to the install's
 
 - [Go](https://go.dev/doc/install) (version in `go.mod`)
 - [Terraform](https://developer.hashicorp.com/terraform/downloads) 1.5 or later (tested in CI on 1.5, 1.13 and 1.14; the unit tests drive the real CLI)
+- A Kloudfuse release with Terraform provider support (the `capabilities` query in config-mgmt-service and the managed-objects lock in user-mgmt-service). The provider checks both at the start of every run.
 
 ## Development
 

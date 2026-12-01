@@ -210,3 +210,68 @@ func TestDoOnceNeverRetries(t *testing.T) {
 		t.Fatalf("err=%v calls=%d, want one attempt", err, calls.Load())
 	}
 }
+
+func TestGetCapabilities(t *testing.T) {
+	t.Run("ok and cached", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.URL.Path != "/config/graph/api" || r.Method != http.MethodPost {
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			}
+			_, _ = w.Write([]byte(`{"data":{"capabilities":{"kfuseVersion":"4.4.0","apiVersion":1,"features":[],"resources":[{"type":"kloudfuse_team","kind":"resource","schemaVersion":1,"available":true,"reason":null}]}}}`))
+		}))
+		defer srv.Close()
+		c := newTestClient(t, srv, -1)
+		for i := 0; i < 2; i++ {
+			caps, err := c.GetCapabilities(context.Background())
+			if err != nil || caps.KfuseVersion != "4.4.0" || caps.Lookup("kloudfuse_team", "resource") == nil {
+				t.Fatalf("caps=%+v err=%v", caps, err)
+			}
+		}
+		if calls.Load() != 1 {
+			t.Errorf("calls = %d, want 1 (cached)", calls.Load())
+		}
+	})
+	t.Run("missing query (gqlgen 422)", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"errors":[{"message":"Cannot query field \"capabilities\" on type \"Query\"."}],"data":null}`))
+		}))
+		defer srv.Close()
+		_, err := newTestClient(t, srv, -1).GetCapabilities(context.Background())
+		var unsupported *ErrCapabilitiesUnsupported
+		if !errors.As(err, &unsupported) {
+			t.Fatalf("err = %v, want ErrCapabilitiesUnsupported", err)
+		}
+	})
+	t.Run("missing query (200 with errors)", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"errors":[{"message":"Cannot query field \"capabilities\" on type \"Query\"."}]}`))
+		}))
+		defer srv.Close()
+		_, err := newTestClient(t, srv, -1).GetCapabilities(context.Background())
+		var unsupported *ErrCapabilitiesUnsupported
+		if !errors.As(err, &unsupported) {
+			t.Fatalf("err = %v, want ErrCapabilitiesUnsupported", err)
+		}
+	})
+	t.Run("other errors are not cached", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"capabilities":{"kfuseVersion":"4.4.0","apiVersion":1,"features":[],"resources":[]}}}`))
+		}))
+		defer srv.Close()
+		c := newTestClient(t, srv, -1)
+		if _, err := c.GetCapabilities(context.Background()); err == nil {
+			t.Fatal("want error on first call")
+		}
+		if _, err := c.GetCapabilities(context.Background()); err != nil {
+			t.Fatalf("second call: %v", err)
+		}
+	})
+}

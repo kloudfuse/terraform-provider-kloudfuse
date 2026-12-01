@@ -12,4 +12,6 @@ FEATURES:
 * **New resource:** `kloudfuse_query_class_defaults`: the cluster-wide defaults.
 * **New resource:** `kloudfuse_user`: name, role and policies. Can be declared before the user's first sign-in (policies apply at sign-in; name and role on the next apply).
 * **New guide:** "Users, teams, roles and policies".
+* **New data source:** `kloudfuse_capabilities`.
+* Every run checks that the install supports the provider (capabilities query and edit lock) and stops otherwise; each resource is checked for availability before it's planned (destroy always allowed).
 * Writes send `X-Kloudfuse-Managed-By: terraform` so user-mgmt-service can mark objects as Terraform-managed.

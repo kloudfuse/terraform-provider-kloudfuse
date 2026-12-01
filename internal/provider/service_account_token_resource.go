@@ -23,6 +23,7 @@ import (
 
 var (
 	_ resource.Resource                = &ServiceAccountTokenResource{}
+	_ resource.ResourceWithModifyPlan  = &ServiceAccountTokenResource{}
 	_ resource.ResourceWithConfigure   = &ServiceAccountTokenResource{}
 	_ resource.ResourceWithImportState = &ServiceAccountTokenResource{}
 )
@@ -121,6 +122,15 @@ func (r *ServiceAccountTokenResource) Schema(ctx context.Context, req resource.S
 			},
 		},
 	}
+}
+
+// ModifyPlan refuses to plan the resource if the install reports it as
+// unavailable. Destroy plans are always allowed.
+func (r *ServiceAccountTokenResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requireAvailable(ctx, r.client, "kloudfuse_service_account_token", kindResource, &resp.Diagnostics)
 }
 
 func (r *ServiceAccountTokenResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

@@ -47,6 +47,14 @@ type fakeUMS struct {
 	// take effect but answer 503 (a lost response).
 	losePutResponse bool
 
+	// Capabilities and lock settings (see serveCapabilities).
+	capsMissing      bool              // the capabilities query doesn't exist (422, like gqlgen)
+	capsAPIVersion   int               // 0 = 1
+	capsUnavailable  map[string]string // type -> reason
+	capsOmit         map[string]bool   // types not listed at all
+	lockMissing      bool              // no /rbac/managed-objects endpoint
+	capsRequestCount int
+
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
 	// failGets makes the next n policy GETs return 500 (not retried).
@@ -134,6 +142,18 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seg = append(seg, d)
+	}
+	if len(seg) == 3 && seg[0] == "config" && seg[1] == "graph" && seg[2] == "api" && r.Method == http.MethodPost {
+		f.serveCapabilities(w)
+		return
+	}
+	if len(seg) == 2 && seg[0] == "rbac" && seg[1] == "managed-objects" && r.Method == http.MethodGet {
+		if f.lockMissing {
+			http.Error(w, "404 page not found", http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"managed_objects":[],"total":0}`))
+		return
 	}
 	if len(seg) < 2 || seg[0] != "rbac" {
 		f.unexpected(w, r)
@@ -1112,4 +1132,51 @@ func (f *fakeUMS) addUserMapping(policy, email string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.mappings[mappingKey{policy, client.EntityTypeUser, strings.ToLower(email)}] = true
+}
+
+// allResourceTypes is what a current install reports.
+var allResourceTypes = []struct{ typ, kind string }{
+	{"kloudfuse_folder", "data_source"},
+	{"kloudfuse_policy", "resource"},
+	{"kloudfuse_team", "resource"},
+	{"kloudfuse_service_account", "resource"},
+	{"kloudfuse_service_account_token", "resource"},
+	{"kloudfuse_query_priority", "resource"},
+	{"kloudfuse_query_class_defaults", "resource"},
+	{"kloudfuse_user", "resource"},
+}
+
+// capabilitiesJSON builds a capabilities response.
+func capabilitiesJSON(apiVersion int, unavailable map[string]string, omit map[string]bool) []byte {
+	if apiVersion == 0 {
+		apiVersion = 1
+	}
+	var res []map[string]any
+	for _, t := range allResourceTypes {
+		if omit[t.typ] {
+			continue
+		}
+		e := map[string]any{"type": t.typ, "kind": t.kind, "schemaVersion": 1, "available": true, "reason": nil}
+		if reason, ok := unavailable[t.typ]; ok {
+			e["available"], e["reason"] = false, reason
+		}
+		res = append(res, e)
+	}
+	out, _ := json.Marshal(map[string]any{"data": map[string]any{"capabilities": map[string]any{
+		"kfuseVersion": "4.4.0", "apiVersion": apiVersion, "features": []string{}, "resources": res,
+	}}})
+	return out
+}
+
+// serveCapabilities answers the capabilities GraphQL query.
+func (f *fakeUMS) serveCapabilities(w http.ResponseWriter) {
+	f.capsRequestCount++
+	if f.capsMissing {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"errors":[{"message":"Cannot query field \"capabilities\" on type \"Query\".","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}],"data":null}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(capabilitiesJSON(f.capsAPIVersion, f.capsUnavailable, f.capsOmit))
 }

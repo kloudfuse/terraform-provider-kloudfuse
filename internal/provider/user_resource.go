@@ -24,6 +24,7 @@ import (
 
 var (
 	_ resource.Resource                = &UserResource{}
+	_ resource.ResourceWithModifyPlan  = &UserResource{}
 	_ resource.ResourceWithConfigure   = &UserResource{}
 	_ resource.ResourceWithImportState = &UserResource{}
 )
@@ -140,6 +141,15 @@ func (r *UserResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			},
 		},
 	}
+}
+
+// ModifyPlan refuses to plan the resource if the install reports it as
+// unavailable. Destroy plans are always allowed.
+func (r *UserResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requireAvailable(ctx, r.client, "kloudfuse_user", kindResource, &resp.Diagnostics)
 }
 
 func (r *UserResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

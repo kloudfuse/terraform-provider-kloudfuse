@@ -25,6 +25,7 @@ import (
 
 var (
 	_ resource.Resource                   = &PolicyResource{}
+	_ resource.ResourceWithModifyPlan     = &PolicyResource{}
 	_ resource.ResourceWithConfigure      = &PolicyResource{}
 	_ resource.ResourceWithImportState    = &PolicyResource{}
 	_ resource.ResourceWithValidateConfig = &PolicyResource{}
@@ -165,6 +166,15 @@ func (r *PolicyResource) ValidateConfig(ctx context.Context, req resource.Valida
 		resp.Diagnostics.AddAttributeError(path.Root("filters"), "Filters need a custom policy",
 			fmt.Sprintf("Only type = %q policies can have filters; this one is %q.", client.PolicyTypeCustom, typ))
 	}
+}
+
+// ModifyPlan refuses to plan the resource if the install reports it as
+// unavailable. Destroy plans are always allowed.
+func (r *PolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requireAvailable(ctx, r.client, "kloudfuse_policy", kindResource, &resp.Diagnostics)
 }
 
 func (r *PolicyResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

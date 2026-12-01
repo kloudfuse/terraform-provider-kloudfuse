@@ -140,11 +140,16 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 	}
 }
 
-// ModifyPlan marks id unknown when the team is renamed (id is the name, and
+// ModifyPlan refuses to plan the team if the install reports teams as
+// unavailable, and marks id unknown when the team is renamed (id is the name, and
 // UseStateForUnknown would otherwise plan the old one), and when an
 // unconfirmed rename left assignments to clean up, so Update runs.
 func (r *TeamResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	if req.Plan.Raw.IsNull() {
+		return // destroy: always allowed
+	}
+	requireAvailable(ctx, r.client, "kloudfuse_team", kindResource, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() || req.State.Raw.IsNull() {
 		return
 	}
 	var planName, stateName types.String

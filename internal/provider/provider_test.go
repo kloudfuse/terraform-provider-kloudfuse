@@ -38,6 +38,9 @@ func fakeServer(t *testing.T, routes map[string]http.HandlerFunc) *httptest.Serv
 		}
 		h, ok := routes[r.URL.Path]
 		if !ok {
+			h, ok = defaultRoutes[r.URL.Path]
+		}
+		if !ok {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -59,3 +62,15 @@ provider "kloudfuse" {
 
 // testAccURL is the install URL acceptance tests run against.
 func testAccURL() string { return os.Getenv(envURL) }
+
+// defaultRoutes answer the install checks every run makes (capabilities and
+// the edit-lock endpoint), so tests only list the routes they're about.
+var defaultRoutes = map[string]http.HandlerFunc{
+	"/config/graph/api": func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(capabilitiesJSON(1, nil, nil))
+	},
+	"/rbac/managed-objects": func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"managed_objects":[],"total":0}`))
+	},
+}

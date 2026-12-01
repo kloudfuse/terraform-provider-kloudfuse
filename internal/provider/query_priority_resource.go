@@ -22,6 +22,7 @@ import (
 
 var (
 	_ resource.Resource                   = &QueryPriorityResource{}
+	_ resource.ResourceWithModifyPlan     = &QueryPriorityResource{}
 	_ resource.ResourceWithConfigure      = &QueryPriorityResource{}
 	_ resource.ResourceWithImportState    = &QueryPriorityResource{}
 	_ resource.ResourceWithValidateConfig = &QueryPriorityResource{}
@@ -151,6 +152,15 @@ func (r *QueryPriorityResource) ValidateConfig(ctx context.Context, req resource
 				"Service accounts only make machine queries: use class = \"machine\".")
 		}
 	}
+}
+
+// ModifyPlan refuses to plan the resource if the install reports it as
+// unavailable. Destroy plans are always allowed.
+func (r *QueryPriorityResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requireAvailable(ctx, r.client, "kloudfuse_query_priority", kindResource, &resp.Diagnostics)
 }
 
 func (r *QueryPriorityResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

@@ -61,6 +61,7 @@ type Client struct {
 	minBackoff time.Duration
 	maxBackoff time.Duration
 	http       *http.Client
+	caps       capsCache
 }
 
 // New validates cfg and returns a Client.
