@@ -1498,7 +1498,7 @@ func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name 
 			f.markers = map[string]bool{}
 		}
 		f.markers[key] = true
-		w.WriteHeader(http.StatusNoContent)
+		_, _ = w.Write([]byte(`{"entity_type":"` + typ + `","entity_name":"` + name + `","managed_by":"terraform"}`))
 	case http.MethodGet:
 		if !f.markers[key] {
 			http.Error(w, "not managed", http.StatusNotFound)
