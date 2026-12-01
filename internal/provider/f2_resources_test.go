@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"testing"
@@ -833,6 +834,29 @@ resource "kloudfuse_folder_permission" "p" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet("kloudfuse_dashboard.d", "version"),
 					resource.TestCheckResourceAttr("kloudfuse_folder_permission.p", "permissions.#", "2"),
+					// The UI (no Terraform header) can't change managed objects.
+					func(s *terraform.State) error {
+						folder := s.RootModule().Resources["kloudfuse_folder.f"].Primary.Attributes["uid"]
+						dash := s.RootModule().Resources["kloudfuse_dashboard.d"].Primary.Attributes["uid"]
+						checks := []struct {
+							what, method, path string
+							body           []byte
+						}{
+							{"folder permissions", http.MethodPost, "/grafana/api/folders/" + folder + "/permissions",
+								[]byte(`{"items":[{"role":"Viewer","permission":1}]}`)},
+							{"folder rename", http.MethodPut, "/grafana/api/folders/" + folder,
+								[]byte(`{"title":"renamed in UI","overwrite":true}`)},
+							{"dashboard save", http.MethodPost, "/grafana/api/dashboards/db",
+								[]byte(`{"dashboard":{"uid":"` + dash + `","title":"edited in UI"},"overwrite":true}`)},
+							{"dashboard delete", http.MethodDelete, "/grafana/api/dashboards/uid/" + dash, nil},
+						}
+						for _, c := range checks {
+							if code, body := rawRequest(t, c.method, c.path, c.body); code != http.StatusConflict {
+								return fmt.Errorf("%s without the Terraform header: got %d %s, want 409", c.what, code, body)
+							}
+						}
+						return nil
+					},
 				),
 			},
 			{Config: cfg("tf-acc dashboard v2")},
