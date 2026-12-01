@@ -169,6 +169,30 @@ resource "kloudfuse_folder" "test" {
 	})
 }
 
+// A configured uid that already exists is a conflict, not adopted, even
+// when title and parent match: existing folders are imported explicitly.
+func TestFolderResource_ExistingFolderNotAdopted(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) {
+		f.folders["pre"] = &client.Folder{UID: "pre", ID: 900, Title: "Pre", URL: "/grafana/dashboards/f/pre", Version: 1}
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "test" {
+  uid   = "pre"
+  title = "Pre"
+}
+`,
+			ExpectError: regexp.MustCompile(`Failed to create folder`),
+		}},
+	})
+	if ums.folder("pre") == nil {
+		t.Error("pre-existing folder deleted")
+	}
+}
+
 // Moving and renaming at once where only one order works.
 func TestFolderResource_MoveAndRenameOrder(t *testing.T) {
 	cases := map[string]struct{ blocker, blockerParent string }{
@@ -592,6 +616,8 @@ func TestDashboardResource_InvalidJSON(t *testing.T) {
 		"not json": `"{ not json"`,
 		"array":    `jsonencode([1, 2])`,
 		"null":     `"null"`,
+		"trailing": `"{\"title\":\"x\"}}"`,
+		"two":      `"{} {}"`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -132,11 +133,20 @@ func (r *FolderResource) Create(ctx context.Context, req resource.CreateRequest,
 	if !plan.UID.IsUnknown() && !plan.UID.IsNull() {
 		uid = plan.UID.ValueString()
 	}
-	if uid == "" {
+	generated := uid == ""
+	if generated {
 		uid = newFolderUID()
 	}
 	f, err := r.client.CreateFolder(ctx, uid, plan.Title.ValueString(), plan.ParentFolderUID.ValueString())
 	if err != nil {
+		// Adopt only when the response may have been lost (transport error
+		// or 5xx) and the uid is one this create picked, so it can't be a
+		// folder that existed before. Anything else (e.g. a conflict with
+		// an existing folder) is an error: existing folders are imported.
+		if !generated || !ambiguousFailure(err) {
+			resp.Diagnostics.AddError("Failed to create folder", folderError(err, plan.Title.ValueString()))
+			return
+		}
 		existing, gerr := r.client.GetFolder(ctx, uid)
 		if gerr != nil || existing.Title != plan.Title.ValueString() || existing.ParentUID != plan.ParentFolderUID.ValueString() {
 			resp.Diagnostics.AddError("Failed to create folder", folderError(err, plan.Title.ValueString()))
@@ -292,4 +302,14 @@ func newFolderUID() string {
 		b[i] = letters[int(b[i])%len(letters)]
 	}
 	return string(b)
+}
+
+// ambiguousFailure reports whether a write may have succeeded although it
+// returned an error: no HTTP response, or a 5xx.
+func ambiguousFailure(err error) bool {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= 500
+	}
+	return true
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -291,8 +292,8 @@ func parseDashboard(s string) (map[string]any, error) {
 	if err := dec.Decode(&m); err != nil {
 		return nil, fmt.Errorf("config_json must be a JSON object: %w", err)
 	}
-	if dec.More() {
-		return nil, fmt.Errorf("config_json must be a single JSON object")
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("config_json must be a JSON object, with nothing after it")
 	}
 	if m == nil {
 		return nil, fmt.Errorf("config_json must be a JSON object, not null")
