@@ -288,6 +288,10 @@ resource "kloudfuse_dashboard" "d" {
 					resource.TestCheckResourceAttr("kloudfuse_dashboard.d", "version", "1"),
 				),
 			},
+		},
+	})
+}
+
 // A team whose create-time lock failed can be renamed; the apply locks the
 // new name.
 func TestManaged_RenameAfterLockFailure(t *testing.T) {
