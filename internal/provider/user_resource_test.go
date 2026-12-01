@@ -221,6 +221,7 @@ func TestUserResource_Validation(t *testing.T) {
 		"no domain": {"alice@", `lowercase email`},
 		"no local":  {"@example.com", `lowercase email`},
 		"two ats":   {"a@b@example.com", `lowercase email`},
+		"slash":     {"alice/ops@example.com", `lowercase email`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{
@@ -354,6 +355,92 @@ resource "kloudfuse_user" "test" {
 }
 `,
 			Check: resource.TestCheckResourceAttr(userAddr, "exists", "true"),
+		}},
+	})
+}
+
+// A resource that manages only role leaves policies it never managed in
+// place on destroy (assigned in the UI, by another system, etc.).
+func TestUserResource_DestroyKeepsUnmanagedPolicies(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	ums.addUser("carol@example.com")
+	ums.addUserMapping("shared", "carol@example.com")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if m := ums.userMappings("carol@example.com"); len(m) != 1 {
+				return fmt.Errorf("unmanaged policy was removed on destroy: %v", m)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_user" "test" {
+  email = "carol@example.com"
+  role  = "Editor"
+}
+`,
+			Check: resource.TestCheckResourceAttr(userAddr, "policies.#", "1"),
+		}},
+	})
+}
+
+// delete_on_destroy on a user that can't be removed (the protected admin):
+// destroy fails and the user keeps their policies, since they're only
+// removed after the user is gone.
+func TestUserResource_FailedDeleteKeepsPolicies(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	ums.addUser("admin@localhost")
+	cfg := func(deleteOnDestroy string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_user" "test" {
+  email             = "admin@localhost"
+  policies          = ["shared"]
+  delete_on_destroy = ` + deleteOnDestroy + `
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("true")},
+			{
+				Config:      providerConfig(ums.URL()), // destroy
+				ExpectError: regexp.MustCompile(`Cannot delete admin user`),
+			},
+			{
+				PreConfig: func() {
+					if m := ums.userMappings("admin@localhost"); len(m) != 1 {
+						t.Errorf("policies removed although the user wasn't: %v", m)
+					}
+				},
+				Config: cfg("false"), // let the final destroy succeed
+			},
+		},
+	})
+}
+
+// delete_on_destroy for a user who never signed in: UMS would answer 500 to
+// the DELETE, so the provider checks first; destroy completes and removes
+// the pre-assigned policies.
+func TestUserResource_DeleteOnDestroyNeverSignedIn(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if m := ums.userMappings("dave@example.com"); len(m) != 0 {
+				return fmt.Errorf("policies left: %v", m)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_user" "test" {
+  email             = "dave@example.com"
+  policies          = ["shared"]
+  delete_on_destroy = true
+}
+`,
 		}},
 	})
 }

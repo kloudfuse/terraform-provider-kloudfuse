@@ -4,24 +4,20 @@ page_title: "kloudfuse_user Resource - kloudfuse"
 subcategory: ""
 description: |-
   A Kloudfuse user's name, role and policies.
-  Kloudfuse users are created when they first sign in (through SSO or the login page); this resource doesn't create them. It can still be declared before the user's first sign-in:
-  policies are assigned right away and take effect at the user's first sign-in, since access is looked up by email.name and role live on the user itself, so they are applied once the user exists: the first apply after their first sign-in sets them. Until then exists is false and each apply warns that the user hasn't signed in yet.
+  Kloudfuse users are created when they first sign in (through SSO or the login page); this resource doesn't create them. It can still be declared before the user's first sign-in. Its policies are assigned right away and take effect at the user's first sign-in, since access is looked up by email. Its name and role live on the user itself, so they are applied once the user exists: the first apply after their first sign-in sets them. Until then exists is false and each apply warns that the user hasn't signed in yet.
   name, role and policies are each managed only when set. Leave role unset for users whose role comes from your identity provider: Kloudfuse resets it from the identity provider at every sign-in, and Terraform would keep changing it back.
-  Destroying the resource removes the policies it assigned and leaves the user in place (an SSO user would be recreated at their next sign-in anyway). Set delete_on_destroy to remove the user from the organization as well.
+  Destroying the resource removes the policies it manages and leaves the user in place (an SSO user would be recreated at their next sign-in anyway). Set delete_on_destroy to remove the user from the organization as well; the policies are then removed only once the user is gone.
 ---
 
 # kloudfuse_user (Resource)
 
 A Kloudfuse user's name, role and policies.
 
-Kloudfuse users are created when they first sign in (through SSO or the login page); this resource doesn't create them. It can still be declared **before** the user's first sign-in:
-
-* `policies` are assigned right away and take effect at the user's first sign-in, since access is looked up by email.
-* `name` and `role` live on the user itself, so they are applied once the user exists: the first apply after their first sign-in sets them. Until then `exists` is `false` and each apply warns that the user hasn't signed in yet.
+Kloudfuse users are created when they first sign in (through SSO or the login page); this resource doesn't create them. It can still be declared before the user's first sign-in. Its `policies` are assigned right away and take effect at the user's first sign-in, since access is looked up by email. Its `name` and `role` live on the user itself, so they are applied once the user exists: the first apply after their first sign-in sets them. Until then `exists` is `false` and each apply warns that the user hasn't signed in yet.
 
 `name`, `role` and `policies` are each managed only when set. Leave `role` unset for users whose role comes from your identity provider: Kloudfuse resets it from the identity provider at every sign-in, and Terraform would keep changing it back.
 
-Destroying the resource removes the policies it assigned and leaves the user in place (an SSO user would be recreated at their next sign-in anyway). Set `delete_on_destroy` to remove the user from the organization as well.
+Destroying the resource removes the policies it manages and leaves the user in place (an SSO user would be recreated at their next sign-in anyway). Set `delete_on_destroy` to remove the user from the organization as well; the policies are then removed only once the user is gone.
 
 ## Example Usage
 

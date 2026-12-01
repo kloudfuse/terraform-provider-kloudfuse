@@ -29,12 +29,13 @@ var (
 )
 
 // userEmailRE: a lowercase email with exactly one "@", something on both
-// sides and no whitespace. The domain needn't contain a dot: Grafana's
+// sides, no whitespace and no "/" (UMS routes on the decoded path, so a "/"
+// would make the user unreachable; bugzilla#1855). The domain needn't contain a dot: Grafana's
 // built-in admin is admin@localhost, and internal domains can be bare.
 // UMS stores user emails lowercased and trimmed, so anything else would show
 // as permanent drift; and since policies can be assigned before the user
 // exists, a malformed address would otherwise fail silently.
-var userEmailRE = regexp.MustCompile(`^[^\sA-Z@]+@[^\sA-Z@]+$`)
+var userEmailRE = regexp.MustCompile(`^[^\sA-Z@/]+@[^\sA-Z@/]+$`)
 
 // NewUserResource returns the kloudfuse_user resource.
 func NewUserResource() resource.Resource {
@@ -67,18 +68,17 @@ func (r *UserResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A Kloudfuse user's name, role and policies.\n\n" +
 			"Kloudfuse users are created when they first sign in (through SSO or the login page); this resource " +
-			"doesn't create them. It can still be declared **before** the user's first sign-in:\n\n" +
-			"* `policies` are assigned right away and take effect at the user's first sign-in, since access is " +
-			"looked up by email.\n" +
-			"* `name` and `role` live on the user itself, so they are applied once the user exists: the first " +
+			"doesn't create them. It can still be declared before the user's first sign-in. Its `policies` are " +
+			"assigned right away and take effect at the user's first sign-in, since access is looked up by email. " +
+			"Its `name` and `role` live on the user itself, so they are applied once the user exists: the first " +
 			"apply after their first sign-in sets them. Until then `exists` is `false` and each apply warns that " +
 			"the user hasn't signed in yet.\n\n" +
 			"`name`, `role` and `policies` are each managed only when set. Leave `role` unset for users whose " +
 			"role comes from your identity provider: Kloudfuse resets it from the identity provider at every " +
 			"sign-in, and Terraform would keep changing it back.\n\n" +
-			"Destroying the resource removes the policies it assigned and leaves the user in place (an SSO user " +
+			"Destroying the resource removes the policies it manages and leaves the user in place (an SSO user " +
 			"would be recreated at their next sign-in anyway). Set `delete_on_destroy` to remove the user from " +
-			"the organization as well.",
+			"the organization as well; the policies are then removed only once the user is gone.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `email`.",
@@ -91,7 +91,7 @@ func (r *UserResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(3, 254),
-					stringvalidator.RegexMatches(userEmailRE, "must be a valid, lowercase email address"),
+					stringvalidator.RegexMatches(userEmailRE, "must be a valid, lowercase email address without \"/\""),
 				},
 			},
 			"name": schema.StringAttribute{
@@ -175,6 +175,7 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 		return
 	}
 
+	resp.Diagnostics.Append(setPoliciesManaged(ctx, req.Config, resp.Private)...)
 	r.apply(ctx, req.Config, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
@@ -201,6 +202,7 @@ func (r *UserResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(setPoliciesManaged(ctx, req.Config, resp.Private)...)
 	r.apply(ctx, req.Config, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
@@ -215,21 +217,71 @@ func (r *UserResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 		return
 	}
 	email := state.Email.ValueString()
+	managed := policiesManaged(ctx, req.Private.GetKey)
 
-	// Remove the policies this resource assigned. They're stored by email
-	// and UMS doesn't remove them when a user is deleted, so leaving them
-	// would re-grant access at the next sign-in.
-	removeAllPolicyAssignments(ctx, r.client, client.EntityTypeUser, email, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
+	// With delete_on_destroy, remove the user first: if that fails (the
+	// built-in admin is protected), the user keeps their access. Only once
+	// the user is gone (or never existed) are the policies removed.
+	if state.DeleteOnDestroy.ValueBool() {
+		if !r.deleteUser(ctx, email, &resp.Diagnostics) {
+			return
+		}
 	}
 
-	if !state.DeleteOnDestroy.ValueBool() {
-		return
+	// Remove the policies this resource managed. They're stored by email and
+	// UMS doesn't remove them when a user is deleted, so leaving them would
+	// re-grant access at the next sign-in. Policies the resource didn't
+	// manage are left alone.
+	if managed {
+		removeAllPolicyAssignments(ctx, r.client, client.EntityTypeUser, email, &resp.Diagnostics)
 	}
-	if err := r.client.DeleteUser(ctx, email); err != nil && !client.IsNotFound(err) {
-		resp.Diagnostics.AddError("Failed to remove user", err.Error())
+}
+
+// deleteUser removes the user, treating "never existed" and "already gone"
+// as success. UMS answers 500 rather than 404 for an unknown user, so check
+// first, and re-check after an error (a lost response may hide a success).
+func (r *UserResource) deleteUser(ctx context.Context, email string, diags *diag.Diagnostics) bool {
+	if _, err := r.client.GetUser(ctx, email); client.IsNotFound(err) {
+		return true
+	} else if err != nil {
+		diags.AddError("Failed to read user", err.Error())
+		return false
 	}
+	if err := r.client.DeleteUser(ctx, email); err != nil {
+		if _, gerr := r.client.GetUser(ctx, email); client.IsNotFound(gerr) {
+			return true
+		}
+		diags.AddError("Failed to remove user", err.Error())
+		return false
+	}
+	return true
+}
+
+// privateKeyPoliciesManaged records whether policies were set in config, so
+// destroy only removes assignments this resource owns.
+const privateKeyPoliciesManaged = "policies_managed"
+
+type privateSetter interface {
+	SetKey(context.Context, string, []byte) diag.Diagnostics
+}
+
+func setPoliciesManaged(ctx context.Context, config tfsdk.Config, priv privateSetter) diag.Diagnostics {
+	var cfg types.Set
+	diags := config.GetAttribute(ctx, path.Root("policies"), &cfg)
+	if diags.HasError() {
+		return diags
+	}
+	v := []byte("false")
+	if !cfg.IsNull() {
+		v = []byte("true")
+	}
+	diags.Append(priv.SetKey(ctx, privateKeyPoliciesManaged, v)...)
+	return diags
+}
+
+func policiesManaged(ctx context.Context, get func(context.Context, string) ([]byte, diag.Diagnostics)) bool {
+	raw, d := get(ctx, privateKeyPoliciesManaged)
+	return !d.HasError() && string(raw) == "true"
 }
 
 func (r *UserResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {

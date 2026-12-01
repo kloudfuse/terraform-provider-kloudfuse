@@ -1106,3 +1106,10 @@ func (f *fakeUMS) setQPRow(entityType, name, class, stream string, slot client.Q
 	}
 	f.qp[key][class][stream] = slot
 }
+
+// addUserMapping assigns a policy to a user email behind Terraform's back.
+func (f *fakeUMS) addUserMapping(policy, email string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mappings[mappingKey{policy, client.EntityTypeUser, strings.ToLower(email)}] = true
+}

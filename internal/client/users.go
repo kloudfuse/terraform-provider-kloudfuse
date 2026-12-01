@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 )
 
@@ -47,6 +48,8 @@ func (c *Client) UpdateUser(ctx context.Context, email string, u UserUpdate) err
 
 // DeleteUser removes the user from the organization. The built-in admin
 // can't be deleted (403). An SSO user comes back on their next sign-in.
+// Sent once: UMS answers 500 for an unknown user, so a retry after a lost
+// response would fail; callers re-check with GetUser instead.
 func (c *Client) DeleteUser(ctx context.Context, email string) error {
-	return c.Delete(ctx, userPath(email))
+	return c.DoOnce(ctx, http.MethodDelete, userPath(email), nil, nil, nil)
 }
