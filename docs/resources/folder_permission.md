@@ -3,12 +3,12 @@
 page_title: "kloudfuse_folder_permission Resource - kloudfuse"
 subcategory: ""
 description: |-
-  Who can view, edit and administer a folder (and the dashboards in it). The resource owns the folder's direct permissions: grants not listed are removed, including Grafana's defaults for new folders (Editor role: Edit, Viewer role: View) unless you list them. Destroying the resource restores those defaults. Teams are named by team name and users by email; the provider looks up their ids.
+  Who can view, edit and administer a folder (and the dashboards in it). The resource owns the folder's direct permissions: grants not listed are removed, including Grafana's defaults for new folders (Editor role: Edit, Viewer role: View) unless you list them. While managed, the folder's permissions can't be changed in the UI (the folder itself still can, unless it's a kloudfuse_folder). Destroying the resource restores those defaults and unlocks them. Teams are named by team name and users by email; the provider looks up their ids.
 ---
 
 # kloudfuse_folder_permission (Resource)
 
-Who can view, edit and administer a folder (and the dashboards in it). The resource owns the folder's direct permissions: grants not listed are removed, including Grafana's defaults for new folders (Editor role: Edit, Viewer role: View) unless you list them. Destroying the resource restores those defaults. Teams are named by team name and users by email; the provider looks up their ids.
+Who can view, edit and administer a folder (and the dashboards in it). The resource owns the folder's direct permissions: grants not listed are removed, including Grafana's defaults for new folders (Editor role: Edit, Viewer role: View) unless you list them. While managed, the folder's permissions can't be changed in the UI (the folder itself still can, unless it's a kloudfuse_folder). Destroying the resource restores those defaults and unlocks them. Teams are named by team name and users by email; the provider looks up their ids.
 
 ## Example Usage
 

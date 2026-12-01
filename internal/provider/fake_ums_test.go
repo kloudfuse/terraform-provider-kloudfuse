@@ -61,8 +61,9 @@ type fakeUMS struct {
 	folderPerms              map[string][]client.FolderPermissionItem
 	dashboards               map[string]*fakeDashboard
 	grafanaIDs               int64
-	loseFolderCreateResponse bool // create the folder, then answer 502
-	failFolderCreate502      bool // answer 502 without creating
+	loseFolderCreateResponse bool     // create the folder, then answer 502
+	failFolderCreate502      bool     // answer 502 without creating
+	detached                 []string // managed-objects detach calls, "type/name"
 
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
@@ -167,6 +168,11 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"managed_objects":[],"total":0}`))
+		return
+	}
+	if len(seg) == 4 && seg[0] == "rbac" && seg[1] == "managed-objects" && r.Method == http.MethodDelete {
+		f.detached = append(f.detached, seg[2]+"/"+seg[3])
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if len(seg) >= 3 && seg[0] == "grafana" && seg[1] == "api" {

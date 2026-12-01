@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 )
@@ -123,4 +124,16 @@ func (c *Client) HasManagedObjectsLock(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// DetachManagedObject removes the "Managed by Terraform" marker of an
+// object (DELETE /rbac/managed-objects/{type}/{name}). Used where destroying
+// a resource leaves the object in place, e.g. a folder's permissions. A
+// marker that doesn't exist is not an error.
+func (c *Client) DetachManagedObject(ctx context.Context, entityType, name string) error {
+	err := c.Delete(ctx, "/rbac/managed-objects/"+url.PathEscape(entityType)+"/"+url.PathEscape(name))
+	if err != nil && IsNotFound(err) {
+		return nil
+	}
+	return err
 }

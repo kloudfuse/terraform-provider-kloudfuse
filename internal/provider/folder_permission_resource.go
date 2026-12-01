@@ -39,6 +39,10 @@ func permissionName(level int) string {
 	return fmt.Sprint(level)
 }
 
+// managedTypeFolderPermission is the edit-lock marker type for a folder's
+// permissions (keyed by folder uid), separate from the folder's own marker.
+const managedTypeFolderPermission = "folder_permission"
+
 // Grafana's defaults for a new folder, restored on destroy.
 var defaultFolderPermissions = []client.FolderPermissionItem{
 	{Role: "Editor", Permission: client.PermissionEdit},
@@ -82,8 +86,9 @@ func (r *FolderPermissionResource) Schema(ctx context.Context, req resource.Sche
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Who can view, edit and administer a folder (and the dashboards in it). The resource owns " +
 			"the folder's direct permissions: grants not listed are removed, including Grafana's defaults for new " +
-			"folders (Editor role: Edit, Viewer role: View) unless you list them. Destroying the resource restores " +
-			"those defaults. Teams are named by team name and users by email; the provider looks up their ids.",
+			"folders (Editor role: Edit, Viewer role: View) unless you list them. While managed, the folder's " +
+			"permissions can't be changed in the UI (the folder itself still can, unless it's a kloudfuse_folder). " +
+			"Destroying the resource restores those defaults and unlocks them. Teams are named by team name and users by email; the provider looks up their ids.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `folder_uid`.",
@@ -241,9 +246,18 @@ func (r *FolderPermissionResource) Delete(ctx context.Context, req resource.Dele
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	err := r.client.SetFolderPermissions(ctx, state.FolderUID.ValueString(), defaultFolderPermissions)
+	uid := state.FolderUID.ValueString()
+	err := r.client.SetFolderPermissions(ctx, uid, defaultFolderPermissions)
 	if err != nil && !client.IsNotFound(err) {
 		resp.Diagnostics.AddError("Failed to restore default folder permissions", err.Error())
+		return
+	}
+	// The folder stays, so its permissions stop being Terraform-managed:
+	// remove the edit-lock marker so they can be changed in the UI again.
+	if err := r.client.DetachManagedObject(ctx, managedTypeFolderPermission, uid); err != nil {
+		resp.Diagnostics.AddError("Failed to unlock folder permissions",
+			"Default permissions were restored, but the \"Managed by Terraform\" lock couldn't be removed: "+
+				err.Error()+". An admin can detach it in the UI.")
 	}
 }
 

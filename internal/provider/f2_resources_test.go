@@ -728,6 +728,12 @@ resource "kloudfuse_team" "sre" {
 					if len(got) != 2 || got[0].Role != "Editor" || got[1].Role != "Viewer" {
 						return fmt.Errorf("defaults not restored: %+v", got)
 					}
+					ums.mu.Lock()
+					detached := append([]string(nil), ums.detached...)
+					ums.mu.Unlock()
+					if len(detached) != 1 || detached[0] != "folder_permission/perm-folder" {
+						return fmt.Errorf("lock not detached: %v", detached)
+					}
 					return nil
 				},
 			},
