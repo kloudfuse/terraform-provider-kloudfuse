@@ -355,3 +355,53 @@ func TestQueryClassDefaultsResource_ReadBackFailureKeepsState(t *testing.T) {
 		},
 	})
 }
+
+// The PUT takes effect but its response is lost: the create fails, yet the
+// resource was saved before writing, so the next plan replaces it (tracked)
+// rather than creating it (orphaned rows).
+func TestQueryPriorityResource_LostPutResponseKeepsState(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "high" },`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.losePutResponse = true }) },
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Failed to update query priority`),
+			},
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(qpAddr, plancheck.ResourceActionReplace),
+				}},
+				Check: expectStrings("rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") },
+					"interactive/*=high,-"),
+			},
+		},
+	})
+}
+
+func TestQueryClassDefaultsResource_LostPutResponseKeepsState(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := cdConfig(ums.URL(), `
+    { class = "interactive", stream = "metrics", priority = "high", timeout_ms = 120000 },`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.losePutResponse = true }) },
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Failed to update class defaults`),
+			},
+			{
+				Config: cdConfig(ums.URL(), ``),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(cdAddr, plancheck.ResourceActionReplace),
+				}},
+				Check: expectStrings("defaults", ums.defaultRows,
+					"interactive/*=medium,60000", "machine/*=low,120000", "scheduled/*=low,300000"),
+			},
+		},
+	})
+}

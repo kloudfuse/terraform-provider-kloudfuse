@@ -41,6 +41,9 @@ type fakeUMS struct {
 	// after a successful PUT return 500 (a failed read-back).
 	failGetAfterPut bool
 	armedGetFailure bool
+	// losePutResponse makes the next query-priority or class-defaults PUT
+	// take effect but answer 503 (a lost response).
+	losePutResponse bool
 
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
@@ -889,6 +892,11 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 			}
 		}
 		f.armedGetFailure = f.failGetAfterPut
+		if f.losePutResponse {
+			f.losePutResponse = false
+			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = w.Write([]byte(`{"message":"ok"}`))
 	default:
 		f.unexpected(w, r)
@@ -933,6 +941,11 @@ func (f *fakeUMS) serveClassDefaults(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		f.armedGetFailure = f.failGetAfterPut
+		if f.losePutResponse {
+			f.losePutResponse = false
+			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = w.Write([]byte(`{"message":"ok"}`))
 	default:
 		f.unexpected(w, r)

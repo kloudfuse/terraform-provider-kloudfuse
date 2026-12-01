@@ -197,6 +197,13 @@ func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClass
 	}
 	wildcard := func(k slotKey) bool { return k.stream == client.QueryStreamAll }
 	deletes, writes := slotUpdates(want, slotsFromAPI(have), wildcard)
+	// Save the planned state before the first write: a PUT can take effect
+	// and still return an error (lost response), or the delete PUT can
+	// succeed and the write PUT fail. Either way the resource is then tracked
+	// (tainted) and the next apply reconciles, instead of orphaning rows.
+	if (len(deletes) > 0 || len(writes) > 0) && !saved() {
+		return
+	}
 	for _, u := range []client.QuerySlotsUpdate{deletes, writes} {
 		if len(u) == 0 {
 			continue
@@ -205,9 +212,6 @@ func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClass
 			diags.AddError("Failed to update class defaults", err.Error())
 			return
 		}
-	}
-	if !saved() { // writes done: track them before reading back
-		return
 	}
 	got, err := r.client.GetClassDefaults(ctx)
 	if err != nil {
