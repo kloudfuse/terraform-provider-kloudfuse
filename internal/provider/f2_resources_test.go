@@ -840,7 +840,7 @@ resource "kloudfuse_folder_permission" "p" {
 						dash := s.RootModule().Resources["kloudfuse_dashboard.d"].Primary.Attributes["uid"]
 						checks := []struct {
 							what, method, path string
-							body           []byte
+							body               []byte
 						}{
 							{"folder permissions", http.MethodPost, "/grafana/api/folders/" + folder + "/permissions",
 								[]byte(`{"items":[{"role":"Viewer","permission":1}]}`)},
