@@ -42,7 +42,7 @@ Required:
 
 - `class` (String) Request class: interactive, machine, scheduled.
 - `priority` (String) `blocked` (reject the query), `high`, `medium` or `low`.
-- `stream` (String) Data stream, such as `logs`, `metrics`, `apm`, `events`, `rum` or `agent`, or `*` for every stream without its own row.
+- `stream` (String) Data stream: `logs`, `metrics`, `apm`, `events`, `rum` or `agent`, or `*` for every stream without its own row.
 - `timeout_ms` (Number) Timeout for each query call, in milliseconds.
 
 ## Import

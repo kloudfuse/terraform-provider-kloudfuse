@@ -37,6 +37,10 @@ type fakeUMS struct {
 	// qp holds per-entity query priority rows: entityType|name -> class -> stream.
 	qp            map[string]client.QuerySlots
 	classDefaults client.QuerySlots
+	// failGetAfterPut makes the first query-priority or class-defaults GET
+	// after a successful PUT return 500 (a failed read-back).
+	failGetAfterPut bool
+	armedGetFailure bool
 
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
@@ -811,6 +815,11 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 	key := entityType + "|" + name
 	switch r.Method {
 	case http.MethodGet:
+		if f.armedGetFailure {
+			f.armedGetFailure, f.failGetAfterPut = false, false
+			http.Error(w, "Failed to read query priority", http.StatusInternalServerError)
+			return
+		}
 		out := struct {
 			EntityType string            `json:"entity_type"`
 			EntityName string            `json:"entity_name"`
@@ -879,6 +888,7 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 				delete(rows, class)
 			}
 		}
+		f.armedGetFailure = f.failGetAfterPut
 		_, _ = w.Write([]byte(`{"message":"ok"}`))
 	default:
 		f.unexpected(w, r)
@@ -890,6 +900,11 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 func (f *fakeUMS) serveClassDefaults(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		if f.armedGetFailure {
+			f.armedGetFailure, f.failGetAfterPut = false, false
+			http.Error(w, "Failed to read class defaults", http.StatusInternalServerError)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(f.classDefaults)
 	case http.MethodPut:
 		var req client.QuerySlotsUpdate
@@ -917,6 +932,7 @@ func (f *fakeUMS) serveClassDefaults(w http.ResponseWriter, r *http.Request) {
 				f.classDefaults[class][stream] = *slot
 			}
 		}
+		f.armedGetFailure = f.failGetAfterPut
 		_, _ = w.Write([]byte(`{"message":"ok"}`))
 	default:
 		f.unexpected(w, r)

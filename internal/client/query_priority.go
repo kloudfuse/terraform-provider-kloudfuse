@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 )
 
@@ -23,6 +24,11 @@ const (
 // QueryStreamAll is the wildcard stream: the fallback for streams without
 // their own row. For class defaults it can't be deleted.
 const QueryStreamAll = "*"
+
+// QueryStreams are the streams UMS accepts in a slot ("*" = every stream
+// without its own row). UMS rejects others partway through a
+// non-transactional PUT, so they're validated before sending.
+var QueryStreams = []string{"agent", "apm", "events", "logs", "metrics", "rum", QueryStreamAll}
 
 // QueryPriorities in descending rank; "blocked" rejects the query.
 var QueryPriorities = []string{"blocked", "high", "medium", "low"}
@@ -66,9 +72,11 @@ func (c *Client) GetQueryPriority(ctx context.Context, entityType, entityName st
 	return out.Slots, nil
 }
 
-// UpdateQueryPriority applies a merge update to an entity's rows.
+// UpdateQueryPriority applies a merge update to an entity's rows. It isn't
+// retried automatically: callers reconcile from a fresh read, so a lost
+// response is safely resolved by the next apply.
 func (c *Client) UpdateQueryPriority(ctx context.Context, entityType, entityName string, update QuerySlotsUpdate) error {
-	return c.Put(ctx, queryPriorityPath(entityType, entityName), update, nil)
+	return c.DoOnce(ctx, http.MethodPut, queryPriorityPath(entityType, entityName), nil, update, nil)
 }
 
 const classDefaultsPath = "/rbac/admin/class-defaults"
@@ -86,7 +94,8 @@ func (c *Client) GetClassDefaults(ctx context.Context) (QuerySlots, error) {
 }
 
 // UpdateClassDefaults applies a merge update to the class defaults. The "*"
-// row of a class can't be deleted.
+// row of a class can't be deleted. Not retried automatically (see
+// UpdateQueryPriority).
 func (c *Client) UpdateClassDefaults(ctx context.Context, update QuerySlotsUpdate) error {
-	return c.Put(ctx, classDefaultsPath, update, nil)
+	return c.DoOnce(ctx, http.MethodPut, classDefaultsPath, nil, update, nil)
 }

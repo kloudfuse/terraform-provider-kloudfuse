@@ -48,7 +48,7 @@ resource "kloudfuse_query_priority" "payments" {
 Required:
 
 - `class` (String) Request class: interactive, machine.
-- `stream` (String) Data stream, such as `logs`, `metrics`, `apm`, `events`, `rum` or `agent`, or `*` for every stream without its own row.
+- `stream` (String) Data stream: `logs`, `metrics`, `apm`, `events`, `rum` or `agent`, or `*` for every stream without its own row.
 
 Optional:
 

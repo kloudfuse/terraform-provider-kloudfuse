@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
@@ -151,6 +152,7 @@ func TestQueryPriorityResource_Validation(t *testing.T) {
 		"bad priority":      {"team", `{ class = "interactive", stream = "*", priority = "urgent" }`, `value must be one of`},
 		"scheduled class":   {"team", `{ class = "scheduled", stream = "*", priority = "low" }`, `value must be one of`},
 		"no slots":          {"team", ``, `at least 1`},
+		"unknown stream":    {"team", `{ class = "interactive", stream = "traces", priority = "low" }`, `value must be one of`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -290,6 +292,66 @@ resource "kloudfuse_query_priority" "test" {
 			{Config: cfg("60000"), Check: resource.TestCheckResourceAttr(qpAddr, "slots.#", "2")},
 			{Config: cfg("90000"), Check: resource.TestCheckResourceAttr(qpAddr, "slots.#", "2")},
 			{ResourceName: qpAddr, ImportState: true, ImportStateId: "team/" + name, ImportStateVerify: true},
+		},
+	})
+}
+
+// Rows are written, then the read-back fails: the resource is already in
+// state (tainted), so the rows stay tracked and the next apply converges
+// instead of leaving them orphaned.
+func TestQueryPriorityResource_ReadBackFailureKeepsState(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "high" },`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if r := ums.qpRows(client.EntityTypeTeam, "payments"); len(r) != 0 {
+				return fmt.Errorf("rows orphaned after destroy: %v", r)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Failed to read query priority after update`),
+			},
+			{
+				// Tracked (tainted), so Terraform plans a replace, not a create.
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(qpAddr, plancheck.ResourceActionReplace),
+				}},
+				Check: expectStrings("rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") },
+					"interactive/*=high,-"),
+			},
+		},
+	})
+}
+
+func TestQueryClassDefaultsResource_ReadBackFailureKeepsState(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := cdConfig(ums.URL(), `
+    { class = "interactive", stream = "metrics", priority = "high", timeout_ms = 120000 },`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Failed to read class defaults after update`),
+			},
+			{
+				// Tracked (tainted) despite the failure: Terraform plans a
+				// replace, not a create, and removing the extra row from config
+				// removes it from the server.
+				Config: cdConfig(ums.URL(), ``),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(cdAddr, plancheck.ResourceActionReplace),
+				}},
+				Check: expectStrings("defaults", ums.defaultRows,
+					"interactive/*=medium,60000", "machine/*=low,120000", "scheduled/*=low,300000"),
+			},
 		},
 	})
 }

@@ -81,10 +81,10 @@ func querySlotsAttribute(description string, classes []string, requireBoth bool)
 					Validators:          []validator.String{stringvalidator.OneOf(classes...)},
 				},
 				"stream": schema.StringAttribute{
-					MarkdownDescription: "Data stream, such as `logs`, `metrics`, `apm`, `events`, `rum` or `agent`, " +
+					MarkdownDescription: "Data stream: `logs`, `metrics`, `apm`, `events`, `rum` or `agent`, " +
 						"or `*` for every stream without its own row.",
 					Required:   true,
-					Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
+					Validators: []validator.String{stringvalidator.OneOf(client.QueryStreams...)},
 				},
 				"priority":   prio,
 				"timeout_ms": timeout,
@@ -173,7 +173,13 @@ func (r *QueryPriorityResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	plan.ID = types.StringValue(plan.EntityType.ValueString() + "/" + plan.EntityName.ValueString())
-	r.apply(ctx, &plan, &resp.Diagnostics)
+	// Once rows are written, save the planned state before reading back, so
+	// a failed read-back leaves them tracked (tainted) instead of orphaned.
+	saved := func() bool {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return !resp.Diagnostics.HasError()
+	}
+	r.apply(ctx, &plan, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -213,7 +219,11 @@ func (r *QueryPriorityResource) Update(ctx context.Context, req resource.UpdateR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.apply(ctx, &plan, &resp.Diagnostics)
+	saved := func() bool {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return !resp.Diagnostics.HasError()
+	}
+	r.apply(ctx, &plan, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -257,7 +267,7 @@ func (r *QueryPriorityResource) ImportState(ctx context.Context, req resource.Im
 
 // apply makes the entity's rows exactly the planned slots, then reads them
 // back into the model.
-func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityResourceModel, diags *diag.Diagnostics) {
+func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityResourceModel, saved func() bool, diags *diag.Diagnostics) {
 	entityType, name := entityTypes[plan.EntityType.ValueString()], plan.EntityName.ValueString()
 
 	// UMS checks service accounts exist with a substring search
@@ -298,6 +308,9 @@ func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityRe
 			diags.AddError("Failed to update query priority", err.Error())
 			return
 		}
+	}
+	if !saved() {
+		return
 	}
 
 	got, err := r.client.GetQueryPriority(ctx, entityType, name)

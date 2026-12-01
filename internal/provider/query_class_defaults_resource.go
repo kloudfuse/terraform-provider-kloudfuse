@@ -125,7 +125,11 @@ func (r *QueryClassDefaultsResource) Create(ctx context.Context, req resource.Cr
 		return
 	}
 	plan.ID = types.StringValue(classDefaultsID)
-	r.apply(ctx, &plan, &resp.Diagnostics)
+	saved := func() bool {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return !resp.Diagnostics.HasError()
+	}
+	r.apply(ctx, &plan, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -154,7 +158,11 @@ func (r *QueryClassDefaultsResource) Update(ctx context.Context, req resource.Up
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.apply(ctx, &plan, &resp.Diagnostics)
+	saved := func() bool {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return !resp.Diagnostics.HasError()
+	}
+	r.apply(ctx, &plan, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -177,7 +185,7 @@ func (r *QueryClassDefaultsResource) ImportState(ctx context.Context, req resour
 // apply makes the class defaults exactly the planned slots. "*" rows can't
 // be deleted; they are always in config (see ValidateConfig) and are
 // rewritten in place when they change.
-func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClassDefaultsResourceModel, diags *diag.Diagnostics) {
+func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClassDefaultsResourceModel, saved func() bool, diags *diag.Diagnostics) {
 	have, err := r.client.GetClassDefaults(ctx)
 	if err != nil {
 		diags.AddError("Failed to read class defaults", err.Error())
@@ -197,6 +205,9 @@ func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClass
 			diags.AddError("Failed to update class defaults", err.Error())
 			return
 		}
+	}
+	if !saved() { // writes done: track them before reading back
+		return
 	}
 	got, err := r.client.GetClassDefaults(ctx)
 	if err != nil {
