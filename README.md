@@ -16,14 +16,20 @@ terraform {
 }
 
 provider "kloudfuse" {
-  url   = "https://kfuse.example.com" # or KLOUDFUSE_URL
-  token = var.kloudfuse_token         # or KLOUDFUSE_TOKEN
+  url   = var.kloudfuse_url   # unset: falls back to KLOUDFUSE_URL
+  token = var.kloudfuse_token # unset: falls back to KLOUDFUSE_TOKEN
+}
+
+variable "kloudfuse_url" {
+  type        = string
+  default     = null
+  description = "Kloudfuse URL, e.g. https://kfuse.example.com"
 }
 
 variable "kloudfuse_token" {
   type      = string
   sensitive = true
-  default   = null # unset: the provider falls back to KLOUDFUSE_TOKEN
+  default   = null
 }
 
 data "kloudfuse_folder" "sre" {
@@ -31,7 +37,7 @@ data "kloudfuse_folder" "sre" {
 }
 ```
 
-Arguments left unset (or null) fall back to the environment, so with only `KLOUDFUSE_URL` and `KLOUDFUSE_TOKEN` exported this example works as is, or you can leave `url` and `token` out of the provider block entirely.
+Both variables default to null, and a null argument falls back to the environment. So this example works as is with only `KLOUDFUSE_URL` and `KLOUDFUSE_TOKEN` exported, or you can set the variables (for example in a `.tfvars` file).
 
 The provider sends the token as `Authorization: Bearer <token>` to the install's URL. Requests for dashboards and folders go to `/grafana/api/...`, which user-mgmt-service proxies.
 

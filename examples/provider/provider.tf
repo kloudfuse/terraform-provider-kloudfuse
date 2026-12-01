@@ -6,15 +6,21 @@ terraform {
   }
 }
 
-# Configure with arguments, or leave them out and set
-# KLOUDFUSE_URL and KLOUDFUSE_TOKEN in the environment.
+# Set the variables, or leave them unset and export
+# KLOUDFUSE_URL and KLOUDFUSE_TOKEN.
 provider "kloudfuse" {
-  url   = "https://kfuse.example.com"
-  token = var.kloudfuse_token
+  url   = var.kloudfuse_url   # unset: falls back to KLOUDFUSE_URL
+  token = var.kloudfuse_token # unset: falls back to KLOUDFUSE_TOKEN
+}
+
+variable "kloudfuse_url" {
+  type        = string
+  default     = null
+  description = "Kloudfuse URL, e.g. https://kfuse.example.com"
 }
 
 variable "kloudfuse_token" {
   type      = string
   sensitive = true
-  default   = null # unset: the provider falls back to KLOUDFUSE_TOKEN
+  default   = null
 }
