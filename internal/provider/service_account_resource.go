@@ -1,0 +1,350 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+var (
+	_ resource.Resource                = &ServiceAccountResource{}
+	_ resource.ResourceWithConfigure   = &ServiceAccountResource{}
+	_ resource.ResourceWithImportState = &ServiceAccountResource{}
+)
+
+// nameNoSlashTrimmed: no "/" (UMS routes on the decoded path, bugzilla#1855)
+// and no surrounding whitespace (UMS matches names loosely, bugzilla#1831).
+var nameNoSlashTrimmed = []validator.String{
+	stringvalidator.LengthBetween(1, 190),
+	stringvalidator.RegexMatches(regexp.MustCompile(`^[^/]+$`), `must not contain "/"`),
+	stringvalidator.RegexMatches(regexp.MustCompile(`^\S(.*\S)?$`), "must not start or end with whitespace"),
+}
+
+// NewServiceAccountResource returns the kloudfuse_service_account resource.
+func NewServiceAccountResource() resource.Resource {
+	return &ServiceAccountResource{}
+}
+
+// ServiceAccountResource manages a service account.
+type ServiceAccountResource struct {
+	client *client.Client
+}
+
+// ServiceAccountResourceModel is the resource's state.
+type ServiceAccountResourceModel struct {
+	ID        types.String `tfsdk:"id"`
+	Name      types.String `tfsdk:"name"`
+	Role      types.String `tfsdk:"role"`
+	Disabled  types.Bool   `tfsdk:"disabled"`
+	Policies  types.Set    `tfsdk:"policies"`
+	Login     types.String `tfsdk:"login"`
+	GrafanaID types.Int64  `tfsdk:"grafana_id"`
+}
+
+func (r *ServiceAccountResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_service_account"
+}
+
+func (r *ServiceAccountResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "A service account: a non-human identity for automation, which authenticates with " +
+			"`kloudfuse_service_account_token` tokens. Shown under Service Accounts in the Kloudfuse UI.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				MarkdownDescription: "Same as `name`.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"name": schema.StringAttribute{
+				MarkdownDescription: "Unique service account name, without `/` or surrounding whitespace. Changing it " +
+					"**replaces** the account, which also replaces its tokens.",
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:    nameNoSlashTrimmed,
+			},
+			"role": schema.StringAttribute{
+				MarkdownDescription: "`Viewer`, `Editor` or `Admin`. Defaults to the install's default service account role. " +
+					"Writing through the Kloudfuse API (including with this provider) needs `Admin`.",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{stringvalidator.OneOf(client.RoleViewer, client.RoleEditor, client.RoleAdmin)},
+			},
+			"disabled": schema.BoolAttribute{
+				MarkdownDescription: "Disable the account: its tokens stop working until it's enabled again.",
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(false),
+			},
+			"policies": schema.SetAttribute{
+				MarkdownDescription: "Names of the policies assigned to the account. When set, Terraform assigns and " +
+					"unassigns policies to match (`[]` removes all). When left out, assignments are not managed.",
+				ElementType:   types.StringType,
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.Set{setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+			},
+			"login": schema.StringAttribute{
+				MarkdownDescription: "Grafana login of the account (`sa-…`).",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"grafana_id": schema.Int64Attribute{
+				MarkdownDescription: "Grafana's numeric id for the account.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+			},
+		},
+	}
+}
+
+func (r *ServiceAccountResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	c, ok := req.ProviderData.(*client.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected provider data",
+			fmt.Sprintf("Expected *client.Client, got %T. Please report this issue.", req.ProviderData))
+		return
+	}
+	r.client = c
+}
+
+func (r *ServiceAccountResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan ServiceAccountResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	name := plan.Name.ValueString()
+
+	existing, err := r.client.FindServiceAccount(ctx, name)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to check for an existing service account", err.Error())
+		return
+	}
+	if existing != nil {
+		addAlreadyExists(&resp.Diagnostics, "service account", name)
+		return
+	}
+
+	_, err = r.client.CreateServiceAccount(ctx, client.ServiceAccountRequest{
+		Name: name, Role: plan.Role.ValueString(), IsDisabled: plan.Disabled.ValueBool(),
+	})
+	if err != nil {
+		if isAlreadyExists(err) {
+			addAlreadyExists(&resp.Diagnostics, "service account", name)
+			return
+		}
+		resp.Diagnostics.AddError("Failed to create service account", err.Error())
+		return
+	}
+
+	// Save before anything else can fail, so the account stays tracked.
+	partial := plan
+	partial.ID = types.StringValue(name)
+	partial.Role = stringOrNull(plan.Role)
+	partial.Policies = nullIfUnknown(plan.Policies)
+	partial.Login = types.StringNull()
+	partial.GrafanaID = types.Int64Null()
+	resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	r.applyPolicies(ctx, req.Config.GetAttribute, name, plan.Policies, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !r.readInto(ctx, name, &plan, &resp.Diagnostics) {
+		resp.Diagnostics.AddError("Service account missing after create", fmt.Sprintf("Created %q but can't find it.", name))
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *ServiceAccountResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state ServiceAccountResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	name := state.Name.ValueString()
+	if name == "" {
+		name = state.ID.ValueString()
+	}
+	if !r.readInto(ctx, name, &state, &resp.Diagnostics) {
+		if !resp.Diagnostics.HasError() {
+			resp.State.RemoveResource(ctx)
+		}
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *ServiceAccountResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state ServiceAccountResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	name := plan.Name.ValueString()
+
+	if !plan.Role.Equal(state.Role) || !plan.Disabled.Equal(state.Disabled) {
+		sa := r.resolve(ctx, name, &resp.Diagnostics)
+		if sa == nil {
+			if !resp.Diagnostics.HasError() {
+				resp.Diagnostics.AddError("Service account not found", fmt.Sprintf("No service account named %q.", name))
+			}
+			return
+		}
+		role := plan.Role.ValueString()
+		if plan.Role.IsUnknown() || role == "" {
+			role = sa.Role
+		}
+		if _, err := r.client.UpdateServiceAccount(ctx, name, client.ServiceAccountRequest{
+			Name: name, Role: role, IsDisabled: plan.Disabled.ValueBool(),
+		}); err != nil {
+			resp.Diagnostics.AddError("Failed to update service account", err.Error())
+			return
+		}
+	}
+
+	r.applyPolicies(ctx, req.Config.GetAttribute, name, plan.Policies, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !r.readInto(ctx, name, &plan, &resp.Diagnostics) {
+		if !resp.Diagnostics.HasError() {
+			resp.Diagnostics.AddError("Service account missing after update", fmt.Sprintf("Can't find %q.", name))
+		}
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *ServiceAccountResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state ServiceAccountResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	name := state.Name.ValueString()
+
+	sa := r.resolve(ctx, name, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	removeAllPolicyAssignments(ctx, r.client, client.EntityTypeServiceAccount, name, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() || sa == nil {
+		return // already gone: nothing to delete, and never DELETE by a name that resolves elsewhere
+	}
+	if err := r.client.DeleteServiceAccount(ctx, name); err != nil && !client.IsNotFound(err) {
+		resp.Diagnostics.AddError("Failed to delete service account", err.Error())
+	}
+}
+
+func (r *ServiceAccountResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+}
+
+// resolve returns the account named exactly name (nil if none), after
+// checking UMS's by-name endpoints resolve to it. Adds an error and returns
+// nil if they don't.
+func (r *ServiceAccountResource) resolve(ctx context.Context, name string, diags *diag.Diagnostics) *client.ServiceAccount {
+	sa, err := r.client.FindServiceAccount(ctx, name)
+	if err != nil {
+		diags.AddError("Failed to look up service account", err.Error())
+		return nil
+	}
+	if sa == nil {
+		return nil
+	}
+	if err := r.client.CheckResolves(ctx, sa); err != nil {
+		diags.AddError("Unsafe service account name", err.Error())
+		return nil
+	}
+	return sa
+}
+
+// applyPolicies reconciles policy assignments when policies is set in config.
+func (r *ServiceAccountResource) applyPolicies(ctx context.Context,
+	getConfig func(context.Context, path.Path, interface{}) diag.Diagnostics,
+	name string, planned types.Set, diags *diag.Diagnostics) {
+	var cfg types.Set
+	diags.Append(getConfig(ctx, path.Root("policies"), &cfg)...)
+	if diags.HasError() || cfg.IsNull() {
+		return
+	}
+	reconcilePolicyAssignments(ctx, r.client, client.EntityTypeServiceAccount, name, setStrings(ctx, planned, diags), diags)
+}
+
+// readInto fills the model from the server. It returns false (without an
+// error) if the account doesn't exist. Reads only use the list and the
+// policy-mapping endpoints, which match names exactly.
+func (r *ServiceAccountResource) readInto(ctx context.Context, name string, m *ServiceAccountResourceModel, diags *diag.Diagnostics) bool {
+	sa, err := r.client.FindServiceAccount(ctx, name)
+	if err != nil {
+		diags.AddError("Failed to read service account", err.Error())
+		return false
+	}
+	if sa == nil {
+		return false
+	}
+	policies, err := r.client.GetEntityPolicyNames(ctx, client.EntityTypeServiceAccount, name)
+	if err != nil {
+		diags.AddError("Failed to read service account policies", err.Error())
+		return false
+	}
+	m.ID = types.StringValue(sa.Name)
+	m.Name = types.StringValue(sa.Name)
+	m.Role = types.StringValue(sa.Role)
+	m.Disabled = types.BoolValue(sa.IsDisabled)
+	m.Login = types.StringValue(sa.Login)
+	m.GrafanaID = types.Int64Value(sa.LocalGrafanaID)
+	m.Policies = stringSet(policies, diags)
+	return true
+}
+
+func stringOrNull(s types.String) types.String {
+	if s.IsUnknown() {
+		return types.StringNull()
+	}
+	return s
+}
+
+// isAlreadyExists recognises "name taken" errors that UMS returns as 400 or
+// 500 (it passes Grafana's message through) as well as 409.
+func isAlreadyExists(err error) bool {
+	if client.IsConflict(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already exists") || strings.Contains(msg, "erralreadyexists")
+}
+
+func addAlreadyExists(diags *diag.Diagnostics, kind, name string) {
+	diags.AddError(fmt.Sprintf("%s already exists", strings.ToUpper(kind[:1])+kind[1:]),
+		fmt.Sprintf("A %s named %q already exists. Import it with: terraform import <address> %q", kind, name, name))
+}

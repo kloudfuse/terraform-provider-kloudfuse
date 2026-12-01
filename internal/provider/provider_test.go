@@ -56,3 +56,6 @@ provider "kloudfuse" {
 }
 `
 }
+
+// testAccURL is the install URL acceptance tests run against.
+func testAccURL() string { return os.Getenv(envURL) }

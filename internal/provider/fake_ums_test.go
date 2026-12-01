@@ -2,6 +2,7 @@ package provider
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -30,6 +32,8 @@ type fakeUMS struct {
 	teams    map[string]*fakeTeam
 	users    map[string]string // lower(email) -> email as stored
 	mappings map[mappingKey]bool
+	sas      []*fakeSA
+	nextID   int64
 
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
@@ -58,6 +62,16 @@ type fakeTeam struct {
 }
 
 type mappingKey struct{ policy, entityType, entityName string }
+
+type fakeSA struct {
+	client.ServiceAccount
+	tokens []*fakeToken
+}
+
+type fakeToken struct {
+	client.ServiceAccountToken
+	key string
+}
 
 func newFakeUMS(t *testing.T) *fakeUMS {
 	t.Helper()
@@ -109,6 +123,8 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 		f.servePolicies(w, r, seg[2:])
 	case "groups":
 		f.serveTeams(w, r, seg[2:])
+	case "service-accounts":
+		f.serveServiceAccounts(w, r, seg[2:])
 	default:
 		f.unexpected(w, r)
 	}
@@ -457,4 +473,234 @@ func (f *fakeUMS) set(fn func(f *fakeUMS)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	fn(f)
+}
+
+// resolveSA mimics UMS's GetServiceAccountByName: Grafana's substring search
+// (case-insensitive) sorted by name, first hit wins (bugzilla#1831).
+func (f *fakeUMS) resolveSA(name string) *fakeSA {
+	var hits []*fakeSA
+	for _, sa := range f.sas {
+		if strings.Contains(strings.ToLower(sa.Name), strings.ToLower(name)) {
+			hits = append(hits, sa)
+		}
+	}
+	if len(hits) == 0 {
+		return nil
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].Name < hits[j].Name })
+	return hits[0]
+}
+
+func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, seg []string) {
+	if len(seg) == 0 {
+		switch r.Method {
+		case http.MethodGet:
+			out := struct {
+				SAs []client.ServiceAccount `json:"service-accounts"`
+			}{SAs: []client.ServiceAccount{}}
+			for _, sa := range f.sas {
+				out.SAs = append(out.SAs, sa.ServiceAccount)
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		case http.MethodPost:
+			var req client.ServiceAccountRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+				http.Error(w, "Name is required", http.StatusBadRequest)
+				return
+			}
+			for _, sa := range f.sas {
+				if strings.EqualFold(sa.Name, req.Name) {
+					http.Error(w, "failed to create service account: serviceaccounts.ErrAlreadyExists", http.StatusBadRequest)
+					return
+				}
+			}
+			if req.Role == "" {
+				req.Role = client.RoleViewer
+			}
+			f.nextID++
+			sa := &fakeSA{ServiceAccount: client.ServiceAccount{
+				Name: req.Name, Login: "sa-1-" + strings.ToLower(strings.ReplaceAll(req.Name, " ", "-")),
+				Role: req.Role, IsDisabled: req.IsDisabled, LocalGrafanaID: 100 + f.nextID,
+			}}
+			f.sas = append(f.sas, sa)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(sa.ServiceAccount)
+		default:
+			f.unexpected(w, r)
+		}
+		return
+	}
+
+	// Policies are read from the mappings table by exact name, no lookup.
+	if len(seg) == 2 && seg[1] == "policies" && r.Method == http.MethodGet {
+		var names []string
+		for k := range f.mappings {
+			if k.entityType == client.EntityTypeServiceAccount && k.entityName == seg[0] {
+				names = append(names, k.policy)
+			}
+		}
+		sort.Strings(names)
+		out := struct {
+			Policies []client.Policy `json:"policies"`
+		}{Policies: []client.Policy{}}
+		for _, n := range names {
+			out.Policies = append(out.Policies, f.policies[n])
+		}
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+
+	sa := f.resolveSA(seg[0])
+	if sa == nil {
+		http.Error(w, "Service account not found", http.StatusNotFound)
+		return
+	}
+	switch {
+	case len(seg) == 1 && r.Method == http.MethodGet:
+		_ = json.NewEncoder(w).Encode(sa.ServiceAccount)
+	case len(seg) == 1 && r.Method == http.MethodPut:
+		var req client.ServiceAccountRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request body", http.StatusBadRequest)
+			return
+		}
+		if req.Name != "" {
+			sa.Name = req.Name
+		}
+		if req.Role != "" {
+			sa.Role = req.Role
+		}
+		sa.IsDisabled = req.IsDisabled
+		_ = json.NewEncoder(w).Encode(sa.ServiceAccount)
+	case len(seg) == 1 && r.Method == http.MethodDelete:
+		for i, x := range f.sas {
+			if x == sa {
+				f.sas = append(f.sas[:i], f.sas[i+1:]...) // mappings left behind (UMS behaviour)
+				break
+			}
+		}
+		_, _ = w.Write([]byte(`{"message":"Service account deleted"}`))
+	case len(seg) == 2 && seg[1] == "tokens" && r.Method == http.MethodGet:
+		out := struct {
+			Tokens []client.ServiceAccountToken `json:"tokens"`
+		}{Tokens: []client.ServiceAccountToken{}}
+		for _, t := range sa.tokens {
+			out.Tokens = append(out.Tokens, t.ServiceAccountToken)
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case len(seg) == 2 && seg[1] == "tokens" && r.Method == http.MethodPost:
+		var req struct {
+			Name          string `json:"name"`
+			SecondsToLive int64  `json:"secondsToLive"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+			http.Error(w, "Token name is required", http.StatusBadRequest)
+			return
+		}
+		for _, t := range sa.tokens {
+			if t.Name == req.Name {
+				http.Error(w, "service account token with given name already exists", http.StatusInternalServerError)
+				return
+			}
+		}
+		f.nextID++
+		tok := &fakeToken{key: fmt.Sprintf("glsa_fake%d_%s", f.nextID, req.Name)}
+		tok.ID, tok.Name, tok.Created = f.nextID, req.Name, time.Now().UTC()
+		if req.SecondsToLive > 0 {
+			exp := tok.Created.Add(time.Duration(req.SecondsToLive) * time.Second).Truncate(time.Second)
+			tok.Expiration = &exp
+		}
+		sa.tokens = append(sa.tokens, tok)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(client.CreatedServiceAccountToken{ID: tok.ID, Name: tok.Name, Key: tok.key})
+	case len(seg) == 3 && seg[1] == "tokens" && r.Method == http.MethodDelete:
+		for i, t := range sa.tokens {
+			if t.Name == seg[2] {
+				sa.tokens = append(sa.tokens[:i], sa.tokens[i+1:]...)
+				_, _ = w.Write([]byte(`{"message":"Token deleted"}`))
+				return
+			}
+		}
+		http.Error(w, "Token not found", http.StatusNotFound)
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+// --- service account helpers for tests ---
+
+func (f *fakeUMS) addSA(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	f.sas = append(f.sas, &fakeSA{ServiceAccount: client.ServiceAccount{
+		Name: name, Login: "sa-1-" + name, Role: client.RoleViewer, LocalGrafanaID: 100 + f.nextID,
+	}})
+}
+
+func (f *fakeUMS) sa(name string) (client.ServiceAccount, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, sa := range f.sas {
+		if sa.Name == name {
+			return sa.ServiceAccount, true
+		}
+	}
+	return client.ServiceAccount{}, false
+}
+
+func (f *fakeUMS) removeSA(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, sa := range f.sas {
+		if sa.Name == name {
+			f.sas = append(f.sas[:i], f.sas[i+1:]...)
+			return
+		}
+	}
+}
+
+// tokenNames lists an account's token names (exact account name).
+func (f *fakeUMS) tokenNames(saName string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, sa := range f.sas {
+		if sa.Name == saName {
+			for _, t := range sa.tokens {
+				out = append(out, t.Name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (f *fakeUMS) deleteToken(saName, tokenName string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, sa := range f.sas {
+		if sa.Name != saName {
+			continue
+		}
+		for i, t := range sa.tokens {
+			if t.Name == tokenName {
+				sa.tokens = append(sa.tokens[:i], sa.tokens[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (f *fakeUMS) saMappings(name string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for k := range f.mappings {
+		if k.entityType == client.EntityTypeServiceAccount && k.entityName == name {
+			out = append(out, k.policy)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
