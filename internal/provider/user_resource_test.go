@@ -1,0 +1,339 @@
+package provider
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+const userAddr = "kloudfuse_user.test"
+
+func userConfig(url, body string) string {
+	return providerConfig(url) + twoPolicies + `
+resource "kloudfuse_user" "test" {
+  email = "alice@example.com"
+` + body + `
+}
+`
+}
+
+// A+: declared before the user's first sign-in. Policies are assigned right
+// away; name and role wait. After the user signs in, the next apply sets
+// name and role.
+func TestUserResource_BeforeFirstSignIn(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := userConfig(ums.URL(), `
+  name     = "Alice Smith"
+  role     = "Editor"
+  policies = [kloudfuse_policy.logs.name]
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(userAddr, "exists", "false"),
+					resource.TestCheckResourceAttr(userAddr, "role", "Editor"), // pending
+					resource.TestCheckNoResourceAttr(userAddr, "login"),
+					expectStrings("policies assigned before sign-in", func() []string { return ums.userMappings("alice@example.com") }, "logs-read"),
+					func(*terraform.State) error {
+						if ums.userState("alice@example.com") != nil {
+							return fmt.Errorf("the provider must not create users")
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// Nothing changed and the user still hasn't signed in: no diff.
+				Config:   cfg,
+				PlanOnly: true,
+			},
+			{
+				// The user signs in (as a Viewer, named after their email): the
+				// next plan updates role and name, and apply sets them.
+				PreConfig: func() { ums.addUser("alice@example.com") },
+				Config:    cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(userAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(userAddr, "exists", "true"),
+					resource.TestCheckResourceAttr(userAddr, "login", "alice"),
+					func(*terraform.State) error {
+						u := ums.userState("alice@example.com")
+						if u.Role != "Editor" || u.Name != "Alice Smith" {
+							return fmt.Errorf("server has role=%s name=%q", u.Role, u.Name)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+func TestUserResource_ExistingUserLifecycle(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if m := ums.userMappings("alice@example.com"); len(m) != 0 {
+				return fmt.Errorf("policies left after destroy: %v", m)
+			}
+			if ums.userState("alice@example.com") == nil {
+				return fmt.Errorf("user was deleted without delete_on_destroy")
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: userConfig(ums.URL(), `
+  role     = "Editor"
+  policies = [kloudfuse_policy.logs.name]
+`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(userAddr, "exists", "true"),
+					resource.TestCheckResourceAttr(userAddr, "auth_type", "sso"),
+					expectStrings("policies", func() []string { return ums.userMappings("alice@example.com") }, "logs-read"),
+				),
+			},
+			{
+				Config: userConfig(ums.URL(), `
+  role     = "Admin"
+  policies = [kloudfuse_policy.apm.name]
+`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					func(*terraform.State) error {
+						if r := ums.userState("alice@example.com").Role; r != "Admin" {
+							return fmt.Errorf("role = %s", r)
+						}
+						return nil
+					},
+					expectStrings("policies", func() []string { return ums.userMappings("alice@example.com") }, "apm-read"),
+				),
+			},
+			{ResourceName: userAddr, ImportState: true, ImportStateId: "alice@example.com", ImportStateVerify: true},
+		},
+	})
+	if ums.writesWithoutHeader != 0 {
+		t.Errorf("%d writes were sent without %s", ums.writesWithoutHeader, client.HeaderManagedBy)
+	}
+}
+
+// With role left out (identity provider assigns it), a role change outside
+// Terraform is not drift.
+func TestUserResource_UnmanagedRole(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	cfg := userConfig(ums.URL(), `
+  policies = [kloudfuse_policy.logs.name]
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: resource.TestCheckResourceAttr(userAddr, "role", "Viewer")},
+			{
+				PreConfig: func() { ums.setUserRole("alice@example.com", "Admin") },
+				Config:    cfg, // the framework fails the step if the plan isn't empty
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(userAddr, "role", "Admin"),
+					func(*terraform.State) error {
+						if r := ums.userState("alice@example.com").Role; r != "Admin" {
+							return fmt.Errorf("unmanaged role was changed to %s", r)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+// A managed role changed outside Terraform is drift and gets restored.
+func TestUserResource_ManagedRoleDrift(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	cfg := userConfig(ums.URL(), `
+  role = "Viewer"
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig:          func() { ums.setUserRole("alice@example.com", "Admin") },
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg,
+				Check: func(*terraform.State) error {
+					if r := ums.userState("alice@example.com").Role; r != "Viewer" {
+						return fmt.Errorf("role not restored: %s", r)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestUserResource_DeleteOnDestroy(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if ums.userState("alice@example.com") != nil {
+				return fmt.Errorf("user not removed")
+			}
+			if m := ums.userMappings("alice@example.com"); len(m) != 0 {
+				return fmt.Errorf("policies left: %v", m)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{{
+			Config: userConfig(ums.URL(), `
+  policies          = [kloudfuse_policy.logs.name]
+  delete_on_destroy = true
+`),
+		}},
+	})
+}
+
+func TestUserResource_Validation(t *testing.T) {
+	for name, tc := range map[string]struct{ email, want string }{
+		"uppercase": {"Alice@example.com", `lowercase email`},
+		"no at":     {"alice.example.com", `lowercase email`},
+		"spaces":    {" alice@example.com", `lowercase email`},
+		"no domain": {"alice@example", `lowercase email`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: providerConfig("https://kfuse.example.com") + `
+resource "kloudfuse_user" "test" {
+  email = "` + tc.email + `"
+}
+`,
+					PlanOnly:    true,
+					ExpectError: regexp.MustCompile(tc.want),
+				}},
+			})
+		})
+	}
+}
+
+func TestUserResource_UnknownPolicy(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_user" "test" {
+  email    = "alice@example.com"
+  policies = ["no-such-policy"]
+}
+`,
+			ExpectError: regexp.MustCompile(`No policy named "no-such-policy"`),
+		}},
+	})
+}
+
+// TestAccUserResource manages an existing user's policies and name on a real
+// install, plus pre-assigns a policy to an email that has never signed in.
+// Set KLOUDFUSE_TEST_USER_EMAIL to an existing (non-admin preferred) user;
+// the test restores that user's name and leaves their role alone.
+func TestAccUserResource(t *testing.T) {
+	existing := os.Getenv("KLOUDFUSE_TEST_USER_EMAIL")
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	ghost := "tf-acc-" + suffix + "@example.com"
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			if existing == "" {
+				t.Skip("KLOUDFUSE_TEST_USER_EMAIL not set")
+			}
+		},
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: `
+resource "kloudfuse_policy" "test" {
+  name    = "tf-acc-user-` + suffix + `"
+  streams = ["logs"]
+}
+
+resource "kloudfuse_user" "existing" {
+  email    = "` + existing + `"
+  policies = [kloudfuse_policy.test.name]
+}
+
+resource "kloudfuse_user" "ghost" {
+  email    = "` + ghost + `"
+  role     = "Viewer"
+  policies = [kloudfuse_policy.test.name]
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("kloudfuse_user.existing", "exists", "true"),
+					resource.TestCheckResourceAttr("kloudfuse_user.existing", "policies.#", "1"),
+					resource.TestCheckResourceAttr("kloudfuse_user.ghost", "exists", "false"),
+					resource.TestCheckResourceAttr("kloudfuse_user.ghost", "policies.#", "1"),
+				),
+			},
+			{
+				ResourceName:            "kloudfuse_user.existing",
+				ImportState:             true,
+				ImportStateId:           existing,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"delete_on_destroy"},
+			},
+		},
+	})
+}
+
+// Destroy removes the policies the resource assigned. The policy lives
+// outside this config so it survives the destroy and nothing else would
+// remove the mapping; left behind, it would re-grant access at the user's
+// next sign-in (UMS keeps mappings when users are deleted).
+func TestUserResource_DestroyRemovesPolicies(t *testing.T) {
+	ums := newFakeWithSharedPolicy(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if _, ok := ums.policy("shared"); !ok {
+				return fmt.Errorf("test setup: shared policy should survive")
+			}
+			if m := ums.userMappings("bob@example.com"); len(m) != 0 {
+				return fmt.Errorf("policies left after destroy: %v", m)
+			}
+			if ums.userState("bob@example.com") != nil {
+				return fmt.Errorf("the provider must not create users")
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_user" "test" {
+  email    = "bob@example.com"
+  policies = ["shared"]
+}
+`,
+			Check: expectStrings("policies", func() []string { return ums.userMappings("bob@example.com") }, "shared"),
+		}},
+	})
+}

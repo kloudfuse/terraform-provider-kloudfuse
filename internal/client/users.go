@@ -1,0 +1,52 @@
+package client
+
+import (
+	"context"
+	"net/url"
+)
+
+// Users, reached at /rbac/users. UMS has no endpoint to create a user:
+// users come into existence when they first sign in (SSO or Grafana login).
+// User emails are normalized to lowercase by UMS.
+
+const usersPath = "/rbac/users"
+
+// User is a Kloudfuse user.
+type User struct {
+	Email          string `json:"email"`
+	Name           string `json:"name"`
+	Role           string `json:"role"`
+	Login          string `json:"login"`
+	AuthType       string `json:"auth_type"`
+	LocalGrafanaID int64  `json:"local_grafana_id"`
+}
+
+// UserUpdate changes a user's name and/or role; empty fields are left alone.
+type UserUpdate struct {
+	Name string `json:"name,omitempty"`
+	Role string `json:"role,omitempty"`
+}
+
+func userPath(email string) string { return usersPath + "/" + url.PathEscape(email) }
+
+// GetUser returns the user, or an APIError with IsNotFound if they haven't
+// signed in yet (or were deleted).
+func (c *Client) GetUser(ctx context.Context, email string) (*User, error) {
+	var u User
+	if err := c.Get(ctx, userPath(email), nil, &u); err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+// UpdateUser changes an existing user. UMS answers 500 rather than 404 for
+// an unknown user, so check GetUser first.
+func (c *Client) UpdateUser(ctx context.Context, email string, u UserUpdate) error {
+	return c.Put(ctx, userPath(email), u, nil)
+}
+
+// DeleteUser removes the user from the organization. The built-in admin
+// can't be deleted (403). An SSO user comes back on their next sign-in.
+func (c *Client) DeleteUser(ctx context.Context, email string) error {
+	return c.Delete(ctx, userPath(email))
+}
