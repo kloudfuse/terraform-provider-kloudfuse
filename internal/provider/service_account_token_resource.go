@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,8 +81,8 @@ func (r *ServiceAccountTokenResource) Schema(ctx context.Context, req resource.S
 			},
 			"seconds_to_live": schema.Int64Attribute{
 				MarkdownDescription: "Lifetime in seconds. Leave unset for a token that doesn't expire. The API doesn't " +
-					"return it, so after an import the configured value is recorded on the next apply without " +
-					"replacing the token.",
+					"return it, so after an import the token is kept only if its actual lifetime (from its creation and " +
+					"expiry times) matches; otherwise it is replaced.",
 				Optional: true,
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplaceIf(
 					ttlRequiresReplace,
@@ -179,7 +180,7 @@ func (r *ServiceAccountTokenResource) Create(ctx context.Context, req resource.C
 		return
 	}
 
-	if found, ok := r.readInto(ctx, &plan, &resp.Diagnostics); ok && found {
+	if found, ok, _ := r.readInto(ctx, &plan, &resp.Diagnostics); ok && found {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	}
 }
@@ -190,13 +191,19 @@ func (r *ServiceAccountTokenResource) Read(ctx context.Context, req resource.Rea
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	found, ok := r.readInto(ctx, &state, &resp.Diagnostics)
+	found, ok, observedTTL := r.readInto(ctx, &state, &resp.Diagnostics)
 	if !ok {
 		return
 	}
 	if !found {
 		resp.State.RemoveResource(ctx)
 		return
+	}
+	// Right after import, remember the token's actual lifetime so the plan can
+	// tell whether the configured seconds_to_live matches it.
+	if raw, d := req.Private.GetKey(ctx, privateKeyImported); !d.HasError() && string(raw) == "true" {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyObservedTTL,
+			[]byte(strconv.FormatInt(observedTTL, 10)))...)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -215,6 +222,7 @@ func (r *ServiceAccountTokenResource) Update(ctx context.Context, req resource.U
 	state.SecondsToLive = plan.SecondsToLive
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyImported, nil)...)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyObservedTTL, nil)...)
 }
 
 func (r *ServiceAccountTokenResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -278,26 +286,27 @@ func (r *ServiceAccountTokenResource) checkAccount(ctx context.Context, saName s
 }
 
 // readInto refreshes expiration fields. found is false if the account or
-// token no longer exists; ok is false on error.
-func (r *ServiceAccountTokenResource) readInto(ctx context.Context, m *ServiceAccountTokenResourceModel, diags *diag.Diagnostics) (found, ok bool) {
+// token no longer exists; ok is false on error. observedTTL is the token's
+// actual lifetime in seconds (0 = never expires).
+func (r *ServiceAccountTokenResource) readInto(ctx context.Context, m *ServiceAccountTokenResourceModel, diags *diag.Diagnostics) (found, ok bool, observedTTL int64) {
 	saName, tokenName := m.ServiceAccount.ValueString(), m.Name.ValueString()
 
 	sa, err := r.client.FindServiceAccount(ctx, saName)
 	if err != nil {
 		diags.AddError("Failed to look up service account", err.Error())
-		return false, false
+		return false, false, 0
 	}
 	if sa == nil {
-		return false, true
+		return false, true, 0
 	}
 	if err := r.client.CheckResolves(ctx, sa); err != nil {
 		diags.AddError("Unsafe service account name", err.Error())
-		return false, false
+		return false, false, 0
 	}
 	tokens, err := r.client.ListServiceAccountTokens(ctx, saName)
 	if err != nil {
 		diags.AddError("Failed to list tokens", err.Error())
-		return false, false
+		return false, false, 0
 	}
 	for _, t := range tokens {
 		if t.Name != tokenName {
@@ -309,6 +318,9 @@ func (r *ServiceAccountTokenResource) readInto(ctx context.Context, m *ServiceAc
 			m.Expiration = types.StringValue(t.Expiration.UTC().Format(time.RFC3339))
 		}
 		m.HasExpired = types.BoolValue(t.HasExpired)
+		if t.Expiration != nil && !t.Created.IsZero() {
+			observedTTL = int64(t.Expiration.Sub(t.Created).Round(time.Second) / time.Second)
+		}
 		if m.Key.IsNull() || m.Key.IsUnknown() {
 			m.Key = types.StringValue("")
 		}
@@ -325,9 +337,9 @@ func (r *ServiceAccountTokenResource) readInto(ctx context.Context, m *ServiceAc
 		}
 		m.TokenID = types.Int64Value(t.ID)
 		m.AccountID = types.Int64Value(sa.LocalGrafanaID)
-		return true, true
+		return true, true, observedTTL
 	}
-	return false, true
+	return false, true, 0
 }
 
 func knownInt(v types.Int64) bool { return !v.IsNull() && !v.IsUnknown() }
@@ -342,11 +354,35 @@ func validImportName(s string) bool {
 // in place rather than forcing a new token.
 const privateKeyImported = "imported"
 
+// privateKeyObservedTTL holds an imported token's actual lifetime in seconds
+// (0 = never expires), derived from its created and expiration times.
+const privateKeyObservedTTL = "observed_ttl"
+
+// ttlTolerance absorbs rounding between a token's created and expiration
+// timestamps.
+const ttlTolerance = 5
+
 func ttlRequiresReplace(ctx context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
-	if req.StateValue.IsNull() {
-		if raw, d := req.Private.GetKey(ctx, privateKeyImported); !d.HasError() && string(raw) == "true" {
-			return // just imported: record the configured value without replacing
-		}
-	}
 	resp.RequiresReplace = true
+	if !req.StateValue.IsNull() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	if raw, d := req.Private.GetKey(ctx, privateKeyImported); d.HasError() || string(raw) != "true" {
+		return
+	}
+	// Just imported: keep the token only if it really has the configured
+	// lifetime; otherwise replace it so state doesn't claim a lifetime the
+	// credential lacks.
+	raw, d := req.Private.GetKey(ctx, privateKeyObservedTTL)
+	if d.HasError() || len(raw) == 0 {
+		return
+	}
+	observed, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || observed == 0 {
+		return
+	}
+	diff := req.PlanValue.ValueInt64() - observed
+	if diff >= -ttlTolerance && diff <= ttlTolerance {
+		resp.RequiresReplace = false
+	}
 }

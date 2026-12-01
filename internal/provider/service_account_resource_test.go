@@ -582,3 +582,47 @@ resource "kloudfuse_service_account_token" "test" {
 		},
 	})
 }
+
+// Importing with a seconds_to_live the token doesn't actually have (it never
+// expires, or expires at another time) replaces it, so state never claims a
+// lifetime the credential lacks.
+func TestServiceAccountTokenResource_ImportWithMismatchedTTLReplaces(t *testing.T) {
+	for name, tc := range map[string]struct{ actual int64 }{
+		"never expires":      {0},
+		"different lifetime": {3600},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			ums.addSA("ci")
+			originalID := ums.addToken("ci", "deploy", tc.actual)
+			want := "7200"
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_service_account_token.test
+  id = "ci/deploy"
+}
+
+resource "kloudfuse_service_account_token" "test" {
+  service_account = "ci"
+  name            = "deploy"
+  seconds_to_live = ` + want + `
+}
+`,
+					Check: resource.ComposeAggregateTestCheckFunc(
+						resource.TestCheckResourceAttr(tokenAddr, "seconds_to_live", want),
+						resource.TestMatchResourceAttr(tokenAddr, "key", regexp.MustCompile(`^glsa_`)),
+						func(*terraform.State) error {
+							if got := ums.tokenID("ci", "deploy"); got == originalID || got == 0 {
+								return fmt.Errorf("token with a different lifetime was kept (id %d)", got)
+							}
+							return nil
+						},
+					),
+				}},
+			})
+		})
+	}
+}

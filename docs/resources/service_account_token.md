@@ -42,7 +42,7 @@ output "ci_token" {
 
 ### Optional
 
-- `seconds_to_live` (Number) Lifetime in seconds. Leave unset for a token that doesn't expire. The API doesn't return it, so after an import the configured value is recorded on the next apply without replacing the token.
+- `seconds_to_live` (Number) Lifetime in seconds. Leave unset for a token that doesn't expire. The API doesn't return it, so after an import the token is kept only if its actual lifetime (from its creation and expiry times) matches; otherwise it is replaced.
 
 ### Read-Only
 
