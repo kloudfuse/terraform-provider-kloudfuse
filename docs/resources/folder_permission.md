@@ -46,7 +46,7 @@ Optional:
 
 - `role` (String) `Viewer` or `Editor`: everyone with that role.
 - `team` (String) Team name, e.g. `kloudfuse_team.sre.name`.
-- `user` (String) User email (lowercase). The user must have signed in.
+- `user` (String) User email (lowercase), or a local user's username. The user must have signed in.
 
 ## Import
 

@@ -117,9 +117,9 @@ func (r *FolderPermissionResource) Schema(ctx context.Context, req resource.Sche
 							Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
 						"user": schema.StringAttribute{
-							MarkdownDescription: "User email (lowercase). The user must have signed in.",
+							MarkdownDescription: "User email (lowercase), or a local user's username. The user must have signed in.",
 							Optional:            true,
-							Validators:          []validator.String{stringvalidator.RegexMatches(userEmailRE, "must be a valid, lowercase email address")},
+							Validators:          []validator.String{stringvalidator.RegexMatches(userEmailRE, "must be a lowercase email address, or a local user's username")},
 						},
 						"permission": schema.StringAttribute{
 							MarkdownDescription: "`View`, `Edit` or `Admin`.",
