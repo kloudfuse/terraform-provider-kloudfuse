@@ -79,10 +79,16 @@ func (r *ServiceAccountTokenResource) Schema(ctx context.Context, req resource.S
 				Validators:          nameNoSlashTrimmed,
 			},
 			"seconds_to_live": schema.Int64Attribute{
-				MarkdownDescription: "Lifetime in seconds. Leave unset for a token that doesn't expire.",
-				Optional:            true,
-				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
-				Validators:          []validator.Int64{int64validator.AtLeast(1)},
+				MarkdownDescription: "Lifetime in seconds. Leave unset for a token that doesn't expire. The API doesn't " +
+					"return it, so after an import the configured value is recorded on the next apply without " +
+					"replacing the token.",
+				Optional: true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplaceIf(
+					ttlRequiresReplace,
+					"Changing it creates a new token, except right after import.",
+					"Changing it creates a new token, except right after import.",
+				)},
+				Validators: []validator.Int64{int64validator.AtLeast(1)},
 			},
 			"key": schema.StringAttribute{
 				MarkdownDescription: "The token secret (`glsa_…`), used as `Authorization: Bearer <key>` and as the " +
@@ -196,11 +202,19 @@ func (r *ServiceAccountTokenResource) Read(ctx context.Context, req resource.Rea
 }
 
 // Update has nothing to change on the server: every argument forces a new
-// token. It only carries the planned values into state.
+// token, except recording seconds_to_live right after an import.
 func (r *ServiceAccountTokenResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan ServiceAccountTokenResourceModel
+	var plan, state ServiceAccountTokenResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Server-side values stay as last read; only the recorded TTL changes
+	// (the one in-place update: after import, see ttlRequiresReplace).
+	state.SecondsToLive = plan.SecondsToLive
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyImported, nil)...)
 }
 
 func (r *ServiceAccountTokenResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -240,6 +254,7 @@ func (r *ServiceAccountTokenResource) ImportState(ctx context.Context, req resou
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("service_account"), sa)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), token)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("key"), "")...)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyImported, []byte(`true`))...)
 }
 
 // checkAccount returns the account if it exists and UMS resolves its name to
@@ -320,4 +335,18 @@ func knownInt(v types.Int64) bool { return !v.IsNull() && !v.IsUnknown() }
 // validImportName applies the schema's name rules to an import ID part.
 func validImportName(s string) bool {
 	return s != "" && len(s) <= 190 && strings.TrimSpace(s) == s
+}
+
+// privateKeyImported marks a token imported since its last apply: the API
+// doesn't return seconds_to_live, so its first configured value is recorded
+// in place rather than forcing a new token.
+const privateKeyImported = "imported"
+
+func ttlRequiresReplace(ctx context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
+	if req.StateValue.IsNull() {
+		if raw, d := req.Private.GetKey(ctx, privateKeyImported); !d.HasError() && string(raw) == "true" {
+			return // just imported: record the configured value without replacing
+		}
+	}
+	resp.RequiresReplace = true
 }

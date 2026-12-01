@@ -731,3 +731,40 @@ func (f *fakeUMS) recreateToken(saName, tokenName string) {
 		}
 	}
 }
+
+// addToken creates a token directly (as if made in the UI) and returns its id.
+func (f *fakeUMS) addToken(saName, tokenName string, secondsToLive int64) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, sa := range f.sas {
+		if sa.Name != saName {
+			continue
+		}
+		f.nextID++
+		tok := &fakeToken{key: fmt.Sprintf("glsa_ui%d", f.nextID)}
+		tok.ID, tok.Name, tok.Created = f.nextID, tokenName, time.Now().UTC()
+		if secondsToLive > 0 {
+			exp := tok.Created.Add(time.Duration(secondsToLive) * time.Second).Truncate(time.Second)
+			tok.Expiration = &exp
+		}
+		sa.tokens = append(sa.tokens, tok)
+		return tok.ID
+	}
+	panic("no such service account: " + saName)
+}
+
+// tokenID returns a token's id, or 0.
+func (f *fakeUMS) tokenID(saName, tokenName string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, sa := range f.sas {
+		if sa.Name == saName {
+			for _, t := range sa.tokens {
+				if t.Name == tokenName {
+					return t.ID
+				}
+			}
+		}
+	}
+	return 0
+}

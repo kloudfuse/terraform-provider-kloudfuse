@@ -408,7 +408,7 @@ resource "kloudfuse_service_account_token" "test" {
 				ImportState:             true,
 				ImportStateId:           "tf-acc-sa-" + suffix + "/tf-acc",
 				ImportStateVerify:       true,
-				ImportStateVerifyIgnore: []string{"key"},
+				ImportStateVerifyIgnore: []string{"key", "seconds_to_live"}, // neither can be read back
 			},
 		},
 	})
@@ -530,4 +530,55 @@ func TestServiceAccountTokenResource_ImportIDStrict(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Importing a token that has an expiry, with seconds_to_live in config: the
+// API doesn't return seconds_to_live, so the first apply records it in place
+// instead of replacing the token (which would mint a new key). Changing it
+// afterwards does replace the token.
+func TestServiceAccountTokenResource_ImportWithTTLKeepsToken(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addSA("ci")
+	originalID := ums.addToken("ci", "deploy", 3600)
+	cfg := func(ttl string) string {
+		return providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_service_account_token.test
+  id = "ci/deploy"
+}
+
+resource "kloudfuse_service_account_token" "test" {
+  service_account = "ci"
+  name            = "deploy"
+  seconds_to_live = ` + ttl + `
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("3600"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(tokenAddr, "seconds_to_live", "3600"),
+					resource.TestCheckResourceAttr(tokenAddr, "key", ""),
+					func(*terraform.State) error {
+						if got := ums.tokenID("ci", "deploy"); got != originalID {
+							return fmt.Errorf("token was replaced on import: id %d, want %d", got, originalID)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config: cfg("7200"),
+				Check: func(*terraform.State) error {
+					if got := ums.tokenID("ci", "deploy"); got == originalID || got == 0 {
+						return fmt.Errorf("changing seconds_to_live after import should replace the token (id %d)", got)
+					}
+					return nil
+				},
+			},
+		},
+	})
 }
