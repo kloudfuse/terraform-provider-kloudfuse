@@ -55,6 +55,11 @@ type fakeUMS struct {
 	lockMissing      bool              // no /rbac/managed-objects endpoint
 	capsRequestCount int
 
+	// markers holds "Managed by Terraform" locks, keyed "type/name".
+	markers map[string]bool
+	// failMarks makes the next n lock PUTs return 500.
+	failMarks int
+
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
 	// failGets makes the next n policy GETs return 500 (not retried).
@@ -153,6 +158,10 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"managed_objects":[],"total":0}`))
+		return
+	}
+	if len(seg) == 4 && seg[0] == "rbac" && seg[1] == "managed-objects" {
+		f.serveMarker(w, r, seg[2], seg[3])
 		return
 	}
 	if len(seg) < 2 || seg[0] != "rbac" {
@@ -1179,4 +1188,55 @@ func (f *fakeUMS) serveCapabilities(w http.ResponseWriter) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(capabilitiesJSON(f.capsAPIVersion, f.capsUnavailable, f.capsOmit))
+}
+
+// serveMarker serves PUT/GET/DELETE /rbac/managed-objects/{type}/{name}.
+func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
+	key := typ + "/" + name
+	switch r.Method {
+	case http.MethodPut:
+		if r.Header.Get("X-Kloudfuse-Managed-By") != "terraform" {
+			http.Error(w, "the Terraform header is required", http.StatusBadRequest)
+			return
+		}
+		if f.failMarks > 0 {
+			f.failMarks--
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		if f.markers == nil {
+			f.markers = map[string]bool{}
+		}
+		f.markers[key] = true
+		w.WriteHeader(http.StatusNoContent)
+	case http.MethodGet:
+		if !f.markers[key] {
+			http.Error(w, "not managed", http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"entity_type":"` + typ + `","entity_name":"` + name + `","managed_by":"terraform"}`))
+	case http.MethodDelete:
+		if !f.markers[key] {
+			http.Error(w, "not managed", http.StatusNotFound)
+			return
+		}
+		delete(f.markers, key)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+// isMarked reports whether the object carries the lock.
+func (f *fakeUMS) isMarked(typ, name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.markers[typ+"/"+name]
+}
+
+// detachMarker removes a lock, as an admin's "Detach from Terraform" would.
+func (f *fakeUMS) detachMarker(typ, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.markers, typ+"/"+name)
 }

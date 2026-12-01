@@ -48,6 +48,7 @@ type PolicyResourceModel struct {
 	Type    types.String `tfsdk:"type"`
 	Streams types.Set    `tfsdk:"streams"`
 	Filters types.List   `tfsdk:"filters"`
+	Managed types.Bool   `tfsdk:"managed"`
 }
 
 // PolicyFilterModel is one data filter.
@@ -79,6 +80,7 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 		MarkdownDescription: "An RBAC policy: which data streams it covers and, for `custom` policies, " +
 			"which label filters restrict the data. Assign policies to teams, users and service accounts.",
 		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `name`.",
 				Computed:            true,
@@ -226,6 +228,7 @@ func (r *PolicyResource) Create(ctx context.Context, req resource.CreateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypePolicy, p.Name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -251,6 +254,7 @@ func (r *PolicyResource) Read(ctx context.Context, req resource.ReadRequest, res
 	}
 
 	resp.Diagnostics.Append(state.fromAPI(p)...)
+	state.Managed = readLocked(ctx, r.client, client.ManagedTypePolicy, name, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -285,6 +289,7 @@ func (r *PolicyResource) Update(ctx context.Context, req resource.UpdateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypePolicy, p.Name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

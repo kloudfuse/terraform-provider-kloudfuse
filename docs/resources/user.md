@@ -72,6 +72,7 @@ resource "kloudfuse_user" "testuser" {
 - `exists` (Boolean) Whether the user exists, that is, has signed in at least once.
 - `id` (String) Same as `email`.
 - `login` (String) The user's login, once they exist.
+- `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
 
 ## Import
 

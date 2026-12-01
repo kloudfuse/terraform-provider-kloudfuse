@@ -47,6 +47,7 @@ resource "kloudfuse_policy" "everything" {
 ### Read-Only
 
 - `id` (String) Same as `name`.
+- `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
 
 <a id="nestedatt--filters"></a>
 ### Nested Schema for `filters`
