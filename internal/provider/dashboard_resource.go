@@ -165,7 +165,7 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeDashboard, plan.UID.ValueString(), &resp.Diagnostics)
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeDashboard, plan.UID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

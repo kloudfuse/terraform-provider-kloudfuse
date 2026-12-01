@@ -259,3 +259,35 @@ resource "kloudfuse_folder_permission" "p" {
 		},
 	})
 }
+
+// A dashboard whose lock fails on create isn't tainted either: the retry is
+// an in-place update that only locks it.
+func TestManaged_DashboardLockFailureRetried(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.failMarks = 1
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_dashboard" "d" {
+  config_json = jsonencode({ uid = "lockd", title = "Lock", panels = [] })
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:             cfg,
+				ExpectNonEmptyPlan: true,
+				Check:              resource.TestCheckResourceAttr("kloudfuse_dashboard.d", "managed", "false"),
+			},
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kloudfuse_dashboard.d", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectMarked(ums, client.ManagedTypeDashboard, "lockd"),
+					resource.TestCheckResourceAttr("kloudfuse_dashboard.d", "version", "1"),
+				),
+			},
+		},
+	})
+}

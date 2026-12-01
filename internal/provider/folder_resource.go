@@ -168,7 +168,7 @@ func (r *FolderResource) Create(ctx context.Context, req resource.CreateRequest,
 		f = existing // created, but the response was lost
 	}
 	plan.fromAPI(f)
-	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeFolder, f.UID, &resp.Diagnostics)
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeFolder, f.UID, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

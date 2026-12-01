@@ -117,7 +117,7 @@ func (r *FolderPermissionResource) Schema(ctx context.Context, req resource.Sche
 						"user": schema.StringAttribute{
 							MarkdownDescription: "User email (lowercase), or a local user's username. The user must have signed in.",
 							Optional:            true,
-							Validators:          []validator.String{stringvalidator.RegexMatches(userEmailRE, "must be a lowercase email address, or a local user's username")},
+							Validators:          []validator.String{stringvalidator.RegexMatches(userEmailRE, "must be a lowercase email address, or a local user's username"), notDotSegment()},
 						},
 						"permission": schema.StringAttribute{
 							MarkdownDescription: "`View`, `Edit` or `Admin`.",
@@ -207,7 +207,7 @@ func (r *FolderPermissionResource) Create(ctx context.Context, req resource.Crea
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeFolderPermission, plan.FolderUID.ValueString(), &resp.Diagnostics)
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeFolderPermission, plan.FolderUID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
