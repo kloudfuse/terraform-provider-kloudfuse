@@ -275,3 +275,23 @@ func TestGetCapabilities(t *testing.T) {
 		}
 	})
 }
+
+// The capabilities query is a POST but only reads, so transient failures
+// are retried like a GET.
+func TestGetCapabilitiesRetriesTransientErrors(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"capabilities":{"kfuseVersion":"4.4.0","apiVersion":1,"features":[],"resources":[]}}}`))
+	}))
+	defer srv.Close()
+	if _, err := newTestClient(t, srv, 3).GetCapabilities(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("calls = %d, want 3", calls.Load())
+	}
+}

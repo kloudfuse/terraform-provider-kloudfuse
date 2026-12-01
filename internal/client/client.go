@@ -171,17 +171,29 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 // Retries happen on network errors and on 429/502/503/504. Non-idempotent
 // methods (POST) are retried only on 429, where the server has not acted.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body, out any) error {
-	return c.do(ctx, method, path, query, body, out, c.maxRetries)
+	return c.do(ctx, method, path, query, body, out, c.maxRetries, isIdempotent(method))
+}
+
+// DoReadPost is Do for a POST that only reads (a GraphQL query): it is
+// retried like a GET.
+func (c *Client) DoReadPost(ctx context.Context, path string, body, out any) error {
+	return c.do(ctx, http.MethodPost, path, nil, body, out, c.maxRetries, true)
 }
 
 // DoOnce is Do without automatic retries. Use it for writes whose target is
 // resolved by the server at request time, where a retry after a lost
 // response could act on something else.
 func (c *Client) DoOnce(ctx context.Context, method, path string, query url.Values, body, out any) error {
-	return c.do(ctx, method, path, query, body, out, 0)
+	return c.do(ctx, method, path, query, body, out, 0, isIdempotent(method))
 }
 
-func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out any, maxRetries int) error {
+// isIdempotent: POST and PATCH may have acted on the server before failing,
+// so they're only retried when the server certainly didn't act (429).
+func isIdempotent(method string) bool {
+	return method != http.MethodPost && method != http.MethodPatch
+}
+
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out any, maxRetries int, idempotent bool) error {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -194,7 +206,6 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if err != nil {
 		return err
 	}
-	idempotent := method != http.MethodPost && method != http.MethodPatch
 
 	for attempt := 0; ; attempt++ {
 		resp, err := c.send(ctx, method, target, payload)

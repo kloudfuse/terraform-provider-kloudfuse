@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"strings"
 	"sync"
 )
@@ -79,8 +78,8 @@ func (c *Client) GetCapabilities(ctx context.Context) (*Capabilities, error) {
 		} `json:"errors"`
 	}
 	body := map[string]string{"query": capabilitiesQuery}
-	// A read, though sent as POST (GraphQL): safe to retry.
-	if err := c.do(ctx, http.MethodPost, capabilitiesPath, nil, body, &out, c.maxRetries); err != nil {
+	// A read, though sent as POST (GraphQL): retried like a GET.
+	if err := c.DoReadPost(ctx, capabilitiesPath, body, &out); err != nil {
 		if IsNotFound(err) {
 			return nil, &ErrCapabilitiesUnsupported{Detail: "config-mgmt-service has no GraphQL endpoint at " + capabilitiesPath}
 		}
