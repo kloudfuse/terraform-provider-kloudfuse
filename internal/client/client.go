@@ -24,6 +24,12 @@ const (
 	defaultMinBackoff = 500 * time.Millisecond
 	defaultMaxBackoff = 8 * time.Second
 	maxErrorBodyBytes = 4096
+
+	// HeaderManagedBy marks a write as coming from Terraform. user-mgmt-service
+	// records the object as Terraform-managed and allows writes to managed
+	// objects only when this header is present. Older installs ignore it.
+	HeaderManagedBy = "X-Kloudfuse-Managed-By"
+	managedByValue  = "terraform"
 )
 
 // Config configures a Client.
@@ -230,6 +236,9 @@ func (c *Client) send(ctx context.Context, method, target string, payload []byte
 	}
 	if c.userAgent != "" {
 		req.Header.Set("User-Agent", c.userAgent)
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set(HeaderManagedBy, managedByValue)
 	}
 	return c.http.Do(req)
 }
