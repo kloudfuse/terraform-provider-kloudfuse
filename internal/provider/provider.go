@@ -139,6 +139,7 @@ func stringOrEnv(v types.String, env string) string {
 func (p *KloudfuseProvider) Resources(ctx context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		NewPolicyResource,
+		NewTeamResource,
 	}
 }
 

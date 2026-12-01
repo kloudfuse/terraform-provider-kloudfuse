@@ -1,0 +1,408 @@
+package provider
+
+import (
+	"fmt"
+	"os"
+	"reflect"
+	"regexp"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+const teamAddr = "kloudfuse_team.test"
+
+func expectStrings(what string, got func() []string, want ...string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		g := got()
+		if len(g) == 0 && len(want) == 0 {
+			return nil
+		}
+		if !reflect.DeepEqual(g, want) {
+			return fmt.Errorf("%s = %v, want %v", what, g, want)
+		}
+		return nil
+	}
+}
+
+const twoPolicies = `
+resource "kloudfuse_policy" "logs" {
+  name    = "logs-read"
+  streams = ["logs"]
+}
+
+resource "kloudfuse_policy" "apm" {
+  name    = "apm-read"
+  streams = ["apm"]
+}
+`
+
+func TestTeamResource_Lifecycle(t *testing.T) {
+	ums := newFakeUMS(t)
+	for _, u := range []string{"alice@example.com", "bob@example.com", "carol@example.com"} {
+		ums.addUser(u)
+	}
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if ums.hasTeam("payments") {
+				return fmt.Errorf("team still exists")
+			}
+			if m := ums.mappingsFor("payments"); len(m) != 0 {
+				return fmt.Errorf("policy mappings left behind after destroy: %v", m)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(ums.URL()) + twoPolicies + `
+resource "kloudfuse_team" "test" {
+  name     = "payments"
+  email    = "payments@example.com"
+  members  = ["alice@example.com", "bob@example.com"]
+  policies = [kloudfuse_policy.logs.name]
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "id", "payments"),
+					resource.TestCheckResourceAttr(teamAddr, "email", "payments@example.com"),
+					resource.TestCheckResourceAttr(teamAddr, "members.#", "2"),
+					resource.TestCheckTypeSetElemAttr(teamAddr, "policies.*", "logs-read"),
+					expectStrings("members", func() []string { return ums.teamMembers("payments") }, "alice@example.com", "bob@example.com"),
+					expectStrings("mappings", func() []string { return ums.mappingsFor("payments") }, "logs-read"),
+				),
+			},
+			{
+				// Swap a member and a policy; clear the email.
+				Config: providerConfig(ums.URL()) + twoPolicies + `
+resource "kloudfuse_team" "test" {
+  name     = "payments"
+  members  = ["alice@example.com", "carol@example.com"]
+  policies = [kloudfuse_policy.apm.name]
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "email", ""),
+					expectStrings("members", func() []string { return ums.teamMembers("payments") }, "alice@example.com", "carol@example.com"),
+					expectStrings("mappings", func() []string { return ums.mappingsFor("payments") }, "apm-read"),
+				),
+			},
+			{ResourceName: teamAddr, ImportState: true, ImportStateId: "payments", ImportStateVerify: true},
+		},
+	})
+
+	if ums.writesWithoutHeader != 0 {
+		t.Errorf("%d writes were sent without %s", ums.writesWithoutHeader, client.HeaderManagedBy)
+	}
+}
+
+// UMS renames the Grafana team but leaves policy mappings under the old name;
+// the provider moves them so the renamed team keeps its access.
+func TestTeamResource_RenameKeepsPolicies(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + twoPolicies + `
+resource "kloudfuse_team" "test" {
+  name     = "` + name + `"
+  members  = ["alice@example.com"]
+  policies = [kloudfuse_policy.logs.name, kloudfuse_policy.apm.name]
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("web")},
+			{
+				Config: cfg("web platform (prod)"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "id", "web platform (prod)"),
+					func(*terraform.State) error {
+						if ums.hasTeam("web") || !ums.hasTeam("web platform (prod)") {
+							return fmt.Errorf("team not renamed in place")
+						}
+						return nil
+					},
+					expectStrings("new-name mappings", func() []string { return ums.mappingsFor("web platform (prod)") }, "apm-read", "logs-read"),
+					expectStrings("old-name mappings", func() []string { return ums.mappingsFor("web") }),
+					expectStrings("members", func() []string { return ums.teamMembers("web platform (prod)") }, "alice@example.com"),
+				),
+			},
+		},
+	})
+}
+
+// Policies assigned outside Terraform (members and policies left out of
+// config) are moved on rename too: the move doesn't depend on management.
+func TestTeamResource_RenameMovesUnmanagedPolicies(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.setPolicy(client.Policy{Name: "ui-policy", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs"}}}})
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name = "` + name + `"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("ops")},
+			{
+				PreConfig: func() { ums.addMapping("ui-policy", "ops") },
+				Config:    cfg("ops-renamed"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectStrings("new-name mappings", func() []string { return ums.mappingsFor("ops-renamed") }, "ui-policy"),
+					expectStrings("old-name mappings", func() []string { return ums.mappingsFor("ops") }),
+				),
+			},
+		},
+	})
+}
+
+// Members and policies left out of config are read but never changed, so
+// SSO-synced members or UI-assigned policies don't show as drift.
+func TestTeamResource_UnmanagedMembersAndPolicies(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("sso-user@example.com")
+	ums.setPolicy(client.Policy{Name: "ui-policy", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs"}}}})
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name = "sso-team"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: resource.TestCheckResourceAttr(teamAddr, "members.#", "0")},
+			{
+				PreConfig: func() {
+					ums.addTeamMember("sso-team", "sso-user@example.com", client.TeamRoleMember)
+					ums.addMapping("ui-policy", "sso-team")
+				},
+				Config: cfg, // the framework fails this step if the plan isn't empty
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "members.#", "1"),
+					resource.TestCheckResourceAttr(teamAddr, "policies.#", "1"),
+					expectStrings("members untouched", func() []string { return ums.teamMembers("sso-team") }, "sso-user@example.com"),
+					expectStrings("mappings untouched", func() []string { return ums.mappingsFor("sso-team") }, "ui-policy"),
+				),
+			},
+		},
+	})
+}
+
+// With members managed, a member added outside Terraform is drift and the
+// next apply removes them; members = [] empties the team.
+func TestTeamResource_ManagedMembersDriftAndEmpty(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	ums.addUser("mallory@example.com")
+	cfg := func(members string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name    = "core"
+  members = [` + members + `]
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg(`"alice@example.com"`)},
+			{
+				PreConfig:          func() { ums.addTeamMember("core", "mallory@example.com", client.TeamRoleMember) },
+				Config:             cfg(`"alice@example.com"`),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg(`"alice@example.com"`),
+				Check:  expectStrings("members", func() []string { return ums.teamMembers("core") }, "alice@example.com"),
+			},
+			{
+				Config: cfg(``),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "members.#", "0"),
+					expectStrings("members", func() []string { return ums.teamMembers("core") }),
+				),
+			},
+		},
+	})
+}
+
+// An email stored with different casing doesn't show a diff.
+func TestTeamResource_MemberEmailCase(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("Alice.Smith@Example.com")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name    = "case"
+  members = ["alice.smith@example.com"]
+}
+`,
+			Check: resource.TestCheckTypeSetElemAttr(teamAddr, "members.*", "alice.smith@example.com"),
+		}},
+	})
+}
+
+func TestTeamResource_UnknownUser(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name    = "t"
+  members = ["nobody@example.com"]
+}
+`,
+			ExpectError: regexp.MustCompile(`No Kloudfuse user with email "nobody@example.com"`),
+		}},
+	})
+}
+
+func TestTeamResource_UnknownPolicy(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name     = "t"
+  policies = ["no-such-policy"]
+}
+`,
+			ExpectError: regexp.MustCompile(`No policy named "no-such-policy"`),
+		}},
+	})
+}
+
+func TestTeamResource_CreateExistingSuggestsImport(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.createTeam("taken", "")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name = "taken"
+}
+`,
+			ExpectError: regexp.MustCompile(`(?s)already exists.*terraform import`),
+		}},
+	})
+}
+
+func TestTeamResource_NameValidation(t *testing.T) {
+	for name, tc := range map[string]struct{ name, want string }{
+		"slash":    {"a/b", `not "/"`},
+		"too long": {string(make([]byte, 129)), `length`},
+		"bad char": {"team!", `may contain only`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := tc.name
+			if name == "too long" {
+				n = fmt.Sprintf("%0129d", 0)
+			}
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: providerConfig("https://kfuse.example.com") + `
+resource "kloudfuse_team" "test" {
+  name = "` + n + `"
+}
+`,
+					PlanOnly:    true,
+					ExpectError: regexp.MustCompile(tc.want),
+				}},
+			})
+		})
+	}
+}
+
+// TestAccTeamResource runs against a real install: create with a policy,
+// rename (checking the policy follows), import, destroy. Set
+// KLOUDFUSE_TEST_USER_EMAIL to an existing user to also test membership.
+func TestAccTeamResource(t *testing.T) {
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	member := os.Getenv("KLOUDFUSE_TEST_USER_EMAIL")
+	members := ""
+	if member != "" {
+		members = `members = ["` + member + `"]`
+	}
+	cfg := func(name string) string {
+		return `
+resource "kloudfuse_policy" "test" {
+  name    = "tf-acc-team-` + suffix + `"
+  streams = ["logs"]
+}
+
+resource "kloudfuse_team" "test" {
+  name     = "` + name + `"
+  ` + members + `
+  policies = [kloudfuse_policy.test.name]
+}
+`
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("tf-acc-" + suffix),
+				Check:  resource.TestCheckResourceAttr(teamAddr, "policies.#", "1"),
+			},
+			{
+				Config: cfg("tf-acc-renamed-" + suffix),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "id", "tf-acc-renamed-"+suffix),
+					resource.TestCheckResourceAttr(teamAddr, "policies.#", "1"),
+				),
+			},
+			{ResourceName: teamAddr, ImportState: true, ImportStateId: "tf-acc-renamed-" + suffix, ImportStateVerify: true},
+		},
+	})
+}
+
+// UMS deletes a team but not its policy mappings; the provider removes them
+// so a later team with the same name doesn't inherit the policies. The policy
+// here lives outside this config, so it survives the destroy and nothing else
+// would clean the mapping up.
+func TestTeamResource_DeleteRemovesMappings(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.setPolicy(client.Policy{Name: "shared", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs"}}}})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if _, ok := ums.policy("shared"); !ok {
+				return fmt.Errorf("test setup: shared policy should survive")
+			}
+			if m := ums.mappingsFor("temp"); len(m) != 0 {
+				return fmt.Errorf("policy mappings left behind after team destroy: %v", m)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name     = "temp"
+  policies = ["shared"]
+}
+`,
+			Check: expectStrings("mappings", func() []string { return ums.mappingsFor("temp") }, "shared"),
+		}},
+	})
+}
