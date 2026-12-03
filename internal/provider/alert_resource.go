@@ -423,9 +423,29 @@ func floatPtr(f types.Float64) *float64 {
 }
 
 // unknown reports whether any of the values is unknown.
+// unknown reports whether any value is unknown, or is a collection holding
+// an unknown element (a set or map built from references to resources not
+// created yet, e.g. contact_points = [kloudfuse_contact_point.x.name]).
 func unknown(values ...attr.Value) bool {
 	for _, v := range values {
-		if v != nil && v.IsUnknown() {
+		if v == nil {
+			continue
+		}
+		if v.IsUnknown() {
+			return true
+		}
+		var elems []attr.Value
+		switch c := v.(type) {
+		case types.Set:
+			elems = c.Elements()
+		case types.List:
+			elems = c.Elements()
+		case types.Map:
+			for _, e := range c.Elements() {
+				elems = append(elems, e)
+			}
+		}
+		if unknown(elems...) {
 			return true
 		}
 	}
@@ -452,7 +472,7 @@ func (m *AlertResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) 
 		ContactPoints: sortedStrings(ctx, m.ContactPoints, diags),
 		Labels:        map[string]string{},
 	}
-	if !m.Labels.IsNull() && !m.Labels.IsUnknown() {
+	if !unknown(m.Labels) && !m.Labels.IsNull() {
 		diags.Append(m.Labels.ElementsAs(ctx, &s.Labels, false)...)
 	}
 	if m.Metrics != nil {
@@ -616,7 +636,7 @@ func (r *AlertResource) ValidateConfig(ctx context.Context, req resource.Validat
 		resp.Diagnostics.AddAttributeError(path.Root("warning").AtName("threshold"), "Missing warning threshold",
 			"A warning block needs a threshold.")
 	}
-	if !m.Labels.IsNull() && !m.Labels.IsUnknown() {
+	if !m.Labels.IsNull() && !unknown(m.Labels) {
 		var labels map[string]string
 		resp.Diagnostics.Append(m.Labels.ElementsAs(ctx, &labels, false)...)
 		cps := setStrings(ctx, m.ContactPoints, &resp.Diagnostics)

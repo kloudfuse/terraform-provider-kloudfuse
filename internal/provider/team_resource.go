@@ -642,12 +642,18 @@ func nullIfUnknown(s types.Set) types.Set {
 	return s
 }
 
-func setStrings(ctx context.Context, s types.Set, diags *diag.Diagnostics) []string {
+// setStrings returns a set's known string elements; unknown elements (not
+// yet known at validation or plan time) are left out.
+func setStrings(_ context.Context, s types.Set, _ *diag.Diagnostics) []string {
 	if s.IsNull() || s.IsUnknown() {
 		return nil
 	}
 	var out []string
-	diags.Append(s.ElementsAs(ctx, &out, false)...)
+	for _, e := range s.Elements() {
+		if v, ok := e.(types.String); ok && !v.IsNull() && !v.IsUnknown() {
+			out = append(out, v.ValueString())
+		}
+	}
 	return out
 }
 

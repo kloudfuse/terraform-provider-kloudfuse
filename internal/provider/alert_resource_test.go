@@ -627,6 +627,48 @@ removed {
 	})
 }
 
+// References to resources created in the same apply (folder, contact point)
+// are unknown during validation and planning; that must not break the plan.
+func TestAlert_ReferencesToNewResources(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "f" {
+  title = "Alerts"
+}
+
+resource "kloudfuse_contact_point" "c" {
+  name = "oncall"
+  integration { type = "email" }
+}
+
+resource "kloudfuse_alert" "test" {
+  uid    = "refs"
+  title  = "Refs"
+  folder = kloudfuse_folder.f.uid
+  metrics { query = "up" }
+  condition {
+    operator  = "gt"
+    threshold = 1
+  }
+  warning {
+    threshold      = 0.5
+    contact_points = [kloudfuse_contact_point.c.name]
+  }
+  contact_points = [kloudfuse_contact_point.c.name]
+  labels         = { folder = kloudfuse_folder.f.uid }
+}
+`,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(alertAddr, "contact_points.0", "oncall"),
+				resource.TestCheckResourceAttr(alertAddr, "in_sync", "true"),
+			),
+		}},
+	})
+}
+
 func TestAlert_Refusals(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.addFolder("f1", "Team A")
