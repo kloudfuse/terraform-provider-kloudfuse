@@ -31,5 +31,6 @@ testacc:
 # workflow does for a snapshot.
 release-snapshot:
 	go run github.com/goreleaser/goreleaser/v2@latest release --snapshot --clean --skip=sign
+	./scripts/stage-snapshot-manifest.sh
 
 .PHONY: fmt lint test testacc build install generate alert-fixtures release-snapshot
