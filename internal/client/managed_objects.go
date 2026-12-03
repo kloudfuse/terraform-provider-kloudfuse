@@ -14,6 +14,9 @@ const (
 	ManagedTypeFolder           = "folder"
 	ManagedTypeDashboard        = "dashboard"
 	ManagedTypeFolderPermission = "folder_permission"
+	ManagedTypeContactPoint     = "contact_point"
+	ManagedTypeMuteTiming       = "mute_timing"
+	ManagedTypeMessageTemplate  = "message_template"
 )
 
 func managedObjectPath(entityType, name string) string {

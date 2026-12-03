@@ -1,0 +1,483 @@
+package provider
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+// fakeNotifications mimics Grafana 12's contact point, notification policy,
+// alert rule, mute timing and (k8s-style) template APIs, as reached through
+// UMS's /grafana proxy, with the behaviours the provider depends on:
+//
+//   - secret settings come back as [REDACTED], and writing [REDACTED] keeps
+//     the stored value;
+//   - renaming a receiver repoints routes at the new name but keeps their
+//     label matchers;
+//   - a receiver a route still names, or a mute timing a route uses, can't
+//     be deleted;
+//   - a policy tree naming an unknown receiver or mute timing is refused.
+type fakeNotifications struct {
+	integrations []*client.ContactPointIntegration
+	tree         client.PolicyTree
+	rules        []client.AlertRule
+	muteTimings  map[string]client.MuteTiming
+	templates    map[string]*client.TemplateGroup // uid -> template
+	tmplVersion  int
+
+	// dropRouteAfterPut removes that contact point's route right after the
+	// next policy PUT, as a concurrent UI save would.
+	dropRouteAfterPut string
+	policyPuts        int
+	// writesWithoutDisableProvenance counts provisioning writes missing
+	// X-Disable-Provenance.
+	writesWithoutDisableProvenance int
+	// secretsWritten records the last value written for each "name/key"
+	// secret.
+	secretsWritten map[string]string
+}
+
+var fakeSecretKeys = map[string]bool{"url": true, "token": true, "password": true, "integrationKey": true, "apiKey": true}
+
+func newFakeNotifications() *fakeNotifications {
+	n := &fakeNotifications{
+		muteTimings:    map[string]client.MuteTiming{},
+		templates:      map[string]*client.TemplateGroup{},
+		secretsWritten: map[string]string{},
+	}
+	n.integrations = []*client.ContactPointIntegration{{
+		UID: "default", Name: "default-email", Type: "email",
+		Settings: map[string]any{"addresses": "ops@example.com"},
+	}}
+	n.tree = client.PolicyTree{
+		"receiver": "default-email",
+		"group_by": []any{"grafana_folder", "alertname"},
+		"routes":   []any{},
+	}
+	return n
+}
+
+func (f *fakeUMS) notif() *fakeNotifications {
+	if f.notifications == nil {
+		f.notifications = newFakeNotifications()
+	}
+	return f.notifications
+}
+
+// withNotif runs fn on the fake's notification state under the lock.
+func (f *fakeUMS) withNotif(fn func(n *fakeNotifications)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f.notif())
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func decodeBody(r *http.Request, v any) bool {
+	return json.NewDecoder(r.Body).Decode(v) == nil
+}
+
+// serveProvisioning serves /grafana/api/v1/provisioning/{seg...}.
+func (f *fakeUMS) serveProvisioning(w http.ResponseWriter, r *http.Request, seg []string) {
+	n := f.notif()
+	if r.Method != http.MethodGet && seg[0] != "policies" && r.Header.Get("X-Disable-Provenance") != "true" {
+		n.writesWithoutDisableProvenance++
+	}
+	switch seg[0] {
+	case "contact-points":
+		n.serveContactPoints(w, r, seg[1:])
+	case "policies":
+		n.servePolicies(w, r)
+	case "alert-rules":
+		n.serveAlertRules(w, r, seg[1:])
+	case "mute-timings":
+		n.serveMuteTimings(w, r, seg[1:])
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+func (n *fakeNotifications) redacted(ci *client.ContactPointIntegration) client.ContactPointIntegration {
+	out := *ci
+	out.Settings = map[string]any{}
+	for k, v := range ci.Settings {
+		if fakeSecretKeys[k] {
+			v = client.RedactedValue
+		}
+		out.Settings[k] = v
+	}
+	return out
+}
+
+func (n *fakeNotifications) integration(uid string) *client.ContactPointIntegration {
+	for _, ci := range n.integrations {
+		if ci.UID == uid {
+			return ci
+		}
+	}
+	return nil
+}
+
+func (n *fakeNotifications) receiverExists(name string) bool {
+	for _, ci := range n.integrations {
+		if ci.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// keepSecrets replaces [REDACTED] with the stored value and records secrets.
+func (n *fakeNotifications) keepSecrets(in *client.ContactPointIntegration, stored *client.ContactPointIntegration) {
+	for k, v := range in.Settings {
+		if v == client.RedactedValue {
+			if stored != nil {
+				in.Settings[k] = stored.Settings[k]
+			}
+			continue
+		}
+		if fakeSecretKeys[k] {
+			n.secretsWritten[in.Name+"/"+k] = fmt.Sprint(v)
+		}
+	}
+}
+
+func walkRoutes(routes []any, fn func(route map[string]any)) {
+	for _, r := range routes {
+		if route, ok := r.(map[string]any); ok {
+			fn(route)
+			sub, _ := route["routes"].([]any)
+			walkRoutes(sub, fn)
+		}
+	}
+}
+
+func (n *fakeNotifications) receiverUsed(name string) bool {
+	if n.tree["receiver"] == name {
+		return true
+	}
+	used := false
+	routes, _ := n.tree["routes"].([]any)
+	walkRoutes(routes, func(route map[string]any) {
+		if route["receiver"] == name {
+			used = true
+		}
+	})
+	return used
+}
+
+func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Request, seg []string) {
+	switch {
+	case len(seg) == 0 && r.Method == http.MethodGet:
+		name := r.URL.Query().Get("name")
+		out := []client.ContactPointIntegration{}
+		for _, ci := range n.integrations {
+			if name == "" || ci.Name == name {
+				out = append(out, n.redacted(ci))
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
+	case len(seg) == 0 && r.Method == http.MethodPost:
+		var ci client.ContactPointIntegration
+		if !decodeBody(r, &ci) || ci.Name == "" || ci.Type == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid contact point"})
+			return
+		}
+		if ci.UID == "" {
+			ci.UID = fmt.Sprintf("gen-%d", len(n.integrations)+1)
+		}
+		if n.integration(ci.UID) != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "uid already exists"})
+			return
+		}
+		n.keepSecrets(&ci, nil)
+		n.integrations = append(n.integrations, &ci)
+		writeJSON(w, http.StatusAccepted, n.redacted(&ci))
+	case len(seg) == 1 && r.Method == http.MethodPut:
+		stored := n.integration(seg[0])
+		if stored == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "contact point not found"})
+			return
+		}
+		var ci client.ContactPointIntegration
+		if !decodeBody(r, &ci) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid body"})
+			return
+		}
+		n.keepSecrets(&ci, stored)
+		oldName := stored.Name
+		ci.UID = stored.UID
+		*stored = ci
+		if oldName != ci.Name && !n.receiverExists(oldName) {
+			// Grafana renames the receiver in routes (keeping matchers) and
+			// in rules' simplified routing.
+			routes, _ := n.tree["routes"].([]any)
+			walkRoutes(routes, func(route map[string]any) {
+				if route["receiver"] == oldName {
+					route["receiver"] = ci.Name
+				}
+			})
+			for _, rule := range n.rules {
+				if ns, ok := rule["notification_settings"].(map[string]any); ok && ns["receiver"] == oldName {
+					ns["receiver"] = ci.Name
+				}
+			}
+		}
+		writeJSON(w, http.StatusAccepted, map[string]string{"message": "contactpoint updated"})
+	case len(seg) == 1 && r.Method == http.MethodDelete:
+		stored := n.integration(seg[0])
+		if stored == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "contact point not found"})
+			return
+		}
+		last := true
+		for _, ci := range n.integrations {
+			if ci != stored && ci.Name == stored.Name {
+				last = false
+			}
+		}
+		if last && n.receiverUsed(stored.Name) {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": "contact point is referenced by a notification policy"})
+			return
+		}
+		kept := n.integrations[:0]
+		for _, ci := range n.integrations {
+			if ci != stored {
+				kept = append(kept, ci)
+			}
+		}
+		n.integrations = kept
+		w.WriteHeader(http.StatusAccepted)
+	default:
+		http.Error(w, "unexpected", http.StatusNotFound)
+	}
+}
+
+func (n *fakeNotifications) servePolicies(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, n.tree)
+	case http.MethodPut:
+		var t client.PolicyTree
+		if !decodeBody(r, &t) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid tree"})
+			return
+		}
+		var bad string
+		routes, _ := t["routes"].([]any)
+		walkRoutes(routes, func(route map[string]any) {
+			if recv, _ := route["receiver"].(string); recv != "" && !n.receiverExists(recv) {
+				bad = "receiver '" + recv + "' does not exist"
+			}
+			mutes, _ := route["mute_time_intervals"].([]any)
+			for _, m := range mutes {
+				if _, ok := n.muteTimings[fmt.Sprint(m)]; !ok {
+					bad = "mute time interval '" + fmt.Sprint(m) + "' does not exist"
+				}
+			}
+		})
+		if bad != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": bad})
+			return
+		}
+		n.tree = t
+		n.policyPuts++
+		if n.dropRouteAfterPut != "" {
+			client.RemoveContactPointRoute(n.tree, n.dropRouteAfterPut)
+			n.dropRouteAfterPut = ""
+		}
+		writeJSON(w, http.StatusAccepted, map[string]string{"message": "policies updated"})
+	default:
+		http.Error(w, "unexpected", http.StatusNotFound)
+	}
+}
+
+func (n *fakeNotifications) serveAlertRules(w http.ResponseWriter, r *http.Request, seg []string) {
+	switch {
+	case len(seg) == 0 && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, n.rules)
+	case len(seg) == 1 && r.Method == http.MethodPut:
+		var rule client.AlertRule
+		if !decodeBody(r, &rule) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid rule"})
+			return
+		}
+		for i := range n.rules {
+			if n.rules[i].UID() == seg[0] {
+				rule["uid"] = seg[0]
+				n.rules[i] = rule
+				writeJSON(w, http.StatusOK, rule)
+				return
+			}
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"message": "rule not found"})
+	default:
+		http.Error(w, "unexpected", http.StatusNotFound)
+	}
+}
+
+func (n *fakeNotifications) muteTimingUsed(name string) bool {
+	used := false
+	routes, _ := n.tree["routes"].([]any)
+	walkRoutes(routes, func(route map[string]any) {
+		mutes, _ := route["mute_time_intervals"].([]any)
+		for _, m := range mutes {
+			if m == name {
+				used = true
+			}
+		}
+	})
+	return used
+}
+
+func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Request, seg []string) {
+	switch {
+	case len(seg) == 0 && r.Method == http.MethodPost:
+		var mt client.MuteTiming
+		if !decodeBody(r, &mt) || mt.Name == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid mute timing"})
+			return
+		}
+		if _, ok := n.muteTimings[mt.Name]; ok {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": "a mute timing with this name already exists"})
+			return
+		}
+		mt.Version = "v1"
+		n.muteTimings[mt.Name] = mt
+		writeJSON(w, http.StatusCreated, mt)
+	case len(seg) == 1 && r.Method == http.MethodGet:
+		mt, ok := n.muteTimings[seg[0]]
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "mute timing not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, mt)
+	case len(seg) == 1 && r.Method == http.MethodPut:
+		if _, ok := n.muteTimings[seg[0]]; !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "mute timing not found"})
+			return
+		}
+		var mt client.MuteTiming
+		if !decodeBody(r, &mt) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid mute timing"})
+			return
+		}
+		mt.Name, mt.Version = seg[0], "v2"
+		n.muteTimings[seg[0]] = mt
+		writeJSON(w, http.StatusAccepted, mt)
+	case len(seg) == 1 && r.Method == http.MethodDelete:
+		if _, ok := n.muteTimings[seg[0]]; !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "mute timing not found"})
+			return
+		}
+		if n.muteTimingUsed(seg[0]) {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": "mute timing is used by a notification policy"})
+			return
+		}
+		delete(n.muteTimings, seg[0])
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "unexpected", http.StatusNotFound)
+	}
+}
+
+// templateUID derives a uid from the title, as Grafana does (its exact
+// encoding differs; what matters is that a rename changes it).
+func templateUID(title string) string {
+	return "tmpl-" + strings.ToLower(strings.ReplaceAll(title, " ", "-"))
+}
+
+// serveTemplateAPI serves /grafana/apis/notifications.alerting.grafana.app[/...].
+func (f *fakeUMS) serveTemplateAPI(w http.ResponseWriter, r *http.Request, seg []string) {
+	n := f.notif()
+	if len(seg) == 1 && r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"versions":         []map[string]string{{"version": "v0alpha1"}},
+			"preferredVersion": map[string]string{"version": "v0alpha1"},
+		})
+		return
+	}
+	// seg: [group, v0alpha1, namespaces, default, templategroups, (uid)]
+	if len(seg) < 5 || seg[1] != "v0alpha1" || seg[4] != "templategroups" {
+		f.unexpected(w, r)
+		return
+	}
+	rest := seg[5:]
+	switch {
+	case len(rest) == 0 && r.Method == http.MethodGet:
+		items := []client.TemplateGroup{}
+		var uids []string
+		for uid := range n.templates {
+			uids = append(uids, uid)
+		}
+		sort.Strings(uids)
+		for _, uid := range uids {
+			items = append(items, *n.templates[uid])
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	case len(rest) == 0 && r.Method == http.MethodPost:
+		var tg client.TemplateGroup
+		if !decodeBody(r, &tg) || tg.Spec.Title == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid template"})
+			return
+		}
+		if tg.Metadata.Name != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "metadata.name must be empty"})
+			return
+		}
+		uid := templateUID(tg.Spec.Title)
+		if _, ok := n.templates[uid]; ok {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": "template already exists"})
+			return
+		}
+		n.tmplVersion++
+		tg.Metadata = client.TemplateMetadata{Name: uid, ResourceVersion: fmt.Sprint(n.tmplVersion)}
+		n.templates[uid] = &tg
+		writeJSON(w, http.StatusCreated, tg)
+	case len(rest) == 1 && r.Method == http.MethodGet:
+		tg, ok := n.templates[rest[0]]
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, tg)
+	case len(rest) == 1 && r.Method == http.MethodPut:
+		cur, ok := n.templates[rest[0]]
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "not found"})
+			return
+		}
+		var tg client.TemplateGroup
+		if !decodeBody(r, &tg) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid template"})
+			return
+		}
+		if tg.Metadata.ResourceVersion != cur.Metadata.ResourceVersion {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": "resourceVersion conflict"})
+			return
+		}
+		delete(n.templates, rest[0])
+		uid := templateUID(tg.Spec.Title)
+		n.tmplVersion++
+		tg.Metadata = client.TemplateMetadata{Name: uid, ResourceVersion: fmt.Sprint(n.tmplVersion)}
+		n.templates[uid] = &tg
+		writeJSON(w, http.StatusOK, tg)
+	case len(rest) == 1 && r.Method == http.MethodDelete:
+		if _, ok := n.templates[rest[0]]; !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "not found"})
+			return
+		}
+		delete(n.templates, rest[0])
+		writeJSON(w, http.StatusOK, map[string]string{"status": "Success"})
+	default:
+		f.unexpected(w, r)
+	}
+}

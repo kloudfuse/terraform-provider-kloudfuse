@@ -65,6 +65,10 @@ type fakeUMS struct {
 	failFolderCreate502      bool     // answer 502 without creating
 	detached                 []string // managed-objects detach calls, "type/name"
 
+	// notifications: contact points, policy tree, rules, mute timings,
+	// templates (fake_notifications_test.go).
+	notifications *fakeNotifications
+
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
 	// failMarks makes the next n lock PUTs return 500.
@@ -177,6 +181,14 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(seg) == 4 && seg[0] == "rbac" && seg[1] == "managed-objects" {
 		f.serveMarker(w, r, seg[2], seg[3])
+		return
+	}
+	if len(seg) >= 4 && seg[0] == "grafana" && seg[1] == "api" && seg[2] == "v1" && seg[3] == "provisioning" && len(seg) >= 5 {
+		f.serveProvisioning(w, r, seg[4:])
+		return
+	}
+	if len(seg) >= 3 && seg[0] == "grafana" && seg[1] == "apis" && seg[2] == "notifications.alerting.grafana.app" {
+		f.serveTemplateAPI(w, r, seg[2:])
 		return
 	}
 	if len(seg) >= 3 && seg[0] == "grafana" && seg[1] == "api" {
@@ -1187,6 +1199,10 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_folder", "resource"},
 	{"kloudfuse_folder_permission", "resource"},
 	{"kloudfuse_dashboard", "resource"},
+	{"kloudfuse_contact_point", "resource"},
+	{"kloudfuse_contact_point", "data_source"},
+	{"kloudfuse_mute_timing", "resource"},
+	{"kloudfuse_message_template", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.

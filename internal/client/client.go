@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -62,6 +63,9 @@ type Client struct {
 	maxBackoff time.Duration
 	http       *http.Client
 	caps       capsCache
+
+	tmplMu   sync.Mutex
+	tmplPath string // discovered notification templates API path
 }
 
 // New validates cfg and returns a Client.
@@ -171,20 +175,26 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 // Retries happen on network errors and on 429/502/503/504. Non-idempotent
 // methods (POST) are retried only on 429, where the server has not acted.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body, out any) error {
-	return c.do(ctx, method, path, query, body, out, c.maxRetries, isIdempotent(method))
+	return c.do(ctx, method, path, query, nil, body, out, c.maxRetries, isIdempotent(method))
+}
+
+// DoWithHeaders is Do with extra request headers (e.g. Grafana's
+// X-Disable-Provenance).
+func (c *Client) DoWithHeaders(ctx context.Context, method, path string, headers map[string]string, body, out any) error {
+	return c.do(ctx, method, path, nil, headers, body, out, c.maxRetries, isIdempotent(method))
 }
 
 // DoReadPost is Do for a POST that only reads (a GraphQL query): it is
 // retried like a GET.
 func (c *Client) DoReadPost(ctx context.Context, path string, body, out any) error {
-	return c.do(ctx, http.MethodPost, path, nil, body, out, c.maxRetries, true)
+	return c.do(ctx, http.MethodPost, path, nil, nil, body, out, c.maxRetries, true)
 }
 
 // DoOnce is Do without automatic retries. Use it for writes whose target is
 // resolved by the server at request time, where a retry after a lost
 // response could act on something else.
 func (c *Client) DoOnce(ctx context.Context, method, path string, query url.Values, body, out any) error {
-	return c.do(ctx, method, path, query, body, out, 0, isIdempotent(method))
+	return c.do(ctx, method, path, query, nil, body, out, 0, isIdempotent(method))
 }
 
 // isIdempotent: POST and PATCH may have acted on the server before failing,
@@ -193,7 +203,7 @@ func isIdempotent(method string) bool {
 	return method != http.MethodPost && method != http.MethodPatch
 }
 
-func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out any, maxRetries int, idempotent bool) error {
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, headers map[string]string, body, out any, maxRetries int, idempotent bool) error {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -208,7 +218,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 
 	for attempt := 0; ; attempt++ {
-		resp, err := c.send(ctx, method, target, payload)
+		resp, err := c.send(ctx, method, target, headers, payload)
 		if err != nil {
 			if ctx.Err() != nil || !idempotent || attempt >= maxRetries {
 				return fmt.Errorf("%s %s: %w", method, path, err)
@@ -252,7 +262,7 @@ func (c *Client) resolve(path string, query url.Values) (string, error) {
 	return u.String(), nil
 }
 
-func (c *Client) send(ctx context.Context, method, target string, payload []byte) (*http.Response, error) {
+func (c *Client) send(ctx context.Context, method, target string, headers map[string]string, payload []byte) (*http.Response, error) {
 	var reader io.Reader
 	if payload != nil {
 		reader = bytes.NewReader(payload)
@@ -273,6 +283,9 @@ func (c *Client) send(ctx context.Context, method, target string, payload []byte
 	}
 	if method != http.MethodGet && method != http.MethodHead {
 		req.Header.Set(HeaderManagedBy, managedByValue)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	return c.http.Do(req)
 }

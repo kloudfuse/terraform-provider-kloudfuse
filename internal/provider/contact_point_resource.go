@@ -1,0 +1,660 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+var (
+	_ resource.Resource                = &ContactPointResource{}
+	_ resource.ResourceWithConfigure   = &ContactPointResource{}
+	_ resource.ResourceWithImportState = &ContactPointResource{}
+	_ resource.ResourceWithModifyPlan  = &ContactPointResource{}
+)
+
+// NewContactPointResource returns the kloudfuse_contact_point resource.
+func NewContactPointResource() resource.Resource { return &ContactPointResource{} }
+
+// ContactPointResource manages a contact point (a Grafana receiver: the
+// integrations sharing one name) and, as the Kloudfuse UI does, its route in
+// the notification policy tree.
+type ContactPointResource struct {
+	client *client.Client
+}
+
+// ContactPointResourceModel is the resource's state.
+type ContactPointResourceModel struct {
+	ID           types.String       `tfsdk:"id"`
+	Name         types.String       `tfsdk:"name"`
+	Integrations []IntegrationModel `tfsdk:"integration"`
+	MuteTimings  types.Set          `tfsdk:"mute_timings"`
+	Routed       types.Bool         `tfsdk:"routed"`
+	Managed      types.Bool         `tfsdk:"managed"`
+}
+
+// IntegrationModel is one integration block.
+type IntegrationModel struct {
+	UID                   types.String `tfsdk:"uid"`
+	Type                  types.String `tfsdk:"type"`
+	Settings              types.String `tfsdk:"settings"`
+	SecureSettings        types.Map    `tfsdk:"secure_settings"`
+	DisableResolveMessage types.Bool   `tfsdk:"disable_resolve_message"`
+}
+
+func (r *ContactPointResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_contact_point"
+}
+
+func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "A contact point: one or more integrations (Slack, PagerDuty, email, webhook and the " +
+			"other Grafana notifiers) sharing a name. As in the Kloudfuse UI, the contact point owns a route at the " +
+			"root of the notification policy tree that matches the label `<name>=\"true\"`, so an alert rule " +
+			"notifies it by carrying that label. Renaming relabels the alert rules that select it, as the UI does. " +
+			"A contact point that alert rules still select can't be destroyed.",
+		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
+			"id": schema.StringAttribute{
+				MarkdownDescription: "Same as `name`.",
+				Computed:            true,
+			},
+			"name": schema.StringAttribute{
+				MarkdownDescription: "Contact point name, unique. Alert rules select it with the label `<name>=\"true\"`.",
+				Required:            true,
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1), noSlash()},
+			},
+			"mute_timings": schema.SetAttribute{
+				MarkdownDescription: "Names of mute timings (suppress schedules) applied to the contact point's route.",
+				ElementType:         types.StringType,
+				Optional:            true,
+				Computed:            true,
+				Default:             setdefault.StaticValue(types.SetValueMust(types.StringType, []attr.Value{})),
+			},
+			"routed": schema.BoolAttribute{
+				MarkdownDescription: "Whether the contact point's route is in the notification policy tree as " +
+					"configured. Reads `false` when the route was removed or changed outside Terraform (for " +
+					"example by a UI save of another contact point racing this one); the next apply restores it.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{planManagedTrue{}},
+			},
+		},
+		Blocks: map[string]schema.Block{
+			"integration": schema.ListNestedBlock{
+				MarkdownDescription: "An integration. At least one.",
+				Validators:          []validator.List{listvalidator.SizeAtLeast(1)},
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"uid": schema.StringAttribute{
+							MarkdownDescription: "Grafana's uid for the integration.",
+							Computed:            true,
+							PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+						},
+						"type": schema.StringAttribute{
+							MarkdownDescription: "Notifier type, e.g. `slack`, `pagerduty`, `email`, `webhook`, `opsgenie`, `teams`.",
+							Required:            true,
+							Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+						},
+						"settings": schema.StringAttribute{
+							MarkdownDescription: "Non-secret settings as a JSON object (use `jsonencode`), in Grafana's " +
+								"format for the notifier type. Only the keys set here are compared on read, so " +
+								"defaults Grafana adds don't show as drift.",
+							Optional:   true,
+							Computed:   true,
+							Default:    stringdefault.StaticString("{}"),
+							Validators: []validator.String{jsonObject()},
+						},
+						"secure_settings": schema.MapAttribute{
+							MarkdownDescription: "Secret settings (webhook URLs, tokens, passwords), merged into " +
+								"`settings` when written. Grafana never returns them, so changes made outside " +
+								"Terraform aren't detected. Removing a key here leaves the stored secret in place.",
+							ElementType: types.StringType,
+							Optional:    true,
+							Sensitive:   true,
+						},
+						"disable_resolve_message": schema.BoolAttribute{
+							MarkdownDescription: "Don't send a message when the alert resolves.",
+							Optional:            true,
+							Computed:            true,
+							Default:             booldefault.StaticBool(false),
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func (r *ContactPointResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requireAvailable(ctx, r.client, "kloudfuse_contact_point", kindResource, &resp.Diagnostics)
+	// id follows name.
+	var name types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &name)...)
+	if !name.IsUnknown() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), name)...)
+	}
+}
+
+func (r *ContactPointResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	c, ok := req.ProviderData.(*client.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected provider data",
+			fmt.Sprintf("Expected *client.Client, got %T. Please report this issue.", req.ProviderData))
+		return
+	}
+	r.client = c
+}
+
+func (r *ContactPointResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan ContactPointResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	name := plan.Name.ValueString()
+	existing, err := r.client.ListContactPointIntegrations(ctx, name)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to create contact point", err.Error())
+		return
+	}
+	if len(existing) > 0 {
+		resp.Diagnostics.AddAttributeError(path.Root("name"), "Contact point already exists",
+			fmt.Sprintf("A contact point named %q already exists. To manage it with Terraform, import it: "+
+				"terraform import <address> %s", name, name))
+		return
+	}
+
+	plan.ID = types.StringValue(name)
+	for i := range plan.Integrations {
+		uid, err := r.createIntegration(ctx, name, plan.Integrations[i], nil)
+		if err != nil {
+			// Keep what was created: the resource is tainted and the next
+			// apply replaces it, deleting these integrations.
+			plan.Integrations = plan.Integrations[:i]
+			plan.Routed, plan.Managed = types.BoolValue(false), types.BoolValue(false)
+			if i > 0 {
+				resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+			}
+			resp.Diagnostics.AddError("Failed to create contact point integration", err.Error())
+			return
+		}
+		plan.Integrations[i].UID = types.StringValue(uid)
+	}
+
+	mutes := sortedStrings(ctx, plan.MuteTimings, &resp.Diagnostics)
+	plan.Routed = types.BoolValue(true)
+	if err := r.upsertRoute(ctx, name, mutes); err != nil {
+		// A warning, not an error: an error would taint the contact point.
+		// "routed" saves false and the next apply retries the route.
+		resp.Diagnostics.AddWarning("Contact point created but not routed",
+			fmt.Sprintf("Contact point %q was created, but its route in the notification policy tree couldn't be "+
+				"written, so alert rules labelled %s=\"true\" don't reach it yet. The next apply retries. Error: %s",
+				name, name, err))
+		plan.Routed = types.BoolValue(false)
+	}
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeContactPoint, name, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *ContactPointResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state ContactPointResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	name := state.Name.ValueString()
+	if name == "" {
+		name = state.ID.ValueString()
+	}
+	server, err := r.client.ListContactPointIntegrations(ctx, name)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read contact point", err.Error())
+		return
+	}
+	if len(server) == 0 {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	state.ID, state.Name = types.StringValue(name), types.StringValue(name)
+	state.Integrations = mergeIntegrations(state.Integrations, server, &resp.Diagnostics)
+
+	tree, err := r.client.GetPolicyTree(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read the notification policy tree", err.Error())
+		return
+	}
+	if route, ok := client.ContactPointRoute(tree, name); ok {
+		mutes := client.RouteMuteTimings(route)
+		state.MuteTimings = stringSetOf(mutes)
+		state.Routed = types.BoolValue(client.RouteMatches(route, name, mutes))
+	} else {
+		state.Routed = types.BoolValue(false)
+		if state.MuteTimings.IsNull() || state.MuteTimings.IsUnknown() {
+			state.MuteTimings = stringSetOf(nil)
+		}
+	}
+	state.Managed = readLocked(ctx, r.client, client.ManagedTypeContactPoint, name, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state ContactPointResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	from, to := state.Name.ValueString(), plan.Name.ValueString()
+	renaming := from != to
+	mutes := sortedStrings(ctx, plan.MuteTimings, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	var rules []client.AlertRule
+	if renaming {
+		var err error
+		if rules, err = r.client.ListAlertRules(ctx); err != nil {
+			resp.Diagnostics.AddError("Failed to read alert rules before renaming the contact point", err.Error())
+			return
+		}
+		var conflicts []string
+		for _, rule := range rules {
+			if client.RelabelConflict(rule, from, to) {
+				conflicts = append(conflicts, fmt.Sprintf("%q", rule.Title()))
+			}
+		}
+		if len(conflicts) > 0 {
+			resp.Diagnostics.AddAttributeError(path.Root("name"), "Rename would overwrite alert rule labels",
+				fmt.Sprintf("Renaming %q to %q would overwrite the existing %q label on %s.", from, to, to,
+					strings.Join(conflicts, ", ")))
+			return
+		}
+		if taken, err := r.client.ListContactPointIntegrations(ctx, to); err != nil {
+			resp.Diagnostics.AddError("Failed to rename contact point", err.Error())
+			return
+		} else if len(taken) > 0 {
+			resp.Diagnostics.AddAttributeError(path.Root("name"), "Contact point already exists",
+				fmt.Sprintf("A contact point named %q already exists.", to))
+			return
+		}
+	}
+
+	// Current integrations, to keep secrets the configuration doesn't mention.
+	current, err := r.client.ListContactPointIntegrations(ctx, from)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read contact point", err.Error())
+		return
+	}
+	byUID := map[string]client.ContactPointIntegration{}
+	for _, ci := range current {
+		byUID[ci.UID] = ci
+	}
+
+	// Integrations pair by position: the first len(state) are updated in
+	// place, extra ones are created, missing ones deleted (after routing has
+	// moved, since Grafana refuses to delete a receiver a route still names).
+	plan.ID = types.StringValue(to)
+	var removed []string
+	for i := range state.Integrations {
+		if i >= len(plan.Integrations) {
+			removed = append(removed, state.Integrations[i].UID.ValueString())
+		}
+	}
+	for i := range plan.Integrations {
+		if i < len(state.Integrations) {
+			uid := state.Integrations[i].UID.ValueString()
+			ci, err := buildIntegration(to, plan.Integrations[i], byUID[uid].Settings)
+			if err == nil {
+				err = r.client.UpdateContactPointIntegration(ctx, uid, ci)
+			}
+			if err != nil {
+				resp.Diagnostics.AddError("Failed to update contact point integration", err.Error())
+				return
+			}
+			plan.Integrations[i].UID = types.StringValue(uid)
+			continue
+		}
+		uid, err := r.createIntegration(ctx, to, plan.Integrations[i], nil)
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to create contact point integration", err.Error())
+			return
+		}
+		plan.Integrations[i].UID = types.StringValue(uid)
+	}
+
+	plan.Routed = types.BoolValue(true)
+	if renaming {
+		if err := r.renameRouting(ctx, from, to, mutes, rules); err != nil {
+			resp.Diagnostics.AddError("Failed to move the contact point's routing to its new name", err.Error())
+			return
+		}
+	}
+	for _, uid := range removed {
+		if err := r.client.DeleteContactPointIntegration(ctx, uid); err != nil && !client.IsNotFound(err) {
+			resp.Diagnostics.AddError("Failed to delete contact point integration", err.Error())
+			return
+		}
+	}
+	if !renaming {
+		if err := r.upsertRoute(ctx, to, mutes); err != nil {
+			resp.Diagnostics.AddError("Failed to write the contact point's route", err.Error())
+			return
+		}
+	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeContactPoint, to, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state ContactPointResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	name := state.Name.ValueString()
+	rules, err := r.client.ListAlertRules(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read alert rules before deleting the contact point", err.Error())
+		return
+	}
+	var users []string
+	for _, rule := range rules {
+		if client.SelectsContactPoint(rule, name) {
+			users = append(users, fmt.Sprintf("%q", rule.Title()))
+		}
+	}
+	if len(users) > 0 {
+		sort.Strings(users)
+		more := ""
+		if len(users) > 10 {
+			more = fmt.Sprintf(" and %d more", len(users)-10)
+			users = users[:10]
+		}
+		resp.Diagnostics.AddError("Contact point is still used by alert rules",
+			fmt.Sprintf("Alert rules still notify %q: %s%s. Point them at another contact point first; deleting it "+
+				"would send their notifications to the default contact point.", name, strings.Join(users, ", "), more))
+		return
+	}
+
+	server, err := r.client.ListContactPointIntegrations(ctx, name)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read contact point", err.Error())
+		return
+	}
+	if err := r.client.UpdatePolicyTree(ctx,
+		func(t client.PolicyTree) bool { return client.RemoveContactPointRoute(t, name) },
+		func(t client.PolicyTree) bool { _, ok := client.ContactPointRoute(t, name); return !ok },
+	); err != nil {
+		resp.Diagnostics.AddError("Failed to remove the contact point's route", err.Error())
+		return
+	}
+	for _, ci := range server {
+		if err := r.client.DeleteContactPointIntegration(ctx, ci.UID); err != nil && !client.IsNotFound(err) {
+			detail := err.Error()
+			mutes := sortedStrings(ctx, state.MuteTimings, &resp.Diagnostics)
+			if rerr := r.upsertRoute(ctx, name, mutes); rerr != nil {
+				detail += fmt.Sprintf(". Its route was removed and couldn't be put back (%s), so alerts labelled %s=\"true\" "+
+					"now go to the default contact point.", rerr, name)
+			}
+			resp.Diagnostics.AddError("Failed to delete contact point", detail)
+			return
+		}
+	}
+}
+
+func (r *ContactPointResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+}
+
+// createIntegration creates one integration under a uid picked here, so a
+// create whose response is lost is found again by uid.
+func (r *ContactPointResource) createIntegration(ctx context.Context, name string, m IntegrationModel, stored map[string]any) (string, error) {
+	ci, err := buildIntegration(name, m, stored)
+	if err != nil {
+		return "", err
+	}
+	ci.UID = newFolderUID()
+	created, err := r.client.CreateContactPointIntegration(ctx, ci)
+	if err == nil {
+		return created.UID, nil
+	}
+	if !ambiguousFailure(err) {
+		return "", err
+	}
+	all, lerr := r.client.ListContactPointIntegrations(ctx, name)
+	if lerr != nil {
+		return "", err
+	}
+	for _, got := range all {
+		if got.UID == ci.UID {
+			return ci.UID, nil // created, but the response was lost
+		}
+	}
+	return "", err
+}
+
+func (r *ContactPointResource) upsertRoute(ctx context.Context, name string, mutes []string) error {
+	return r.client.UpdatePolicyTree(ctx,
+		func(t client.PolicyTree) bool { return client.UpsertContactPointRoute(t, name, mutes) },
+		func(t client.PolicyTree) bool {
+			route, ok := client.ContactPointRoute(t, name)
+			return ok && client.RouteMatches(route, name, mutes)
+		},
+	)
+}
+
+// renameRouting moves routing from `from` to `to` in the UI's order: route
+// the new label, relabel the alert rules, then retire the old label's route,
+// so no rule is ever labelled for a route that doesn't exist.
+func (r *ContactPointResource) renameRouting(ctx context.Context, from, to string, mutes []string, rules []client.AlertRule) error {
+	if err := r.client.UpdatePolicyTree(ctx,
+		func(t client.PolicyTree) bool { return client.AddRenamedContactPointRoute(t, from, to, mutes) },
+		func(t client.PolicyTree) bool {
+			route, ok := client.ContactPointRoute(t, to)
+			return ok && client.RouteMatches(route, to, mutes)
+		},
+	); err != nil {
+		return err
+	}
+	for _, rule := range rules {
+		if !client.RelabelRule(rule, from, to) {
+			continue
+		}
+		if err := r.client.UpdateAlertRule(ctx, rule); err != nil {
+			return fmt.Errorf("relabelling alert rule %q: %w", rule.Title(), err)
+		}
+	}
+	return r.client.UpdatePolicyTree(ctx,
+		func(t client.PolicyTree) bool { return client.RemoveLabelRoute(t, from) },
+		func(t client.PolicyTree) bool { _, ok := client.ContactPointRoute(t, from); return !ok },
+	)
+}
+
+// buildIntegration turns a block into the API shape. Secrets ride in
+// settings (Grafana validates an integration against settings alone). For an
+// existing integration, a secret Grafana holds ([REDACTED] in stored) that
+// the configuration doesn't mention is sent back as [REDACTED], which keeps
+// the stored value instead of clearing it.
+func buildIntegration(name string, m IntegrationModel, stored map[string]any) (client.ContactPointIntegration, error) {
+	settings := map[string]any{}
+	if s := m.Settings.ValueString(); s != "" {
+		if err := json.Unmarshal([]byte(s), &settings); err != nil {
+			return client.ContactPointIntegration{}, fmt.Errorf("settings: %w", err)
+		}
+	}
+	for k, v := range stored {
+		if _, set := settings[k]; !set && v == client.RedactedValue {
+			settings[k] = client.RedactedValue
+		}
+	}
+	if !m.SecureSettings.IsNull() && !m.SecureSettings.IsUnknown() {
+		for k, v := range m.SecureSettings.Elements() {
+			if s, ok := v.(types.String); ok && !s.IsNull() {
+				settings[k] = s.ValueString()
+			}
+		}
+	}
+	return client.ContactPointIntegration{
+		Name:                  name,
+		Type:                  m.Type.ValueString(),
+		Settings:              settings,
+		DisableResolveMessage: m.DisableResolveMessage.ValueBool(),
+	}, nil
+}
+
+// mergeIntegrations builds the read state: integrations in state order (by
+// uid), then any added outside Terraform. Secrets come from state; settings
+// keep the configured string when every configured key still has its value.
+func mergeIntegrations(prior []IntegrationModel, server []client.ContactPointIntegration, diags *diag.Diagnostics) []IntegrationModel {
+	byUID := map[string]client.ContactPointIntegration{}
+	for _, ci := range server {
+		byUID[ci.UID] = ci
+	}
+	used := map[string]bool{}
+	var out []IntegrationModel
+	add := func(ci client.ContactPointIntegration, p *IntegrationModel) {
+		used[ci.UID] = true
+		m := IntegrationModel{
+			UID:                   types.StringValue(ci.UID),
+			Type:                  types.StringValue(ci.Type),
+			DisableResolveMessage: types.BoolValue(ci.DisableResolveMessage),
+			SecureSettings:        types.MapNull(types.StringType),
+		}
+		secure := map[string]bool{}
+		priorSettings := ""
+		if p != nil {
+			m.SecureSettings = p.SecureSettings
+			if !p.SecureSettings.IsNull() && !p.SecureSettings.IsUnknown() {
+				for k := range p.SecureSettings.Elements() {
+					secure[k] = true
+				}
+			}
+			priorSettings = p.Settings.ValueString()
+		}
+		m.Settings = types.StringValue(readSettings(priorSettings, ci.Settings, secure, diags))
+		out = append(out, m)
+	}
+	for i := range prior {
+		if ci, ok := byUID[prior[i].UID.ValueString()]; ok {
+			add(ci, &prior[i])
+		}
+	}
+	for _, ci := range server {
+		if !used[ci.UID] {
+			add(ci, nil)
+		}
+	}
+	return out
+}
+
+// readSettings returns prior when every key it sets still has that value on
+// the server; otherwise the server's non-secret settings as JSON.
+func readSettings(prior string, server map[string]any, secure map[string]bool, diags *diag.Diagnostics) string {
+	visible := map[string]any{}
+	for k, v := range server {
+		if secure[k] || v == client.RedactedValue {
+			continue
+		}
+		visible[k] = v
+	}
+	if prior != "" {
+		var want map[string]any
+		if err := json.Unmarshal([]byte(prior), &want); err == nil {
+			match := true
+			for k, v := range want {
+				if !reflect.DeepEqual(normalizeJSON(v), normalizeJSON(visible[k])) {
+					match = false
+					break
+				}
+			}
+			if match {
+				return prior
+			}
+		}
+	}
+	b, err := json.Marshal(visible)
+	if err != nil {
+		diags.AddError("Failed to encode contact point settings", err.Error())
+		return prior
+	}
+	return string(b)
+}
+
+// normalizeJSON round-trips a value through JSON so numbers and nested types
+// compare the same whichever side they came from.
+func normalizeJSON(v any) any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var out any
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+// sortedStrings is setStrings, sorted, never nil.
+func sortedStrings(ctx context.Context, s types.Set, diags *diag.Diagnostics) []string {
+	out := setStrings(ctx, s, diags)
+	if out == nil {
+		out = []string{}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func stringSetOf(ss []string) types.Set {
+	vals := make([]attr.Value, 0, len(ss))
+	for _, s := range ss {
+		vals = append(vals, types.StringValue(s))
+	}
+	return types.SetValueMust(types.StringType, vals)
+}
+
+// jsonObject validates that a string is a JSON object.
+func jsonObject() validator.String { return jsonObjectValidator{} }
+
+type jsonObjectValidator struct{}
+
+func (jsonObjectValidator) Description(context.Context) string { return "must be a JSON object" }
+func (v jsonObjectValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (jsonObjectValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(req.ConfigValue.ValueString()), &m); err != nil || m == nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid JSON object",
+			"Must be a JSON object, for example jsonencode({ recipient = \"#oncall\" }).")
+	}
+}
