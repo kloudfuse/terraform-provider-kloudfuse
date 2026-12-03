@@ -233,6 +233,23 @@ func TestImport_AnomalyThresholdNotation(t *testing.T) {
 	}
 }
 
+// A literal the regex accepts but float64 can't hold is an import problem,
+// not a silently missing threshold.
+func TestImport_AnomalyThresholdOutOfRange(t *testing.T) {
+	v := 20.0
+	s := Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Metrics{Query: "m"},
+		Detection: Detection{Type: TypeAnomaly, Algorithm: AnomalyAgile}, Condition: Condition{Threshold: &v}}
+	main, _, err := BuildRules(s, Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := main.query("D")
+	d.Model["expression"] = "$B / $C * 100 > 1e999"
+	if _, err := FromRules(main, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "isn't a finite number") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestValidate_WarningContactPoints(t *testing.T) {
 	f := 1.0
 	for cp, want := range map[string]string{"team": "is also a custom label", "kfuse_policy": "reserved", "kfuse_policy_group": "reserved"} {

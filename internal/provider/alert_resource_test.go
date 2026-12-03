@@ -492,6 +492,73 @@ func TestAlert_DriftOnUIEdit(t *testing.T) {
 	})
 }
 
+// The main rule deleted outside Terraform while its warning rule survives:
+// recreating the alert takes the warning back instead of refusing its uid.
+func TestAlert_RecreateTakesBackOrphanWarning(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	cfg := func(warning string) string {
+		return alertConfig(ums.URL(), `
+  uid    = "orph"
+  title  = "Orphan"
+  folder = "f1"
+  metrics { query = "up" }
+  condition {
+    reducer   = "last"
+    operator  = "gt"
+    threshold = 90
+  }
+  window         = "5m"
+  evaluate_every = "1m"
+`+warning)
+	}
+	withWarning := `
+  warning { threshold = 75 }
+`
+	dropMain := func() {
+		ums.withNotif(func(n *fakeNotifications) {
+			kept := n.rules[:0]
+			for _, r := range n.rules {
+				if r.UID() != "orph" {
+					kept = append(kept, r)
+				}
+			}
+			n.rules = kept
+		})
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg(withWarning)},
+			{
+				PreConfig: dropMain,
+				Config:    cfg(withWarning),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionCreate),
+				}},
+				Check: func(*terraform.State) error {
+					if ums.alertRule("orph") == nil || ums.alertRule("orph-w") == nil {
+						return fmt.Errorf("alert not recreated with its warning")
+					}
+					return nil
+				},
+			},
+			{
+				// Again, with the warning gone from the configuration: the
+				// left-behind warning is removed.
+				PreConfig: dropMain,
+				Config:    cfg(""),
+				Check: func(*terraform.State) error {
+					if ums.alertRule("orph") == nil || ums.alertRule("orph-w") != nil {
+						return fmt.Errorf("main %v, warning %v", ums.alertRule("orph") != nil, ums.alertRule("orph-w") != nil)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
 func TestAlert_Refusals(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.addFolder("f1", "Team A")

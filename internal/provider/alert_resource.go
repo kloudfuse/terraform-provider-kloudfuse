@@ -768,6 +768,20 @@ func contains(list []string, s string) bool {
 }
 
 // checkUIDsFree adds an error when a rule already uses one of the uids.
+// orphanWarning returns this alert's warning rule (<uid>-w) if it exists and
+// its parentRuleUid names uid: one left behind when the main rule was deleted
+// outside Terraform.
+func (r *AlertResource) orphanWarning(ctx context.Context, uid string) (*alerts.Rule, error) {
+	w, err := r.getRule(ctx, alerts.WarningUID(uid))
+	if err != nil || w == nil {
+		return nil, err
+	}
+	if w.Annotations["parentRuleUid"] != uid {
+		return nil, nil
+	}
+	return w, nil
+}
+
 func (r *AlertResource) checkUIDsFree(ctx context.Context, op string, diags *diag.Diagnostics, uids ...string) bool {
 	for _, u := range uids {
 		if u == "" {
@@ -861,9 +875,25 @@ func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, 
 	}
 	// The group write would move or replace any rule already using one of
 	// these uids, wherever it is, and delete whatever else the group holds:
-	// a new alert owns none of them.
-	if !r.checkUIDsFree(ctx, "create", &resp.Diagnostics, uid, strVal(plan.WarningUID)) ||
-		!r.checkGroupOwned(ctx, "create", s.FolderUID, uid, nil, &resp.Diagnostics) {
+	// a new alert owns none of them. The one exception is this alert's own
+	// warning rule left behind when its main rule was deleted outside
+	// Terraform (parentRuleUid names this uid): recreating the alert takes
+	// it back.
+	orphan, err := r.orphanWarning(ctx, uid)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to create alert", err.Error())
+		return
+	}
+	var owned []string
+	warningToCheck := strVal(plan.WarningUID)
+	if orphan != nil {
+		owned = []string{orphan.UID}
+		if warningToCheck == orphan.UID {
+			warningToCheck = ""
+		}
+	}
+	if !r.checkUIDsFree(ctx, "create", &resp.Diagnostics, uid, warningToCheck) ||
+		!r.checkGroupOwned(ctx, "create", s.FolderUID, uid, owned, &resp.Diagnostics) {
 		return
 	}
 	s.Created = client.AlertCreatedStamp(time.Now())
@@ -879,6 +909,14 @@ func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, 
 		if !client.AmbiguousWrite(err) || gerr != nil || created == nil {
 			resp.Diagnostics.AddError("Failed to create alert", err.Error())
 			return
+		}
+	}
+	// A left-behind warning the configuration no longer has goes. (One it
+	// still has was taken back by the group write, which moves its uid.)
+	if orphan != nil && plan.Warning == nil {
+		if err := r.deleteRule(ctx, orphan.UID); err != nil {
+			resp.Diagnostics.AddWarning("Left-behind warning rule not removed",
+				fmt.Sprintf("The warning rule %q of the deleted alert couldn't be removed: %s", orphan.UID, err))
 		}
 	}
 	plan.InSync = types.BoolValue(true)

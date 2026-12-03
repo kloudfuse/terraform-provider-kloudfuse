@@ -3,6 +3,7 @@ package alerts
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -217,7 +218,9 @@ func FromRules(main Rule, warning *Rule, intervalSecs int64, userTrueLabels map[
 		}
 		if m == nil {
 			problems = append(problems, "condition.threshold: query D isn't the editor's anomaly percentage")
-		} else if f, err := strconv.ParseFloat(m[1], 64); err == nil {
+		} else if f, err := strconv.ParseFloat(m[1], 64); err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+			problems = append(problems, fmt.Sprintf("condition.threshold: %q isn't a finite number", m[1]))
+		} else {
 			c.Threshold = &f
 		}
 	} else {
