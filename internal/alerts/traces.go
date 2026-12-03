@@ -94,7 +94,13 @@ func durationToNs(raw, facet string) (int64, bool) {
 	if m[2] != "" {
 		mult = durationUnitNs[strings.ToLower(m[2])]
 	}
-	return int64(math.Round(amount * mult)), true
+	// Reject bounds outside int64 nanoseconds: the conversion would wrap to a
+	// meaningless (often negative) bound. 2^63 is the first float64 past it.
+	ns := math.Round(amount * mult)
+	if math.IsInf(ns, 0) || math.IsNaN(ns) || ns < 0 || ns >= math.Exp2(63) {
+		return 0, false
+	}
+	return int64(ns), true
 }
 
 // RuleType implements Stream.

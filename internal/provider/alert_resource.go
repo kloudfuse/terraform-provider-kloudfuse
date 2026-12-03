@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,13 +113,16 @@ var limitAttrTypes = map[string]attr.Type{"direction": types.StringType, "count"
 // alertFilterBlock is the filter block the GraphQL streams share; each
 // stream validates its own operators.
 func alertFilterBlock(operators []string, extra string) schema.ListNestedBlock {
+	desc := "A filter. Filters AND together; the values of one filter OR (for `!=` and `!~`, " +
+		"exclude them all). Operators: " + "`" + strings.Join(operators, "`, `") + "`. `exists` and " +
+		"`not_exists` test that the attribute is present and take no values."
+	if slices.Contains(operators, "search") {
+		desc += " `search` and `not_search` match text anywhere in the message and name no attribute: each of " +
+			"their values is its own search, so several `search` values must all match (they AND, like separate " +
+			"search chips in the editor) and `not_search` excludes each."
+	}
 	return schema.ListNestedBlock{
-		MarkdownDescription: "A filter. Filters AND together; the values of one filter OR (for `!=` and `!~`, " +
-			"exclude them all). Operators: " + "`" + strings.Join(operators, "`, `") + "`. `exists` and " +
-			"`not_exists` test that the attribute is present and take no values; `search` and `not_search` " +
-			"match text anywhere in the message and name no attribute: each of their values is its own search, so " +
-			"several `search` values must all match (they AND, like separate search chips in the editor) and " +
-			"`not_search` excludes each." + extra,
+		MarkdownDescription: desc + extra,
 		NestedObject: schema.NestedBlockObject{
 			Attributes: map[string]schema.Attribute{
 				"attribute": schema.StringAttribute{
