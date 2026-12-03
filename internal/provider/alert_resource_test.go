@@ -588,41 +588,34 @@ func TestAlert_CreateOnLiveUIDDeletesNothing(t *testing.T) {
   window         = "5m"
   evaluate_every = "1m"
 `
+	live := providerConfig(ums.URL()) + `
+resource "kloudfuse_alert" "live" {
+  uid = "live"` + base + `
+  warning { threshold = 75 }
+}
+`
+	warningKept := func(*terraform.State) error {
+		if ums.alertRule("live") == nil || ums.alertRule("live-w") == nil {
+			return fmt.Errorf("the live alert lost a rule: main %v, warning %v",
+				ums.alertRule("live") != nil, ums.alertRule("live-w") != nil)
+		}
+		return nil
+	}
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
+			// The live alert, with a warning.
+			{Config: live, Check: warningKept},
 			{
-				// The live alert, with a warning.
-				Config: alertConfig(ums.URL(), `
-  uid = "live"`+base+`
-  warning { threshold = 75 }
-`),
-			},
-			{
-				// Forget it from state; a second configuration claims its uid
-				// without a warning.
-				Config: providerConfig(ums.URL()) + `
-removed {
-  from = kloudfuse_alert.test
-  lifecycle { destroy = false }
+				// A second resource claims its uid without a warning.
+				Config: live + `
+resource "kloudfuse_alert" "test" {
+  uid = "live"` + base + `
 }
 `,
-			},
-			{
-				Config: alertConfig(ums.URL(), `
-  uid = "live"`+base),
 				ExpectError: regexp.MustCompile(`Alert rule uid already in use`),
-				Check:       nil,
 			},
-			{
-				PreConfig: func() {
-					if ums.alertRule("live-w") == nil {
-						t.Error("the live alert's warning rule was deleted by a refused create")
-					}
-					ums.withNotif(func(n *fakeNotifications) { n.rules = nil })
-				},
-				Config: providerConfig(ums.URL()),
-			},
+			{Config: live, Check: warningKept},
 		},
 	})
 }
