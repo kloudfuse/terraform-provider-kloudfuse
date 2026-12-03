@@ -28,7 +28,10 @@ const saveAlert = vi.hoisted(() => vi.fn(async (_args: unknown) => ({ uid: '' })
 vi.mock('@/domains/alerts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/domains/alerts')>()),
   fetchDatasourceStepSecs: async () => state.minStep,
-  resolveAlertDatasource: async () => ({ name: 'KfuseDatasource', type: 'prometheus', uid: 'kfuse-ds' }),
+  // As a cluster names them; KfuseQLDatasource is a loki-type datasource.
+  resolveAlertDatasource: async (type: string) => (type === 'kfuseql'
+    ? { name: 'KfuseQLDatasource', type: 'loki', uid: 'kfuseql-ds' }
+    : { name: 'KfuseDatasource', type: 'prometheus', uid: 'kfuse-ds' }),
   saveAlert,
 }))
 vi.mock('@/domains/folders/api', () => mocks.folderApi)
@@ -75,6 +78,8 @@ type TfCase = {
   tf: {
     title: string
     folder: string
+    // The stream block: metrics unless said.
+    stream?: 'logs' | 'metrics'
     query: string
     detection?: { type: string; [k: string]: unknown }
     condition: { reducer?: string; operator?: string; threshold?: number; recovery_threshold?: number }
@@ -140,6 +145,7 @@ const formValues = (c: TfCase): Record<string, unknown> => {
     v.forecastSeasonality = SEASON_ORDINAL[season]
     v.forecastInterval = String(d.interval ? durSecs(d.interval as string) : FORECAST_INTERVAL_DEFAULT[season])
   }
+  if (t.stream === 'logs') v.queryLangType = 'kfuseql'
   if (d.type === 'anomaly') {
     v.anomalyAlgorithm = d.algorithm
     v.anomalyBound = d.bound ?? '1'
@@ -154,6 +160,7 @@ const formValues = (c: TfCase): Record<string, unknown> => {
 
 const base = { title: 'High CPU', folder: 'folder-1', contact_points: ['oncall'], labels: { team: 'sre' } }
 const Q = 'avg(cpu_usage{env="prod"})'
+const LQ = 'level="error" | timeslice 1m | count by (_timeslice)'
 const CASES: TfCase[] = [
   { name: 'threshold_basic', tf: { ...base, query: Q, condition: { threshold: 90 } } },
   {
@@ -200,6 +207,27 @@ const CASES: TfCase[] = [
   { name: 'anomaly_robust_daily', tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'anomaly', algorithm: 'robust', seasonality: 'daily', window: '30m' }, condition: { threshold: 10 } } },
   { name: 'anomaly_robust_minstep', minStepSecs: 120, tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'anomaly', algorithm: 'robust', band: 'upper' }, condition: { threshold: 10 } } },
   { name: 'anomaly_agile_robust_weekly', tf: { ...base, query: 'sum(rate(requests_total[$__rate_interval]))', detection: { type: 'anomaly', algorithm: 'agile-robust', seasonality: 'weekly', bound: '2' }, condition: { threshold: 15 }, window: '1h', evaluate_every: '5m' } },
+  // Logs (FuseQL) cases.
+  { name: 'logs_threshold', tf: { ...base, stream: 'logs', query: LQ, condition: { threshold: 10 } } },
+  { name: 'logs_threshold_auto_1h', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', condition: { threshold: 10 }, window: '1h', evaluate_every: '5m' } },
+  { name: 'logs_threshold_auto_30m', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', condition: { operator: 'lt', threshold: 1 }, window: '30m' } },
+  { name: 'logs_threshold_quoted_auto', tf: { ...base, stream: 'logs', query: '"| timeslice auto" | timeslice auto | count by (_timeslice)', condition: { threshold: 3 } } },
+  { name: 'logs_threshold_comment_auto', tf: { ...base, stream: 'logs', query: 'level="error" # | timeslice auto\n| timeslice 1m | count by (_timeslice)', condition: { threshold: 3 } } },
+  { name: 'logs_threshold_field_auto', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice(@ts) auto | count by (_timeslice)', condition: { threshold: 3 }, window: '15m' } },
+  { name: 'logs_threshold_recovery_warning', tf: { ...base, stream: 'logs', query: LQ, condition: { reducer: 'max', operator: 'gt', threshold: 100, recovery_threshold: 80 }, warning: { threshold: 50, recovery_threshold: 40, contact_points: ['warn-cp'] }, summary: 'Errors in {{ $labels.service }}', no_data_state: 'OK', exec_err_state: 'Alerting' } },
+  { name: 'logs_threshold_warning_lt', tf: { ...base, stream: 'logs', query: LQ, condition: { operator: 'lt', threshold: 1 }, warning: { threshold: 5 }, is_paused: true } },
+  { name: 'logs_outliers', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice 1m | count by (_timeslice, service)', detection: { type: 'outliers', tolerance: '1.5' }, condition: { reducer: 'max' }, evaluate_every: '5m' } },
+  { name: 'logs_outliers_alias', tf: { ...base, stream: 'logs', query: 'service="api" | timeslice 1m | avg(duration) as latency by (_timeslice, host)', detection: { type: 'outliers' }, condition: { operator: 'gte' }, window: '10m' } },
+  { name: 'logs_outliers_multi_aggregate', tf: { ...base, stream: 'logs', query: 'service="api" | timeslice 1m | count as c, avg(duration) by (_timeslice, host)', detection: { type: 'outliers', tolerance: '0.33' }, condition: { reducer: 'mean' } } },
+  { name: 'logs_outliers_uppercase', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice 1m | COUNT by (_timeslice, pod)', detection: { type: 'outliers' }, condition: {}, evaluate_every: '1h' } },
+  { name: 'logs_anomaly_basic', tf: { ...base, stream: 'logs', query: LQ, detection: { type: 'anomaly', algorithm: 'basic', bound: '2', window: '1h' }, condition: { threshold: 20 } } },
+  { name: 'logs_anomaly_agile_auto', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', detection: { type: 'anomaly', algorithm: 'agile', bound: '3' }, condition: { threshold: 5 }, window: '10m', evaluate_every: '10m' } },
+  { name: 'logs_forecast_linear', tf: { ...base, stream: 'logs', query: 'service="api" | timeslice 5m | p99(duration) by (_timeslice)', detection: { type: 'forecast', algorithm: 'linear', duration: '4h' }, condition: { threshold: 2000 } } },
+  { name: 'logs_forecast_linear_7d_lt', tf: { ...base, stream: 'logs', query: LQ, detection: { type: 'forecast', algorithm: 'linear', duration: '7d' }, condition: { operator: 'lt', threshold: 1 } } },
+  { name: 'logs_forecast_seasonal_daily', tf: { ...base, stream: 'logs', query: LQ, detection: { type: 'forecast', algorithm: 'seasonal', duration: '2d', seasonality: 'daily' }, condition: { threshold: 1000 } } },
+  { name: 'logs_forecast_seasonal_hourly_interval', tf: { ...base, stream: 'logs', query: LQ, detection: { type: 'forecast', algorithm: 'seasonal', duration: '12h', seasonality: 'hourly', interval: '5m' }, condition: { operator: 'lte', threshold: 3 } } },
+  { name: 'logs_forecast_seasonal_minstep', minStepSecs: 2000, tf: { ...base, stream: 'logs', query: LQ, detection: { type: 'forecast', algorithm: 'seasonal', duration: '1w', seasonality: 'weekly', interval: '30m' }, condition: { threshold: 10 } } },
+  { name: 'logs_threshold_minstep', minStepSecs: 60, tf: { ...base, stream: 'logs', query: LQ, condition: { threshold: 10 } } },
 ]
 
 // change_exprs.json: buildChangeExpr and changeExprRejection over firebird's
@@ -261,7 +289,8 @@ const open = async (c: TfCase) => {
   saveAlert.mockClear()
   state.minStep = c.minStepSecs ?? 15
   state.overrides = formValues(c)
-  const draft = { alertDraft: { alertType: 'threshold', streamType: 'metrics', targets: [{ expr: c.tf.query, refId: 'A' }] } }
+  const streamType = c.tf.stream ?? 'metrics'
+  const draft = { alertDraft: { alertType: 'threshold', streamType, ...(streamType === 'logs' ? { queryLangType: 'kfuseql' } : {}), targets: [{ expr: c.tf.query, refId: 'A' }] } }
   await act(async () => {
     render(<MemoryRouter initialEntries={[{ pathname: '/alerts/create', state: draft }]}><AlertCreate /></MemoryRouter>)
   })

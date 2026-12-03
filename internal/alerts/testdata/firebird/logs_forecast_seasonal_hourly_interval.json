@@ -1,0 +1,138 @@
+{
+  "name": "logs_forecast_seasonal_hourly_interval",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "logs",
+    "query": "level=\"error\" | timeslice 1m | count by (_timeslice)",
+    "detection": {
+      "type": "forecast",
+      "algorithm": "seasonal",
+      "duration": "12h",
+      "seasonality": "hourly",
+      "interval": "5m"
+    },
+    "condition": {
+      "operator": "lte",
+      "threshold": 3
+    }
+  },
+  "expected": {
+    "evalInterval": "1m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "forecast",
+        "ruleType": "logs",
+        "created": "2026-12-03T10:21:13.896Z",
+        "extraData": "{\"formulas\":[],\"queries\":[{\"expr\":\"level=\\\"error\\\" | timeslice 1m | count by (_timeslice)\",\"filters\":[],\"filtersState\":{\"state\":[]},\"functions\":[],\"fuseql\":\"level=\\\"error\\\" | timeslice 1m | count by (_timeslice)\",\"isActive\":true,\"limit\":{\"count\":\"10\",\"direction\":\"topk\"},\"metric\":\"*\",\"normalizeFunction\":\"number\",\"queryKey\":\"a\",\"rangeAggregate\":\"count_over_time\",\"rangeAggregateExclude\":false,\"rangeAggregateGrouping\":[],\"refId\":\"A\",\"showInput\":false,\"step\":\"\",\"vectorAggregate\":\"count\",\"vectorAggregateExclude\":false,\"vectorAggregateGrouping\":[]}],\"queryKey\":\"Query (a)\",\"queryLangType\":\"advanced_kfuseql_search\",\"queryType\":\"query\"}",
+        "forWindow": "5m"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuseql-ds",
+          "model": {
+            "datasource": {
+              "type": "loki",
+              "uid": "kfuseql-ds"
+            },
+            "expr": "level=\"error\" | timeslice 1m | count by (_timeslice) | predict (_count) by 300s, model=seasonal, seasonality=hourly, forecast=12h, band=5",
+            "hide": false,
+            "interval": "300s",
+            "intervalMs": 300000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 300,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "last",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    3
+                  ],
+                  "type": "lte"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "last"
+                },
+                "type": "query"
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}

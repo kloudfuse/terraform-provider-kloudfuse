@@ -329,14 +329,18 @@ func (f *fakeUMS) serveDatasourceByName(w http.ResponseWriter, r *http.Request, 
 		f.unexpected(w, r)
 		return
 	}
-	if seg[2] != "KfuseDatasource" {
+	switch seg[2] {
+	case "KfuseDatasource":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"uid": "kfuse-ds", "name": "KfuseDatasource", "type": "prometheus",
+			"jsonData": map[string]any{"timeInterval": f.notif().alerts().dsTimeInterval},
+		})
+	case "KfuseQLDatasource":
+		// The logs datasource is loki-typed and sets no timeInterval (15s applies).
+		writeJSON(w, http.StatusOK, map[string]any{"uid": "kfuseql-ds", "name": "KfuseQLDatasource", "type": "loki", "jsonData": map[string]any{}})
+	default:
 		writeJSON(w, http.StatusNotFound, map[string]string{"message": "Data source not found"})
-		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"uid": "kfuse-ds", "name": "KfuseDatasource", "type": "prometheus",
-		"jsonData": map[string]any{"timeInterval": f.notif().alerts().dsTimeInterval},
-	})
 }
 
 // --- test helpers ---

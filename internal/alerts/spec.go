@@ -95,6 +95,8 @@ type Stream interface {
 	Expr(s *Spec, intervalSecs int64) (string, error)
 	// Validate checks the stream's own settings against the spec.
 	Validate(s *Spec) []error
+	// ExtraAnnotations are the stream's own annotations (logs: extraData).
+	ExtraAnnotations(s *Spec) map[string]string
 }
 
 // Metrics is the metrics stream: a PromQL query on KfuseDatasource.
@@ -152,6 +154,10 @@ func (m Metrics) Expr(s *Spec, intervalSecs int64) (string, error) {
 	return WrapDefaultZero(m.Query, dz), nil
 }
 
+// ExtraAnnotations implements Stream: a metrics rule written from one query
+// has none (the editor adds extraData only for a multi-query formula).
+func (Metrics) ExtraAnnotations(*Spec) map[string]string { return nil }
+
 // Validate implements Stream.
 func (m Metrics) Validate(s *Spec) []error {
 	if err := CheckPromQL(m.Query); err != nil {
@@ -189,7 +195,7 @@ func (s Spec) Validate() []error {
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 	d, c := s.Detection, s.Condition
 	if s.Stream == nil {
-		add("exactly one stream block (metrics) is required")
+		add("exactly one stream block (metrics or logs) is required")
 		return errs
 	}
 	errs = append(errs, s.Stream.Validate(&s)...)
@@ -218,7 +224,7 @@ func (s Spec) Validate() []error {
 		add("condition.recovery_threshold: only threshold detection has a recovery threshold")
 	}
 	if s.NoDataState == EvaluateAsZero && !s.Stream.SupportsDefaultZero(d.Type) {
-		add("no_data_state: \"EvaluateAsZero\" is only available for threshold and outliers detection")
+		add("no_data_state: \"EvaluateAsZero\" is only available for metrics threshold and outliers detection")
 	}
 	if s.Warning != nil && (d.Type != TypeThreshold || (c.Operator != OpGT && c.Operator != OpLT)) {
 		add("warning: a warning tier is only available for threshold detection with operator \"gt\" or \"lt\"")

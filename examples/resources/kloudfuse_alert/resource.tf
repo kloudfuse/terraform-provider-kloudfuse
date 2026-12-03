@@ -81,3 +81,28 @@ resource "kloudfuse_alert" "disk" {
   evaluate_every = "15m"
   contact_points = [kloudfuse_contact_point.oncall.name]
 }
+
+# A logs (FuseQL) alert: outlier detection over error counts per service.
+# `timeslice auto` is replaced with the bucket the window calls for (20s for
+# 10m), as the alert editor does.
+resource "kloudfuse_alert" "errors" {
+  title  = "Service throwing unusual errors"
+  folder = kloudfuse_folder.sre.uid
+
+  logs {
+    query = "level=\"error\" | timeslice auto | count by (_timeslice, service)"
+  }
+
+  outliers {
+    tolerance = "1.5"
+  }
+
+  condition {
+    reducer  = "max"
+    operator = "gt"
+  }
+
+  window         = "10m"
+  evaluate_every = "5m"
+  contact_points = [kloudfuse_contact_point.oncall.name]
+}

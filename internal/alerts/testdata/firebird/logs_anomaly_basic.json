@@ -1,0 +1,135 @@
+{
+  "name": "logs_anomaly_basic",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "logs",
+    "query": "level=\"error\" | timeslice 1m | count by (_timeslice)",
+    "detection": {
+      "type": "anomaly",
+      "algorithm": "basic",
+      "bound": "2",
+      "window": "1h"
+    },
+    "condition": {
+      "threshold": 20
+    }
+  },
+  "expected": {
+    "evalInterval": "1m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "anomaly",
+        "ruleType": "logs",
+        "created": "2026-12-03T10:21:13.866Z",
+        "extraData": "{\"formulas\":[],\"queries\":[{\"expr\":\"level=\\\"error\\\" | timeslice 1m | count by (_timeslice)\",\"filters\":[],\"filtersState\":{\"state\":[]},\"functions\":[],\"fuseql\":\"level=\\\"error\\\" | timeslice 1m | count by (_timeslice)\",\"isActive\":true,\"limit\":{\"count\":\"10\",\"direction\":\"topk\"},\"metric\":\"*\",\"normalizeFunction\":\"number\",\"queryKey\":\"a\",\"rangeAggregate\":\"count_over_time\",\"rangeAggregateExclude\":false,\"rangeAggregateGrouping\":[],\"refId\":\"A\",\"showInput\":false,\"step\":\"\",\"vectorAggregate\":\"count\",\"vectorAggregateExclude\":false,\"vectorAggregateGrouping\":[]}],\"queryKey\":\"Query (a)\",\"queryLangType\":\"advanced_kfuseql_search\",\"queryType\":\"query\"}",
+        "forWindow": "5m"
+      },
+      "condition": "D",
+      "data": [
+        {
+          "datasourceUid": "kfuseql-ds",
+          "model": {
+            "datasource": {
+              "type": "loki",
+              "uid": "kfuseql-ds"
+            },
+            "expr": "level=\"error\" | timeslice 1m | count by (_timeslice) | anomaly (_count) by 60s, model=basic, bounds=2, window=1h, band=3",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 300,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "sum",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "count",
+            "refId": "C",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "C"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "$B / $C * 100 > 20",
+            "hide": false,
+            "refId": "D",
+            "type": "math"
+          },
+          "queryType": "",
+          "refId": "D"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}

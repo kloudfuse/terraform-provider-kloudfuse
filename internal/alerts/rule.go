@@ -185,6 +185,9 @@ func BuildRules(s Spec, ds Datasource) (Rule, *Rule, error) {
 			ann["defaultZero"] = "true"
 		}
 	}
+	for k, v := range s.Stream.ExtraAnnotations(&s) {
+		ann[k] = v
+	}
 	if s.Warning != nil {
 		ann[annotationWarnValue] = JSNumber(s.Warning.Threshold)
 		if len(s.Warning.ContactPoints) > 0 {

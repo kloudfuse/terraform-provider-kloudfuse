@@ -37,6 +37,10 @@ The current fixtures were generated from firebird
 annotation; parity_test.go takes it from the fixture, so that churn is
 harmless.
 
+Cases cover both streams: metrics (PromQL) and logs (FuseQL, with
+`stream: 'logs'`), whose datasource the stub resolves as a loki-type
+KfuseQLDatasource.
+
 A case is described in the provider's vocabulary (the `tf` object, which
 `parity_test.go` turns into a spec) and mapped to the form values a user
 would pick in `formValues`. After adding a case, run `go test ./internal/alerts/`.
