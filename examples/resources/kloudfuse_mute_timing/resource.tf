@@ -3,7 +3,7 @@ resource "kloudfuse_mute_timing" "weekends" {
   name = "weekends"
 
   interval {
-    weekdays = ["saturday:sunday"]
+    weekdays = ["saturday", "sunday"]
   }
 
   interval {

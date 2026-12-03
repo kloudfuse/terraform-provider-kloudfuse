@@ -49,7 +49,7 @@ func muteTimingConfig() string {
 resource "kloudfuse_mute_timing" "test" {
   name = "weekends"
   interval {
-    weekdays = ["saturday:sunday"]
+    weekdays = ["saturday", "sunday"]
   }
   interval {
     times {
@@ -536,6 +536,31 @@ resource "kloudfuse_mute_timing" "test" {
 	})
 }
 
+func TestMuteTiming_WeekdayValidation(t *testing.T) {
+	ums := newFakeUMS(t)
+	for _, c := range []struct{ days, want string }{
+		{`["saturday:sunday"]`, `Weekday range runs backwards`},
+		{`["funday"]`, `isn't a day of the week`},
+		{`["monday:tuesday:wednesday"]`, `use a day or start:end`},
+	} {
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{{
+				Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_mute_timing" "test" {
+  name = "x"
+  interval {
+    weekdays = ` + c.days + `
+  }
+}
+`,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(c.want),
+			}},
+		})
+	}
+}
+
 func TestMessageTemplate_Lifecycle(t *testing.T) {
 	ums := newFakeUMS(t)
 	cfg := func(name, body string) string {
@@ -600,7 +625,7 @@ func TestAccNotifications(t *testing.T) {
 resource "kloudfuse_mute_timing" "m" {
   name = "tf-acc-mute-` + suffix + `"
   interval {
-    weekdays = ["saturday:sunday"]
+    weekdays = ["saturday", "sunday"]
   }
 }
 

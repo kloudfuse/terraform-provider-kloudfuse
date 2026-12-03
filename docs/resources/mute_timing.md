@@ -18,7 +18,7 @@ resource "kloudfuse_mute_timing" "weekends" {
   name = "weekends"
 
   interval {
-    weekdays = ["saturday:sunday"]
+    weekdays = ["saturday", "sunday"]
   }
 
   interval {
@@ -56,7 +56,7 @@ Optional:
 - `location` (String) IANA time zone for the times, e.g. `America/Los_Angeles`. UTC if not set.
 - `months` (List of String) Months or ranges, by name or number, e.g. `january`, `1:3`.
 - `times` (Block List) Time-of-day ranges, `HH:MM` (end exclusive, `24:00` allowed). (see [below for nested schema](#nestedblock--interval--times))
-- `weekdays` (List of String) Days of the week or ranges, e.g. `monday`, `saturday:sunday`.
+- `weekdays` (List of String) Days of the week or ranges, e.g. `monday`, `monday:friday`. Weeks start on Sunday, so a weekend is `["saturday", "sunday"]`, not `saturday:sunday`.
 - `years` (List of String) Years or ranges, e.g. `2026`, `2026:2027`.
 
 <a id="nestedblock--interval--times"></a>

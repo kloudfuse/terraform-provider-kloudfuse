@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -56,6 +57,54 @@ type TimeRangeModel struct {
 	End   types.String `tfsdk:"end"`
 }
 
+// weekdayIndex orders weekdays as Alertmanager does: Sunday first.
+var weekdayIndex = map[string]int{
+	"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6,
+}
+
+// weekdayRanges checks weekday names and that a range doesn't run
+// backwards: Grafana rejects "saturday:sunday" with only "bad request
+// data".
+type weekdayRanges struct{}
+
+func (weekdayRanges) Description(context.Context) string {
+	return "weekday names or start:end ranges, Sunday first"
+}
+
+func (v weekdayRanges) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (weekdayRanges) ValidateList(ctx context.Context, req validator.ListRequest, resp *validator.ListResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	for i, el := range req.ConfigValue.Elements() {
+		s, ok := el.(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() {
+			continue
+		}
+		at := req.Path.AtListIndex(i)
+		parts := strings.Split(strings.ToLower(strings.TrimSpace(s.ValueString())), ":")
+		if len(parts) > 2 {
+			resp.Diagnostics.AddAttributeError(at, "Invalid weekday", fmt.Sprintf("%q: use a day or start:end.", s.ValueString()))
+			continue
+		}
+		var idx []int
+		for _, p := range parts {
+			n, known := weekdayIndex[p]
+			if !known {
+				resp.Diagnostics.AddAttributeError(at, "Invalid weekday", fmt.Sprintf("%q: %q isn't a day of the week.", s.ValueString(), p))
+				break
+			}
+			idx = append(idx, n)
+		}
+		if len(idx) == 2 && idx[0] > idx[1] {
+			resp.Diagnostics.AddAttributeError(at, "Weekday range runs backwards",
+				fmt.Sprintf("%q: weeks start on Sunday, so this range is empty. List the days instead, e.g. "+
+					"[\"saturday\", \"sunday\"].", s.ValueString()))
+		}
+	}
+}
+
 var hhmmRE = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$|^24:00$`)
 
 func (r *MuteTimingResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -91,7 +140,13 @@ func (r *MuteTimingResource) Schema(ctx context.Context, req resource.SchemaRequ
 					"interval, every field that is set must match. No intervals means it always applies.",
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
-						"weekdays": listOf("Days of the week or ranges, e.g. `monday`, `saturday:sunday`."),
+						"weekdays": schema.ListAttribute{
+							MarkdownDescription: "Days of the week or ranges, e.g. `monday`, `monday:friday`. Weeks " +
+								"start on Sunday, so a weekend is `[\"saturday\", \"sunday\"]`, not `saturday:sunday`.",
+							ElementType: types.StringType,
+							Optional:    true,
+							Validators:  []validator.List{weekdayRanges{}},
+						},
 						"days_of_month": listOf("Days of the month or ranges, e.g. `1`, `1:5`, `-1` for the last " +
 							"day."),
 						"months": listOf("Months or ranges, by name or number, e.g. `january`, `1:3`."),
