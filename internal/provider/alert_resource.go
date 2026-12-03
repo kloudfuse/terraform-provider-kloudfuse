@@ -370,11 +370,11 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				},
 			},
 			"warning": schema.SingleNestedBlock{
-				MarkdownDescription: "A warning tier: a second rule, `<title> [Warning]`, with a lower threshold. Threshold " +
-					"detection with operator `gt` or `lt` only.",
+				MarkdownDescription: "A warning tier: a second rule, `<title> [Warning]`, with a less severe threshold: lower " +
+					"than the alert's for `gt`, higher for `lt`. Threshold detection with operator `gt` or `lt` only.",
 				Attributes: map[string]schema.Attribute{
 					"threshold": schema.Float64Attribute{
-						MarkdownDescription: "The warning threshold. Required in the block.",
+						MarkdownDescription: "The warning threshold, less severe than the alert's: lower for `gt`, higher for `lt`. Required in the block.",
 						Optional:            true,
 					},
 					"recovery_threshold": schema.Float64Attribute{
@@ -767,6 +767,47 @@ func contains(list []string, s string) bool {
 	return false
 }
 
+// checkUIDsFree adds an error when a rule already uses one of the uids.
+func (r *AlertResource) checkUIDsFree(ctx context.Context, op string, diags *diag.Diagnostics, uids ...string) bool {
+	for _, u := range uids {
+		if u == "" {
+			continue
+		}
+		existing, err := r.getRule(ctx, u)
+		if err != nil {
+			diags.AddError("Failed to "+op+" alert", err.Error())
+			return false
+		}
+		if existing != nil {
+			diags.AddError("Alert rule uid already in use",
+				fmt.Sprintf("An alert rule with uid %q already exists (%q, in folder %q). Writing this alert would "+
+					"overwrite it. To manage an existing alert with Terraform, import it: terraform import <address> <uid>; "+
+					"otherwise pick another uid.", u, existing.Title, existing.FolderUID))
+			return false
+		}
+	}
+	return true
+}
+
+// checkGroupOwned adds an error when the alert's group, tf_<uid> in
+// folderUID, holds a rule other than owned.
+func (r *AlertResource) checkGroupOwned(ctx context.Context, op, folderUID, uid string, owned []string, diags *diag.Diagnostics) bool {
+	group := alerts.GroupName(uid)
+	g, err := r.client.GetRulerGroup(ctx, folderUID, group)
+	if err != nil {
+		diags.AddError("Failed to "+op+" alert", err.Error())
+		return false
+	}
+	if foreign := foreignRules(g, owned...); len(foreign) > 0 {
+		diags.AddError("Rule group already in use",
+			fmt.Sprintf("The rule group %q in folder %q already holds alert rules this alert doesn't own (%s), which "+
+				"writing it would delete. Terraform keeps each alert in a group of its own; pick another uid or folder, "+
+				"or move those rules.", group, folderUID, strings.Join(foreign, ", ")))
+		return false
+	}
+	return true
+}
+
 // deleteRule deletes a rule if it exists. (The AlertProxy answers a delete
 // of a missing rule with a 500, so existence is checked first.)
 func (r *AlertResource) deleteRule(ctx context.Context, uid string) error {
@@ -806,14 +847,6 @@ func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, 
 	// Pick the uid here when none is configured, as folders do.
 	if plan.UID.IsUnknown() || plan.UID.IsNull() {
 		plan.UID = types.StringValue(newFolderUID())
-	} else if existing, err := r.getRule(ctx, plan.UID.ValueString()); err != nil {
-		resp.Diagnostics.AddError("Failed to create alert", err.Error())
-		return
-	} else if existing != nil {
-		resp.Diagnostics.AddAttributeError(path.Root("uid"), "Alert already exists",
-			fmt.Sprintf("An alert rule with uid %q already exists. To manage it with Terraform, import it: "+
-				"terraform import <address> %s", plan.UID.ValueString(), plan.UID.ValueString()))
-		return
 	}
 	uid := plan.UID.ValueString()
 	plan.ID = plan.UID
@@ -826,17 +859,11 @@ func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	group := alerts.GroupName(uid)
-	g, err := r.client.GetRulerGroup(ctx, s.FolderUID, group)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to create alert", err.Error())
-		return
-	}
-	if foreign := foreignRules(g, uid, plan.WarningUID.ValueString()); len(foreign) > 0 {
-		resp.Diagnostics.AddError("Rule group already in use",
-			fmt.Sprintf("The rule group %q in folder %q already holds alert rules Terraform doesn't manage (%s). "+
-				"Terraform keeps each alert in a group of its own; pick another uid, or move those rules.",
-				group, s.FolderUID, strings.Join(foreign, ", ")))
+	// The group write would move or replace any rule already using one of
+	// these uids, wherever it is, and delete whatever else the group holds:
+	// a new alert owns none of them.
+	if !r.checkUIDsFree(ctx, "create", &resp.Diagnostics, uid, strVal(plan.WarningUID)) ||
+		!r.checkGroupOwned(ctx, "create", s.FolderUID, uid, nil, &resp.Diagnostics) {
 		return
 	}
 	s.Created = client.AlertCreatedStamp(time.Now())
@@ -941,6 +968,10 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	if rules.warning == nil && alerts.FindWarningChild(group.Rules, uid) != nil {
 		drift = append(drift, "a warning rule was added")
 	}
+	// The group's interval, even one evaluate_every can't name.
+	if want := alerts.IntervalSeconds(strVal(state.EvaluateEvery)); main.RuleGroup == alerts.GroupName(uid) && group.Interval != want {
+		drift = append(drift, fmt.Sprintf("rule group interval: want %ds, have %ds", want, group.Interval))
+	}
 	state.InSync = types.BoolValue(len(drift) == 0)
 	if len(drift) > 0 {
 		resp.Diagnostics.AddWarning("Alert changed outside Terraform",
@@ -1020,13 +1051,21 @@ func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		resp.Diagnostics.AddError("Failed to update alert", err.Error())
 		return
 	}
-	if err := r.writeGroup(ctx, s, rules); err != nil {
-		resp.Diagnostics.AddError("Failed to update alert", err.Error())
-		return
-	}
 	ours := []string{uid}
 	if w := strVal(state.WarningUID); w != "" {
 		ours = append(ours, w)
+	}
+	// The write replaces the destination group and moves any rule using a
+	// uid it names: only this alert's own rules may be there or use them.
+	if w := strVal(plan.WarningUID); w != "" && !contains(ours, w) && !r.checkUIDsFree(ctx, "update", &resp.Diagnostics, w) {
+		return
+	}
+	if !r.checkGroupOwned(ctx, "update", s.FolderUID, uid, ours, &resp.Diagnostics) {
+		return
+	}
+	if err := r.writeGroup(ctx, s, rules); err != nil {
+		resp.Diagnostics.AddError("Failed to update alert", err.Error())
+		return
 	}
 	// A folder move (or a group change made in the editor) leaves the old
 	// group behind when Grafana didn't move the rules with the write.

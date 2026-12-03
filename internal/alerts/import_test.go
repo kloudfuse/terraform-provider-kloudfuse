@@ -87,7 +87,8 @@ func TestStandIns_SameLength(t *testing.T) {
 		`m{job="$job"}`, `${metric}_total`, `rate(m[[[w]]])`, `# $x
 m`,
 	} {
-		sub, vars := standIns(q)
+		vars := standIns(q)
+		sub := render(q, vars)
 		if len(sub) != len(q) {
 			t.Errorf("%q: stand-in %q changed length", q, sub)
 		}
@@ -97,6 +98,30 @@ m`,
 		if strings.Contains(q, `"$job"`) && len(vars) != 0 {
 			t.Errorf("%q: a variable inside a string was replaced", q)
 		}
+	}
+}
+
+// A variable where the grammar wants a scalar reads as a number.
+func TestParsePromQL_ScalarVariables(t *testing.T) {
+	for _, q := range []string{
+		`topk($limit, requests_total)`,
+		`topk(${limit}, sum by (svc) (rate(m[$__rate_interval])))`,
+		`quantile_over_time($q, m[5m])`,
+		`histogram_quantile($q, sum by (le) (rate(h_bucket[5m])))`,
+		`topk($limit, $metric)`,
+		`m > $threshold`,
+		`label_replace(m, "dst", "$1", "src", "(.*)")`,
+	} {
+		if err := CheckPromQL(q); err != nil {
+			t.Errorf("%q: %v", q, err)
+		}
+	}
+	if CheckPromQL(`topk($limit, `) == nil {
+		t.Error("an incomplete query parsed")
+	}
+	// The change builder offsets the selector, not the scalar.
+	if got := BuildChangeExpr(`topk($limit, m)`, ChangeAbsolute, "1h"); got != `topk($limit, m) - topk($limit, m offset 1h)` {
+		t.Errorf("change of topk = %q", got)
 	}
 }
 
@@ -145,5 +170,81 @@ func TestValidate_Combinations(t *testing.T) {
 	ok := Spec{Stream: Metrics{Query: "m"}, Condition: Condition{Threshold: f(1)}}
 	if errs := ok.Validate(); len(errs) != 0 {
 		t.Errorf("valid spec: %v", errs)
+	}
+}
+
+func fixtureRule(t *testing.T, name string) Rule {
+	t.Helper()
+	for _, f := range loadFixtures(t) {
+		if f.Name == name {
+			var r Rule
+			if err := json.Unmarshal(f.Expected.Main, &r); err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}
+	}
+	t.Fatalf("no fixture %s", name)
+	return Rule{}
+}
+
+// Import refuses settings that don't write query A back as stored.
+func TestImport_RefusesQueriesItWouldRewrite(t *testing.T) {
+	// A seasonal forecast whose band (2, for gt) doesn't follow its operator.
+	r := fixtureRule(t, "forecast_seasonal_daily")
+	conds, _ := r.query("C").Model["conditions"].([]any)
+	entry, _ := conds[0].(map[string]any)
+	ev, _ := entry["evaluator"].(map[string]any)
+	ev["type"] = OpLT
+	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+		t.Errorf("band against operator: %v", err)
+	}
+	// Evaluate-as-zero marked, but query A has no default_zero().
+	r = fixtureRule(t, "threshold_basic")
+	r.NoDataState, r.Annotations["defaultZero"] = "OK", "true"
+	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+		t.Errorf("defaultZero without wrapper: %v", err)
+	}
+	// The untouched rules import.
+	for _, name := range []string{"forecast_seasonal_daily", "threshold_basic", "threshold_evaluate_as_zero"} {
+		if _, err := FromRules(fixtureRule(t, name), nil, 60, nil); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Every threshold JSNumber writes into an anomaly's math reads back.
+func TestImport_AnomalyThresholdNotation(t *testing.T) {
+	for _, v := range []float64{20, 0.5, 1e-7, -2.5e-8, 1e21, 1.5e+22, 123456789} {
+		s := Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Metrics{Query: "m"},
+			Detection: Detection{Type: TypeAnomaly, Algorithm: AnomalyAgile}, Condition: Condition{Threshold: &v}}
+		main, _, err := BuildRules(s, Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := FromRules(main, nil, 60, nil)
+		if err != nil {
+			t.Errorf("%v: %v", v, err)
+			continue
+		}
+		if got.Condition.Threshold == nil || *got.Condition.Threshold != v {
+			t.Errorf("%v read back as %v", v, got.Condition.Threshold)
+		}
+	}
+}
+
+func TestValidate_WarningContactPoints(t *testing.T) {
+	f := 1.0
+	for cp, want := range map[string]string{"team": "is also a custom label", "kfuse_policy": "reserved", "kfuse_policy_group": "reserved"} {
+		s := Spec{Stream: Metrics{Query: "m"}, Condition: Condition{Threshold: &f}, Labels: map[string]string{"team": "sre"},
+			Warning: &Warning{Threshold: 1, ContactPoints: []string{cp}}}
+		var all []string
+		for _, e := range s.Validate() {
+			all = append(all, e.Error())
+		}
+		joined := strings.Join(all, "\n")
+		if !strings.Contains(joined, `warning.contact_points: "`+cp+`"`) || !strings.Contains(joined, want) {
+			t.Errorf("%s: %q", cp, all)
+		}
 	}
 }

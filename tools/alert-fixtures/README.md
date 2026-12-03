@@ -25,7 +25,9 @@ Requirements: a firebird checkout with its dependencies installed
 (`pnpm install`) and Node 22 (`/opt/homebrew/opt/node@22/bin` is put on the
 `PATH` when present). `run.sh` copies the generator to
 `src/screens/AlertCreate/tfParity.fixtures.test.tsx` in the checkout, runs
-`npx vitest run` on it, and removes it again, so nothing is left in firebird.
+`npx vitest run` on it into a temporary directory, and removes it again, so
+nothing is left in firebird. The fixture set is replaced only after vitest
+succeeds, so a removed or renamed case leaves no stale file behind.
 It records the firebird commit in
 `internal/alerts/testdata/firebird/FIREBIRD_COMMIT`.
 

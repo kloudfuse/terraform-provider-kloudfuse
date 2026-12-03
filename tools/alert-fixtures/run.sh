@@ -19,11 +19,17 @@ if [ -d /opt/homebrew/opt/node@22/bin ]; then
 fi
 node --version | grep -q '^v22\.' || { echo "node 22 is required (found $(node --version))" >&2; exit 1; }
 
+# Generated into a temporary directory; the fixture set is replaced only
+# after vitest succeeds, so a renamed or removed case leaves no stale file.
 # The generator lives in firebird only for the run.
+tmp="$(mktemp -d)"
+trap 'rm -f "$target"; rm -rf "$tmp"' EXIT
 cp "$here/tfParity.fixtures.test.tsx" "$target"
-trap 'rm -f "$target"' EXIT
-
-(cd "$firebird" && TF_ALERT_FIXTURES_OUT="$out" npx vitest run src/screens/AlertCreate/tfParity.fixtures.test.tsx)
+(cd "$firebird" && TF_ALERT_FIXTURES_OUT="$tmp" npx vitest run src/screens/AlertCreate/tfParity.fixtures.test.tsx)
+ls "$tmp"/*.json >/dev/null 2>&1 || { echo "vitest wrote no fixtures" >&2; exit 1; }
+mkdir -p "$out"
+rm -f "$out"/*.json
+mv "$tmp"/*.json "$out"/
 
 commit="$(git -C "$firebird" rev-parse HEAD)"
 dirty=""

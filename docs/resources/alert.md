@@ -124,7 +124,7 @@ resource "kloudfuse_alert" "disk" {
 - `runbook_url` (String) Link to the runbook.
 - `summary` (String) One-line summary shown first on the alert and in notifications.
 - `uid` (String) The alert rule's uid. Generated if not set; changing it creates a new alert.
-- `warning` (Block, Optional) A warning tier: a second rule, `<title> [Warning]`, with a lower threshold. Threshold detection with operator `gt` or `lt` only. (see [below for nested schema](#nestedblock--warning))
+- `warning` (Block, Optional) A warning tier: a second rule, `<title> [Warning]`, with a less severe threshold: lower than the alert's for `gt`, higher for `lt`. Threshold detection with operator `gt` or `lt` only. (see [below for nested schema](#nestedblock--warning))
 - `window` (String) How far back each evaluation looks (the editor's "Over the last"): `1m`, `5m`, `10m`, `15m`, `30m`, `1h`.
 
 ### Read-Only
@@ -200,7 +200,7 @@ Optional:
 
 - `contact_points` (Set of String) Contact points for the warning; the alert's own when not set.
 - `recovery_threshold` (Number) The warning's recovery threshold.
-- `threshold` (Number) The warning threshold. Required in the block.
+- `threshold` (Number) The warning threshold, less severe than the alert's: lower for `gt`, higher for `lt`. Required in the block.
 
 ## Import
 

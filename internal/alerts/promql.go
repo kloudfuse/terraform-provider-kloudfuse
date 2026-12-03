@@ -72,13 +72,26 @@ var numericSystemVariables = map[string]bool{
 
 type span struct{ start, end int }
 
-// standIns returns text with each template variable outside strings and
-// comments replaced by a same-length stand-in, and the variables' spans. A
-// variable in a range, subquery step or offset stands in as a duration; a
-// numeric system variable as a number; anything else as an identifier.
-func standIns(text string) (string, []span) {
-	out := []byte(text)
-	var vars []span
+// Stand-in kinds.
+const (
+	standDuration = iota
+	standNumber
+	standIdentifier
+)
+
+// variable is a template variable's span and the stand-in it gets.
+type variable struct {
+	span
+	kind int
+}
+
+// standIns finds each template variable outside strings and comments and
+// picks its stand-in: a duration in a range, subquery step or offset; a
+// number for a numeric system variable; an identifier otherwise (parse
+// retries one as a number where the grammar wants a scalar, as in
+// topk($limit, m)).
+func standIns(text string) []variable {
+	var vars []variable
 	for i := 0; i < len(text); {
 		switch text[i] {
 		case '"', '\'', '`':
@@ -95,21 +108,75 @@ func standIns(text string) (string, []span) {
 			i++
 			continue
 		}
-		n := end - i
-		var stand string
+		kind := standIdentifier
 		switch {
-		case durationContext(text, i) && n >= 2:
-			stand = strings.Repeat("0", n-2) + "1s"
+		case durationContext(text, i) && end-i >= 2:
+			kind = standDuration
 		case numericSystemVariables[name]:
+			kind = standNumber
+		}
+		vars = append(vars, variable{span{i, end}, kind})
+		i = end
+	}
+	return vars
+}
+
+// render replaces each variable by a same-length stand-in of its kind.
+func render(text string, vars []variable) string {
+	out := []byte(text)
+	for _, v := range vars {
+		n := v.end - v.start
+		var stand string
+		switch v.kind {
+		case standDuration:
+			stand = strings.Repeat("0", n-2) + "1s"
+		case standNumber:
 			stand = strings.Repeat("0", n-1) + "1"
 		default:
 			stand = "v" + strings.Repeat("_", n-1)
 		}
-		copy(out[i:end], stand)
-		vars = append(vars, span{i, end})
-		i = end
+		copy(out[v.start:v.end], stand)
 	}
-	return string(out), vars
+	return string(out)
+}
+
+// parseStandIns parses text with its variables stood in. When the parse
+// fails, an identifier stand-in is retried as a number, keeping each flip
+// that parses or moves the error further on, so a variable in a scalar
+// position (topk($limit, m), m * $factor) reads as a number.
+func parseStandIns(text string) (parser.Expr, string, []variable, error) {
+	vars := standIns(text)
+	sub := render(text, vars)
+	ast, err := promParser.ParseExpr(sub)
+	if err == nil {
+		return ast, sub, vars, nil
+	}
+	errPos := parseErrorPos(err)
+	for i := range vars {
+		if vars[i].kind != standIdentifier {
+			continue
+		}
+		vars[i].kind = standNumber
+		trySub := render(text, vars)
+		tryAST, tryErr := promParser.ParseExpr(trySub)
+		if tryErr == nil {
+			return tryAST, trySub, vars, nil
+		}
+		if p := parseErrorPos(tryErr); p > errPos {
+			errPos = p
+			continue
+		}
+		vars[i].kind = standIdentifier
+	}
+	return nil, "", nil, err
+}
+
+func parseErrorPos(err error) int {
+	var errs parser.ParseErrors
+	if errors.As(err, &errs) && len(errs) > 0 {
+		return int(errs[0].PositionRange.Start)
+	}
+	return -1
 }
 
 func skipString(text string, i int) int {
@@ -209,12 +276,14 @@ type promQuery struct {
 // parsePromQL parses text as firebird does in its Grafana-variables mode.
 // The error is the parser's message without its position prefix.
 func parsePromQL(text string) (*promQuery, error) {
-	sub, vars := standIns(text)
-	ast, err := promParser.ParseExpr(sub)
+	ast, sub, vars, err := parseStandIns(text)
 	if err != nil {
 		return nil, parseMessage(err)
 	}
-	q := &promQuery{text: text, ast: ast, vars: vars}
+	q := &promQuery{text: text, ast: ast}
+	for _, v := range vars {
+		q.vars = append(q.vars, v.span)
+	}
 	l := parser.Lex(sub)
 	for {
 		var it parser.Item

@@ -512,7 +512,7 @@ func TestAlert_Refusals(t *testing.T) {
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{Config: alertConfig(ums.URL(), body("taken")), ExpectError: regexp.MustCompile(`(?s)Rule group already in use.*"Hand made"`)},
-			{Config: alertConfig(ums.URL(), body("exists")), ExpectError: regexp.MustCompile(`Alert already exists`)},
+			{Config: alertConfig(ums.URL(), body("exists")), ExpectError: regexp.MustCompile(`Alert rule uid already in use`)},
 			{
 				Config: alertConfig(ums.URL(), body("future")), ResourceName: alertAddr, ImportState: true, ImportStateId: "future",
 				ExpectError: regexp.MustCompile(`(?s)kfuseAlertVersion "3.0.0".*newer\s+Kloudfuse\s+release`),
@@ -703,6 +703,117 @@ func TestAlert_ImportUIRule(t *testing.T) {
 				},
 			},
 			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// Create and update never write over rules the alert doesn't own: a rule
+// already using the warning uid, or rules already in the destination group.
+func TestAlert_RefusesForeignRules(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	ums.addFolder("f2", "Team B")
+	ums.addForeignRule("Team_A_1m", "gen-w", "Unrelated", map[string]any{})
+	ums.addForeignRule("tf_own", "own-w", "Squatter", map[string]any{})
+	cfg := func(uid, folder, extra string) string {
+		return alertConfig(ums.URL(), `
+  uid    = "`+uid+`"
+  title  = "T"
+  folder = "`+folder+`"
+  metrics { query = "up" }
+  condition { threshold = 1 }
+`+extra)
+	}
+	warning := `  warning { threshold = 0.5 }`
+	untouched := func(*terraform.State) error {
+		for _, u := range []string{"gen-w", "own-w"} {
+			if r := ums.alertRule(u); r == nil || r["ruleGroup"] == "tf_gen" || r["ruleGroup"] == "tf_mv" {
+				return fmt.Errorf("foreign rule %s overwritten: %v", u, r)
+			}
+		}
+		return nil
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// The generated warning uid is someone else's rule.
+			{Config: cfg("gen", "f1", warning), ExpectError: regexp.MustCompile(`(?s)uid "gen-w" already exists.*"Unrelated"`)},
+			// A rule already in the target group is foreign, whatever its uid.
+			{Config: cfg("own", "f1", warning), ExpectError: regexp.MustCompile(`Alert rule uid already in use|Rule group already in use`)},
+			{
+				Config: cfg("mv", "f1", ""),
+				Check:  untouched,
+			},
+			{
+				// Adding a warning whose uid another rule already uses.
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						n.rules = append(n.rules, client.AlertRule{"uid": "mv-w", "title": "Taken", "folderUID": "f2", "ruleGroup": "other",
+							"condition": "C", "data": []any{}, "labels": map[string]any{}, "annotations": map[string]any{}})
+						n.alerts().intervals[alertGroupKey{"f2", "other"}] = 60
+					})
+				},
+				Config:      cfg("mv", "f1", warning),
+				ExpectError: regexp.MustCompile(`(?s)uid "mv-w" already exists.*"Taken"`),
+			},
+			{
+				// A folder move into a folder whose tf_mv holds a foreign rule.
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						n.rules = append(n.rules, client.AlertRule{"uid": "elsewhere-w", "title": "Hand made", "folderUID": "f2", "ruleGroup": "tf_mv",
+							"condition": "C", "data": []any{}, "labels": map[string]any{}, "annotations": map[string]any{}})
+						n.alerts().intervals[alertGroupKey{"f2", "tf_mv"}] = 60
+					})
+				},
+				Config:      cfg("mv", "f2", ""),
+				ExpectError: regexp.MustCompile(`(?s)Rule group already in use.*"Hand made"`),
+			},
+			{
+				Config: cfg("mv", "f1", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(untouched, func(*terraform.State) error {
+					if r := ums.alertRule("mv-w"); r == nil || r.Title() != "Taken" || r["ruleGroup"] != "other" {
+						return fmt.Errorf("mv-w = %v", r)
+					}
+					if got := ums.rulesInGroup("f2", "tf_mv"); len(got) != 1 || got[0] != "elsewhere-w" {
+						return fmt.Errorf("f2/tf_mv = %v", got)
+					}
+					return nil
+				}),
+			},
+		},
+	})
+}
+
+// A group interval changed outside Terraform drifts, even one evaluate_every can't name.
+func TestAlert_GroupIntervalDrift(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	cfg := alertConfig(ums.URL(), `
+  uid    = "iv"
+  title  = "T"
+  folder = "f1"
+  metrics { query = "up" }
+  condition { threshold = 1 }
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) { n.alerts().intervals[alertGroupKey{"f1", "tf_iv"}] = 120 })
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					expectChange("in_sync", false, true),
+				}},
+				Check: func(*terraform.State) error {
+					if secs, _ := ums.groupInterval("f1", "iv"); secs != 60 {
+						return fmt.Errorf("interval = %d", secs)
+					}
+					return nil
+				},
+			},
 		},
 	})
 }

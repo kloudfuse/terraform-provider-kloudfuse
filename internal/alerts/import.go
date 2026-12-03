@@ -23,7 +23,10 @@ func CheckVersion(r Rule) error {
 	return nil
 }
 
-var anomalyMathRE = regexp.MustCompile(`^\s*\$B\s*/\s*\$C\s*\*\s*100\s*>\s*(-?\d+(?:\.\d+)?)\s*$`)
+// anomalyMathRE reads the threshold of query D. The number is any finite
+// JavaScript number literal, so every value JSNumber writes (1e-7, 1e+21)
+// reads back.
+var anomalyMathRE = regexp.MustCompile(`^\s*\$B\s*/\s*\$C\s*\*\s*100\s*>\s*(-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$`)
 
 func (r Rule) query(ref string) *Query {
 	for i := range r.Data {
@@ -274,6 +277,14 @@ func FromRules(main Rule, warning *Rule, intervalSecs int64, userTrueLabels map[
 			problems = append(problems, "warning: the rule has a warning threshold but its warning rule wasn't found")
 		}
 	}
+	// Only a query this spec writes again is read: anything else (a seasonal
+	// band that doesn't follow the operator, a defaultZero marker without its
+	// wrapper) would be silently rewritten by the first apply.
+	if len(problems) == 0 {
+		if rebuilt, err := s.Stream.Expr(ptr(s.withDefaults()), step); err != nil || rebuilt != expr {
+			problems = append(problems, fmt.Sprintf("query A %q isn't what the editor writes for the settings read from it (that would be %q)", expr, rebuilt))
+		}
+	}
 	if len(problems) > 0 {
 		return s, fmt.Errorf("alert rule %q can't be read as a Terraform alert: %s", main.UID, strings.Join(problems, "; "))
 	}
@@ -289,3 +300,5 @@ func FindWarningChild(rules []Rule, uid string) *Rule {
 	}
 	return nil
 }
+
+func ptr[T any](v T) *T { return &v }

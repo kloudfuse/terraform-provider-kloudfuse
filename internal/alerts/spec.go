@@ -223,6 +223,17 @@ func (s Spec) Validate() []error {
 	if s.Warning != nil && (d.Type != TypeThreshold || (c.Operator != OpGT && c.Operator != OpLT)) {
 		add("warning: a warning tier is only available for threshold detection with operator \"gt\" or \"lt\"")
 	}
+	if s.Warning != nil {
+		// Each becomes the label <name>="true" on the warning rule.
+		for _, cp := range s.Warning.ContactPoints {
+			if _, ok := s.Labels[cp]; ok {
+				add("warning.contact_points: %q is also a custom label; a contact point is selected by the label %s=\"true\", which would overwrite it", cp, cp)
+			}
+			if cp == "kfuse_policy" || cp == "kfuse_policy_group" {
+				add("warning.contact_points: %q is reserved for Kloudfuse's notification policies", cp)
+			}
+		}
+	}
 	switch d.Type {
 	case TypeForecast:
 		switch d.Algorithm {
