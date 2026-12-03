@@ -347,7 +347,7 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Attributes: map[string]schema.Attribute{
 					"reducer": schema.StringAttribute{
 						MarkdownDescription: "How each series' points reduce to one value: `last`, `mean`, `median`, " +
-							"`min`, `max`, `sum` or `count`. Not used by anomaly detection.",
+							"`min`, `max`, `sum` or `count`. Not used by anomaly detection, which allows only the default.",
 						Optional: true, Computed: true,
 						Default:    stringdefault.StaticString("last"),
 						Validators: []validator.String{oneOf(alerts.Reducers)},
@@ -628,7 +628,10 @@ func (r *AlertResource) ValidateConfig(ctx context.Context, req resource.Validat
 		resp.Diagnostics.AddAttributeError(path.Root("anomaly").AtName("algorithm"), "Missing anomaly algorithm",
 			"Set algorithm to \"basic\", \"agile\", \"robust\" or \"agile-robust\".")
 	}
-	if m.Anomaly != nil && m.Condition != nil && !m.Condition.Reducer.IsNull() && !m.Condition.Reducer.IsUnknown() {
+	// The default, "last", is allowed: state holds it for every alert, so
+	// `terraform plan -generate-config-out` writes it for anomaly alerts too.
+	if m.Anomaly != nil && m.Condition != nil && !m.Condition.Reducer.IsNull() && !m.Condition.Reducer.IsUnknown() &&
+		m.Condition.Reducer.ValueString() != "last" {
 		resp.Diagnostics.AddAttributeError(path.Root("condition").AtName("reducer"), "Reducer not used by anomaly detection",
 			"Anomaly detection counts anomalous points (a sum over a count); remove condition.reducer.")
 	}
