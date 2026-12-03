@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -398,10 +399,13 @@ resource "kloudfuse_contact_point" "test" {
 						})
 					})
 					seedRule(ums, "late", "Locked meanwhile", map[string]any{"oncall": "true"}, map[string]any{})
+					seedRule(ums, "racing", "Locked during the write", map[string]any{"oncall": "true"}, map[string]any{})
 					ums.mu.Lock()
 					ums.failMarkerGet = client.ManagedTypeAlertRule + "/direct"
-					// Unmanaged at the up-front read, locked by the time it's written.
+					// Unmanaged at the up-front read, locked by the re-read.
 					ums.markAfterGets = map[string]int{client.ManagedTypeAlertRule + "/late": 2}
+					// Unmanaged at both reads, locked as its header-less PUT arrives.
+					ums.lockOnHeaderlessPut = "racing"
 					ums.mu.Unlock()
 					return nil
 				},
@@ -420,12 +424,71 @@ resource "kloudfuse_contact_point" "test" {
 					if _, written := headers["direct"]; written {
 						return fmt.Errorf("simplified-routing rule was written")
 					}
+					// The racing rule: refused header-less (lock 409), then
+					// written as Terraform.
+					var puts []string
+					ums.withNotif(func(n *fakeNotifications) { puts = n.rulePutHeaders })
+					var racing []string
+					for _, p := range puts {
+						if strings.HasPrefix(p, "racing=") {
+							racing = append(racing, p)
+						}
+					}
+					if len(racing) != 2 || racing[0] != "racing=" || racing[1] != "racing=terraform" {
+						return fmt.Errorf("racing rule PUTs = %v, want a header-less one then a Terraform one", racing)
+					}
+					if ums.rule("racing").Labels()["pager"] != "true" {
+						return fmt.Errorf("racing rule not relabelled")
+					}
 					return nil
 				},
 			},
 			{
 				PreConfig: func() { ums.withNotif(func(n *fakeNotifications) { n.rules = nil }) },
 				Config:    providerConfig(ums.URL()),
+			},
+		},
+	})
+}
+
+// Any other 409 on a UI rule's relabel is returned, never retried as a
+// Terraform write (that would claim the rule).
+func TestContactPoint_RenamePlainConflictNotRetried(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration { type = "email" }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("oncall"),
+				Check: func(*terraform.State) error {
+					seedRule(ums, "ui", "UI rule", map[string]any{"oncall": "true"}, map[string]any{})
+					ums.mu.Lock()
+					ums.conflictOnRulePut = "ui"
+					ums.mu.Unlock()
+					return nil
+				},
+			},
+			{Config: cfg("pager"), ExpectError: regexp.MustCompile(`updated\s+concurrently`)},
+			{
+				PreConfig: func() {
+					var puts []string
+					ums.withNotif(func(n *fakeNotifications) { puts = n.rulePutHeaders })
+					for _, p := range puts {
+						if p == "ui=terraform" {
+							t.Errorf("UI rule retried as Terraform after a plain 409: %v", puts)
+						}
+					}
+					ums.withNotif(func(n *fakeNotifications) { n.rules = nil })
+				},
+				Config: providerConfig(ums.URL()),
 			},
 		},
 	})

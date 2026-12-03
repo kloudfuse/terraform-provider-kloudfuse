@@ -56,6 +56,8 @@ type fakeNotifications struct {
 	onMuteDeleteRefused func(n *fakeNotifications)
 	// loseTemplatePutResponse applies the next template PUT, then answers 502.
 	loseTemplatePutResponse bool
+	// rulePutHeaders records every alert-rule PUT in order, "uid=<header>".
+	rulePutHeaders []string
 	// rulePutManagedBy records, per rule uid, the X-Kloudfuse-Managed-By
 	// header of the last PUT ("" when absent).
 	rulePutManagedBy map[string]string
@@ -114,6 +116,20 @@ func (f *fakeUMS) serveProvisioning(w http.ResponseWriter, r *http.Request, seg 
 	n := f.notif()
 	if r.Method != http.MethodGet && seg[0] != "policies" && r.Header.Get("X-Disable-Provenance") != "true" {
 		n.writesWithoutDisableProvenance++
+	}
+	if seg[0] == "alert-rules" && len(seg) == 2 && r.Method == http.MethodPut {
+		n.rulePutHeaders = append(n.rulePutHeaders, seg[1]+"="+r.Header.Get(client.HeaderManagedBy))
+		if seg[1] == f.conflictOnRulePut {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": "rule was updated concurrently"})
+			return
+		}
+		if seg[1] == f.lockOnHeaderlessPut && r.Header.Get(client.HeaderManagedBy) != "terraform" {
+			if f.markers == nil {
+				f.markers = map[string]bool{}
+			}
+			f.markers[client.ManagedTypeAlertRule+"/"+seg[1]] = true
+			f.lockOnHeaderlessPut = ""
+		}
 	}
 	// Like user-mgmt-service#401: a header-less write to a locked rule is refused.
 	if seg[0] == "alert-rules" && len(seg) == 2 && r.Method == http.MethodPut &&
