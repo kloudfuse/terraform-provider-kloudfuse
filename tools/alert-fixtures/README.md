@@ -1,0 +1,40 @@
+# kloudfuse_alert parity fixtures
+
+`internal/alerts/testdata/firebird/*.json` are the source of truth for
+`kloudfuse_alert`: firebird (the Kloudfuse UI) wrote them, and
+`internal/alerts/parity_test.go` checks that the provider builds the same
+rules. When the Go output differs from a fixture, the Go code is wrong.
+
+`tfParity.fixtures.test.tsx` is the generator. It is a vitest file that only
+runs inside a firebird checkout: for each case it drives the alert editor's
+real submit (`AlertCreateForm`, with only the form component stubbed) and
+firebird's `buildWarningPayload`, and writes what firebird would send. It
+also writes `change_exprs.json` from `buildChangeExpr` and
+`changeExprRejection`.
+
+Neither `go test` nor CI runs it. Regenerate the fixtures when firebird
+changes how it writes alerts, or to add a case:
+
+```sh
+make alert-fixtures FIREBIRD=../firebird
+# or
+tools/alert-fixtures/run.sh ../firebird
+```
+
+Requirements: a firebird checkout with its dependencies installed
+(`pnpm install`) and Node 22 (`/opt/homebrew/opt/node@22/bin` is put on the
+`PATH` when present). `run.sh` copies the generator to
+`src/screens/AlertCreate/tfParity.fixtures.test.tsx` in the checkout, runs
+`npx vitest run` on it, and removes it again, so nothing is left in firebird.
+It records the firebird commit in
+`internal/alerts/testdata/firebird/FIREBIRD_COMMIT`.
+
+The current fixtures were generated from firebird
+`8db76947f2e82e4a2383999045767f9856437ced` (branch
+`terraform-managed-lock-notifications`). Each run stamps a new `created`
+annotation; parity_test.go takes it from the fixture, so that churn is
+harmless.
+
+A case is described in the provider's vocabulary (the `tf` object, which
+`parity_test.go` turns into a spec) and mapped to the form values a user
+would pick in `formValues`. After adding a case, run `go test ./internal/alerts/`.

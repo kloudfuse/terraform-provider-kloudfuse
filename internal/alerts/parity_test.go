@@ -14,7 +14,9 @@ import (
 // alert editor's real submit (AlertCreateForm with the form stubbed to hand
 // over these values), buildAlertProvisionPayload, buildWarningPayload and
 // buildChangeExpr. They are the source of truth: when the Go output differs,
-// the Go code is wrong.
+// the Go code is wrong. The generator is tools/alert-fixtures (make
+// alert-fixtures FIREBIRD=<checkout>; see its README); testdata/firebird/
+// FIREBIRD_COMMIT names the firebird commit they came from.
 
 type fixtureTF struct {
 	Title     string            `json:"title"`

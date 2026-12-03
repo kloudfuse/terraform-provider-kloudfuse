@@ -18,7 +18,13 @@ fmt:
 test:
 	go test -v -cover -timeout=120s -parallel=10 ./...
 
+# Regenerates the kloudfuse_alert parity fixtures from a firebird checkout
+# (tools/alert-fixtures/README.md). Not part of test or CI.
+FIREBIRD ?= ../firebird
+alert-fixtures:
+	tools/alert-fixtures/run.sh $(FIREBIRD)
+
 testacc:
 	TF_ACC=1 go test -v -cover -timeout 120m ./...
 
-.PHONY: fmt lint test testacc build install generate
+.PHONY: fmt lint test testacc build install generate alert-fixtures

@@ -53,10 +53,10 @@ func checkAlert(ums *fakeUMS, uid string, fn func(main, warning client.AlertRule
 	}
 }
 
-// expectChange checks that the plan changes a top-level attribute from
-// before to after.
-func expectChange(addr, attr string, before, after any) plancheck.PlanCheck {
-	return attrChange{addr, attr, before, after}
+// expectChange checks that the plan changes a top-level attribute of
+// kloudfuse_alert.test from before to after.
+func expectChange(attr string, before, after any) plancheck.PlanCheck {
+	return attrChange{alertAddr, attr, before, after}
 }
 
 type attrChange struct {
@@ -399,7 +399,7 @@ func TestAlert_DriftOnUIEdit(t *testing.T) {
 				Config: cfg,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionUpdate),
-					expectChange(alertAddr, "title", "Renamed in UI", "Drift"),
+					expectChange("title", "Renamed in UI", "Drift"),
 				}},
 				Check: checkAlert(ums, "drift", func(main, _ client.AlertRule) error {
 					if main.Title() != "Drift" || main.Labels()["slack"] != nil || main.Labels()["team"] != nil ||
@@ -423,7 +423,7 @@ func TestAlert_DriftOnUIEdit(t *testing.T) {
 				Config: cfg,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionUpdate),
-					expectChange(alertAddr, "in_sync", false, true),
+					expectChange("in_sync", false, true),
 				}},
 				Check: checkAlert(ums, "drift", func(main, _ client.AlertRule) error {
 					if ruleExpr(main) != "up" {
@@ -444,7 +444,7 @@ func TestAlert_DriftOnUIEdit(t *testing.T) {
 				},
 				Config: cfg,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					expectChange(alertAddr, "in_sync", false, true),
+					expectChange("in_sync", false, true),
 				}},
 				Check: func(*terraform.State) error {
 					if got := ums.rulesInGroup("f1", "tf_drift"); len(got) != 1 {
@@ -461,7 +461,7 @@ func TestAlert_DriftOnUIEdit(t *testing.T) {
 				PreConfig: func() { ums.detachMarker(client.ManagedTypeAlertRuleGroup, "f1:tf_drift") },
 				Config:    cfg,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					expectChange(alertAddr, "managed", false, true),
+					expectChange("managed", false, true),
 				}},
 				Check: func(*terraform.State) error {
 					if !ums.isMarked(client.ManagedTypeAlertRuleGroup, "f1:tf_drift") {
@@ -475,7 +475,7 @@ func TestAlert_DriftOnUIEdit(t *testing.T) {
 				PreConfig: func() { ums.detachMarker(client.ManagedTypeAlertRule, "drift") },
 				Config:    cfg,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					expectChange(alertAddr, "managed", false, true),
+					expectChange("managed", false, true),
 				}},
 			},
 			{
