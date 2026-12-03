@@ -135,3 +135,31 @@ resource "kloudfuse_alert" "checkout_latency" {
   evaluate_every = "5m"
   contact_points = [kloudfuse_contact_point.oncall.name]
 }
+
+# An events alert: Kubernetes back-offs per host, from the events stream.
+resource "kloudfuse_alert" "backoffs" {
+  title  = "Pods backing off"
+  folder = kloudfuse_folder.sre.uid
+
+  events {
+    filter {
+      attribute = "source"
+      operator  = "="
+      values    = ["kubernetes"]
+    }
+    filter {
+      operator = "search"
+      values   = ["BackOff"]
+    }
+    group_by = ["host"]
+  }
+
+  condition {
+    operator  = "gt"
+    threshold = 20
+  }
+
+  window         = "15m"
+  evaluate_every = "5m"
+  contact_points = [kloudfuse_contact_point.oncall.name]
+}

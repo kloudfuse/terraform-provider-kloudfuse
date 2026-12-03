@@ -111,7 +111,7 @@ func FromRules(main Rule, warning *Rule, o ReadOptions) (Spec, error) {
 	}
 	ruleType := ann["ruleType"]
 	if StreamFor(ruleType) == nil {
-		return Spec{}, fmt.Errorf("alert rule %q is a %q alert; this provider version manages metrics, logs and APM alerts only", main.UID, ruleType)
+		return Spec{}, fmt.Errorf("alert rule %q is a %q alert; this provider version manages metrics, logs, APM and events alerts only", main.UID, ruleType)
 	}
 	alertType := ann["alertType"]
 	if !contains([]string{TypeThreshold, TypeChange, TypeOutliers, TypeForecast, TypeAnomaly}, alertType) {
@@ -161,6 +161,13 @@ func FromRules(main Rule, warning *Rule, o ReadOptions) (Spec, error) {
 			return Spec{}, fmt.Errorf("alert rule %q can't be managed: %w", main.UID, err)
 		}
 		problems = append(problems, p...)
+	case "events":
+		if alertType != TypeThreshold {
+			return Spec{}, fmt.Errorf("alert rule %q is an events %s alert; events alerts offer threshold detection only", main.UID, alertType)
+		}
+		if err := readEvents(&s, ann, expr); err != nil {
+			return Spec{}, fmt.Errorf("alert rule %q can't be managed: %w", main.UID, err)
+		}
 	case "apm":
 		if alertType != TypeThreshold && alertType != TypeAnomaly {
 			return Spec{}, fmt.Errorf("alert rule %q is an APM %s alert; APM alerts offer threshold and anomaly detection", main.UID, alertType)

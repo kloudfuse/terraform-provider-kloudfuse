@@ -69,6 +69,13 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 
 // sameStream compares streams, an empty map equal to none.
 func sameStream(a, b Stream) bool {
+	// Events filters read back merged as the builder stores them: compare
+	// what they write.
+	if ea, ok := a.(Events); ok {
+		if eb, ok := b.(Events); ok {
+			return reflect.DeepEqual(ea.ExtraAnnotations(nil), eb.ExtraAnnotations(nil))
+		}
+	}
 	norm := func(s Stream) Stream {
 		if x, ok := s.(APM); ok {
 			if len(x.Filters) == 0 {
@@ -100,7 +107,7 @@ func TestImport_Refusals(t *testing.T) {
 	}
 	r = base()
 	r.Annotations["ruleType"] = "traces"
-	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs and APM alerts only") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs, APM and events alerts only") {
 		t.Errorf("traces: %v", err)
 	}
 	// LogQL logs rules, by their extraData or legacy's logQL annotation.

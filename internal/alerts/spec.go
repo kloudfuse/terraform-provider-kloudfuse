@@ -33,6 +33,9 @@ type Spec struct {
 	IsPaused      bool
 	// Created is the created annotation: set on create, kept on update.
 	Created string
+	// QueryTimestamp is the time a GraphQL stream bakes into query A (the
+	// query services replace it with the evaluation's own).
+	QueryTimestamp string
 }
 
 // Detection is the detection method and its settings; Type threshold has none.

@@ -695,7 +695,7 @@ func TestAlert_Refusals(t *testing.T) {
 			},
 			{
 				Config: alertConfig(ums.URL(), body("traces")), ResourceName: alertAddr, ImportState: true, ImportStateId: "traces",
-				ExpectError: regexp.MustCompile(`metrics,\s+logs\s+and\s+APM\s+alerts\s+only`),
+				ExpectError: regexp.MustCompile(`metrics,\s+logs,\s+APM\s+and\s+events\s+alerts\s+only`),
 			},
 		},
 	})

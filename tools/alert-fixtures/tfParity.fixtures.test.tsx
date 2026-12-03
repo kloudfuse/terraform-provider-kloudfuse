@@ -20,6 +20,7 @@ import { activateQueryParsers } from '@/test/activateQueryParsers'
 import type { FormValues } from '@/components/Form/types'
 import { layoutFieldNames } from '@/components/Form/useFormState'
 import { buildChangeExpr, changeExprRejection } from '@/domains/metrics/detectionExpr'
+import { eventsAdapter } from '@/components/QueryBuilder/adapters/eventsAdapter'
 
 const OUT = process.env.TF_ALERT_FIXTURES_OUT ?? ''
 
@@ -40,7 +41,9 @@ vi.mock('@/domains/alerts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/domains/alerts')>()),
   fetchDatasourceStepSecs: async () => state.minStep,
   // As a cluster names them; KfuseQLDatasource is a loki-type datasource.
-  resolveAlertDatasource: async (type: string) => (type === 'kfuseql'
+  resolveAlertDatasource: async (type: string) => (type === 'event' || type === 'events'
+    ? { name: 'KfuseEventsAlertsDatasource', type: 'prometheus', uid: 'kfuse-events-ds' }
+    : type === 'kfuseql'
     ? { name: 'KfuseQLDatasource', type: 'loki', uid: 'kfuseql-ds' }
     : { name: 'KfuseDatasource', type: 'prometheus', uid: 'kfuse-ds' }),
   saveAlert,
@@ -94,7 +97,15 @@ type TfCase = {
     title: string
     folder: string
     // The stream block: metrics unless said.
-    stream?: 'apm' | 'logs' | 'metrics'
+    stream?: 'apm' | 'events' | 'logs' | 'metrics'
+    // The events block: filter blocks as the provider's schema has them.
+    events?: {
+      filters?: Array<{ attribute?: string; operator: string; values?: string[] }>
+      group_by?: string[]
+      count_unique?: string
+      limit?: { direction: string; count: number }
+      roll_up?: string
+    }
     // The apm block: the service object (as kloudfuse_apm_service returns it), KPI and filters.
     apm?: { service: { name: string; labels: Record<string, string>; hash: string }; kpi: string; filters?: Record<string, string>; native_histogram?: boolean }
     query: string
@@ -163,6 +174,7 @@ const formValues = (c: TfCase): Record<string, unknown> => {
     v.forecastInterval = String(d.interval ? durSecs(d.interval as string) : FORECAST_INTERVAL_DEFAULT[season])
   }
   if (t.stream === 'logs') v.queryLangType = 'kfuseql'
+  if (t.events) v.query = { formulas: [], targets: [{ expr: eventsQuery(t.events), refId: 'A' }] }
   if (t.apm) {
     v.apmService = t.apm.service.hash
     v.apmKpi = t.apm.kpi
@@ -184,6 +196,28 @@ const formValues = (c: TfCase): Record<string, unknown> => {
 const base = { title: 'High CPU', folder: 'folder-1', contact_points: ['oncall'], labels: { team: 'sre' } }
 const Q = 'avg(cpu_usage{env="prod"})'
 const APM_KPIS = ['requests-per-second', 'errors-per-second', 'error-percent', 'latency-p50', 'latency-p75', 'latency-p90', 'latency-p95', 'latency-p99', 'latency-avg', 'latency-min', 'latency-max', 'apdex']
+// The provider's filter operators → the query builder's chips.
+const CHIP_OP: Record<string, string> = { exists: 'exists', not_exists: 'nexists', search: 'termsExist', not_search: 'ntermsExist' }
+const chipsOf = (filters: Array<{ attribute?: string; operator: string; values?: string[] }>) => filters.flatMap((f) => {
+  const op = CHIP_OP[f.operator] ?? f.operator
+  const key = f.operator === 'search' || f.operator === 'not_search' ? '_search' : (f.attribute ?? '')
+  const values = f.values?.length ? f.values : ['']
+  return values.map((value) => ({ key, op, value }))
+})
+// The events builder's own serializer, from what its controls would hold.
+const eventsQuery = (e: NonNullable<TfCase['tf']['events']>): string => eventsAdapter.buildQuery({
+  filters: chipsOf(e.filters ?? []),
+  functions: {
+    Aggregate: 'count',
+    ...(e.count_unique ? { 'Aggregate.applyOn': `@${e.count_unique}` } : {}),
+    Limit: `${e.limit?.direction ?? 'top'}:${e.limit?.count ?? 5}`,
+    Rollup: e.roll_up ?? 'auto',
+  },
+  groupBy: e.group_by ?? [],
+  mode: 'builder',
+  operations: [],
+  text: '',
+} as never)
 const PROD = { name: 'checkout', labels: { cluster: 'east', namespace: 'prod' }, hash: 'h-checkout-prod' }
 const DEV = { name: 'checkout', labels: { cluster: 'east', namespace: 'dev' }, hash: 'h-checkout-dev' }
 const LQ = 'level="error" | timeslice 1m | count by (_timeslice)'
@@ -251,6 +285,34 @@ const CASES: TfCase[] = [
   { name: 'apm_anomaly_agile', tf: { ...base, stream: 'apm', query: '', apm: { service: DEV, kpi: 'error-percent' }, detection: { type: 'anomaly', algorithm: 'agile', bound: '3' }, condition: { threshold: 10 }, evaluate_every: '5m' } },
   { name: 'apm_anomaly_robust', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'latency-p99', native_histogram: true }, detection: { type: 'anomaly', algorithm: 'robust', seasonality: 'daily', window: '30m' }, condition: { threshold: 10 } } },
   { name: 'apm_anomaly_agile_robust', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'latency-avg' }, detection: { type: 'anomaly', algorithm: 'agile-robust', seasonality: 'weekly' }, condition: { threshold: 15 }, window: '1h' } },
+  // Events cases: every filter operator, merging, facets vs labels, escaping, count-unique, group-bys, limits, roll-up.
+  { name: 'events_count', tf: { ...base, stream: 'events', query: '', events: {}, condition: { threshold: 10 } } },
+  { name: 'events_filters_all_ops', tf: { ...base, stream: 'events', query: '', events: { filters: [
+    { attribute: 'source', operator: '=', values: ['kubernetes'] },
+    { attribute: 'reason', operator: '!=', values: ['Pulled', 'Created'] },
+    { attribute: 'host', operator: '=~', values: ['web-.*'] },
+    { attribute: 'namespace', operator: '!~', values: ['kube-.*'] },
+    { attribute: 'title', operator: '*~', values: ['Back-off'] },
+    { attribute: 'text', operator: '**', values: ['OOMKilled'] },
+    { attribute: 'kind', operator: '~*', values: ['Set'] },
+    { attribute: 'priority', operator: 'exists' },
+    { attribute: 'aggregation_key', operator: 'not_exists' },
+    { operator: 'search', values: ['timeout'] },
+    { operator: 'not_search', values: ['healthcheck', 'probe'] },
+  ] }, condition: { threshold: 1 } } },
+  { name: 'events_filters_merge_order', tf: { ...base, stream: 'events', query: '', events: { filters: [
+    { attribute: 'severity', operator: '=', values: ['error'] },
+    { attribute: 'source', operator: '=', values: ['kubernetes'] },
+    { attribute: 'severity', operator: '=', values: ['warning', '500', '42'] },
+  ] }, condition: { operator: 'gte', threshold: 3 } } },
+  { name: 'events_escaping', tf: { ...base, stream: 'events', query: '', events: { filters: [
+    { attribute: 'message', operator: '=', values: ['<b>&amp; html</b>', 'a "quoted" \\ value\nnext\ttab'] },
+    { operator: 'search', values: ['say "hi"'] },
+  ], group_by: ['team "x"'] }, condition: { threshold: 1 } } },
+  { name: 'events_group_count_unique', tf: { ...base, stream: 'events', query: '', events: { filters: [{ attribute: 'event_type', operator: '=', values: ['change'] }], group_by: ['source', 'involvedObject'], count_unique: 'host', limit: { direction: 'bottom', count: 25 }, roll_up: '5m' }, condition: { reducer: 'max', operator: 'lt', threshold: 2, recovery_threshold: 3 }, window: '1h', evaluate_every: '5m' } },
+  { name: 'events_count_unique_label', tf: { ...base, stream: 'events', query: '', events: { count_unique: 'pod', group_by: ['severity'], limit: { direction: 'top', count: 50 } }, condition: { reducer: 'sum', threshold: 100 }, window: '15m' } },
+  { name: 'events_warning', tf: { ...base, stream: 'events', query: '', events: { filters: [{ attribute: 'severity', operator: '=', values: ['error'] }], group_by: ['host'] }, condition: { threshold: 20, recovery_threshold: 10 }, warning: { threshold: 10, contact_points: ['warn-cp'] }, summary: 'Errors on {{ $labels.host }}', no_data_state: 'OK' } },
+  { name: 'events_minstep', minStepSecs: 60, tf: { ...base, stream: 'events', query: '', events: { roll_up: '30s' }, condition: { operator: 'lt', threshold: 1 }, window: '1m', is_paused: true } },
   { name: 'logs_threshold', tf: { ...base, stream: 'logs', query: LQ, condition: { threshold: 10 } } },
   { name: 'logs_threshold_auto_1h', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', condition: { threshold: 10 }, window: '1h', evaluate_every: '5m' } },
   { name: 'logs_threshold_auto_30m', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', condition: { operator: 'lt', threshold: 1 }, window: '30m' } },
@@ -334,7 +396,8 @@ const open = async (c: TfCase) => {
   state.overrides = formValues(c)
   const streamType = c.tf.stream ?? 'metrics'
   state.native = c.tf.apm?.native_histogram ?? false
-  const draft = { alertDraft: { alertType: 'threshold', streamType, ...(streamType === 'logs' ? { queryLangType: 'kfuseql' } : {}), targets: [{ expr: c.tf.query, refId: 'A' }] } }
+  const expr = c.tf.events ? eventsQuery(c.tf.events) : c.tf.query
+  const draft = { alertDraft: { alertType: 'threshold', streamType, ...(streamType === 'logs' ? { queryLangType: 'kfuseql' } : {}), targets: [{ expr, refId: 'A' }] } }
   await act(async () => {
     // An APM alert opens from the URL, as the landing page's APM card does.
     const entry = streamType === 'apm'
