@@ -142,7 +142,13 @@ func (c *Client) UpdatePolicyTree(ctx context.Context, mutate func(PolicyTree) b
 			return err
 		}
 		if !mutate(t) {
-			return nil
+			// Nothing to write: fine only if the tree is already as wanted. A
+			// mutation that couldn't apply (e.g. its target route became
+			// ambiguous) mustn't pass as success.
+			if done(t) {
+				return nil
+			}
+			return errors.New("the notification policy tree couldn't be brought to the wanted state: the routes to change can no longer be identified")
 		}
 		putErr := c.PutPolicyTree(ctx, t)
 		if putErr != nil && !AmbiguousWrite(putErr) {

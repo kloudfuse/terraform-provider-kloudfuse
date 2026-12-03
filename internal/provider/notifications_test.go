@@ -876,6 +876,41 @@ func TestMuteTiming_FailedDeleteReattaches(t *testing.T) {
 	})
 }
 
+// A concurrent edit makes the detached route ambiguous (an identical
+// sibling appears) before the rollback: the restore must say it failed.
+func TestMuteTiming_RollbackAmbiguousRouteReported(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: providerConfig(ums.URL()) + muteTimingConfig()},
+			{
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						client.UpsertContactPointRoute(n.tree, "default-email", []string{"weekends"})
+						n.refuseMuteDelete = true
+						n.onMuteDeleteRefused = func(n *fakeNotifications) {
+							routes, _ := n.tree["routes"].([]any)
+							n.tree["routes"] = append(routes, map[string]any{
+								"receiver": "default-email", "continue": true,
+								"object_matchers": []any{[]any{"default-email", "=", "true"}},
+							})
+						}
+					})
+				},
+				Config:      providerConfig(ums.URL()),
+				ExpectError: regexp.MustCompile(`(?s)couldn't be put back`),
+			},
+			{
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) { n.refuseMuteDelete = false; n.onMuteDeleteRefused = nil })
+				},
+				Config: providerConfig(ums.URL()),
+			},
+		},
+	})
+}
+
 func TestMessageTemplate_LostRenameResponse(t *testing.T) {
 	ums := newFakeUMS(t)
 	cfg := func(name string) string {

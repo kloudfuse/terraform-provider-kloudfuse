@@ -51,6 +51,9 @@ type fakeNotifications struct {
 	loseContactPointPutResponse bool
 	// refuseMuteDelete answers mute timing deletes with 409 (a rule uses it).
 	refuseMuteDelete bool
+	// onMuteDeleteRefused runs when a delete is refused, e.g. to change the
+	// tree as a concurrent writer would before the provider's rollback.
+	onMuteDeleteRefused func(n *fakeNotifications)
 	// loseTemplatePutResponse applies the next template PUT, then answers 502.
 	loseTemplatePutResponse bool
 }
@@ -411,6 +414,9 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		if n.refuseMuteDelete {
+			if n.onMuteDeleteRefused != nil {
+				n.onMuteDeleteRefused(n)
+			}
 			writeJSON(w, http.StatusConflict, map[string]string{"message": "mute timing is used by an alert rule"})
 			return
 		}
