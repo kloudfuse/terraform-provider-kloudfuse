@@ -191,7 +191,39 @@ func buildLogsExtraData(expr string) string {
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false) // as JSON.stringify
 	_ = enc.Encode(v)
-	return strings.TrimSuffix(b.String(), "\n")
+	return unescapeLineSeparators(strings.TrimSuffix(b.String(), "\n"))
+}
+
+// unescapeLineSeparators undoes the one escape Go's encoder adds that
+// JSON.stringify doesn't: U+2028 and U+2029 as \u2028 / \u2029. Only real
+// escapes are replaced (an odd run of backslashes before the u), not text
+// that spells them out (encoded as \\u2028).
+func unescapeLineSeparators(s string) string {
+	if !strings.Contains(s, `\u202`) {
+		return s
+	}
+	var b strings.Builder
+	backslashes := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' {
+			backslashes++
+			if backslashes%2 == 1 && i+5 < len(s) && (s[i+1:i+6] == "u2028" || s[i+1:i+6] == "u2029") {
+				if s[i+5] == '8' {
+					b.WriteString("\u2028")
+				} else {
+					b.WriteString("\u2029")
+				}
+				i += 5
+				backslashes = 0
+				continue
+			}
+		} else {
+			backslashes = 0
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // Validate implements Stream. FuseQL syntax isn't checked here: Grafana or
