@@ -51,6 +51,8 @@ checksum:
   algorithm: sha256
 signs:
   - artifacts: checksum
+    # The release workflow passes --skip=sign when no signing key is
+    # configured (see .github/workflows/release.yml).
     args:
       # if you are using this in a GitHub action or some other automated pipeline, you 
       # need to pass the batch flag to indicate its not interactive.
@@ -65,7 +67,7 @@ release:
   extra_files:
     - glob: 'terraform-registry-manifest.json'
       name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'
-  # If you want to manually examine the release before its live, uncomment this line:
-  # draft: true
+  # A person checks the files and publishes the release.
+  draft: true
 changelog:
   disable: true
