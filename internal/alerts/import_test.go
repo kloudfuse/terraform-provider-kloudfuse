@@ -304,3 +304,92 @@ func TestValidate_WarningContactPoints(t *testing.T) {
 		}
 	}
 }
+
+func apmSpec(kpi string, native bool, anomaly bool) Spec {
+	f := 10.0
+	s := Spec{UID: "u", Title: "t", FolderUID: "f", Window: "5m", EvaluateEvery: "1m",
+		Stream:    APM{Service: APMService{Name: "checkout", Labels: map[string]string{"namespace": "prod"}, Hash: "h"}, KPI: kpi, NativeHistogram: native},
+		Condition: Condition{Operator: OpGT, Threshold: &f}}
+	if anomaly {
+		s.Detection = Detection{Type: TypeAnomaly, Algorithm: AnomalyAgile}
+	}
+	return s
+}
+
+// An APM rule on the other histogram family than the install's imports,
+// threshold or anomaly (whose wrapper import strips before probing).
+func TestImport_APMOtherHistogramFamily(t *testing.T) {
+	for _, anomaly := range []bool{false, true} {
+		for _, kpi := range []string{"latency-p99", KPIApdex} {
+			main, _, err := BuildRules(apmSpec(kpi, true, anomaly), Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: 15})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, NativeHistogram: false})
+			if err != nil {
+				t.Errorf("%s anomaly=%v: %v", kpi, anomaly, err)
+				continue
+			}
+			if a, _ := got.Stream.(APM); !a.NativeHistogram {
+				t.Errorf("%s anomaly=%v: read back on the classic family", kpi, anomaly)
+			}
+		}
+	}
+}
+
+// A service name with a quote or backslash is escaped in the query (firebird
+// writes it raw, which doesn't parse, or reads as another name).
+func TestAPM_ServiceNameEscaped(t *testing.T) {
+	for name, want := range map[string]string{`pay\bments`: `service_name="pay\\bments"`, `pay"ments`: `service_name="pay\"ments"`} {
+		s := apmSpec(KPIRequestsPerSecond, false, false)
+		a, _ := s.Stream.(APM)
+		a.Service.Name = name
+		s.Stream = a
+		expr, err := a.KPIExpr(60)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(expr, want) {
+			t.Errorf("%q: expr %q lacks %s", name, expr, want)
+		}
+		if err := CheckPromQL(expr); err != nil {
+			t.Errorf("%q: %v", name, err)
+		}
+		main, _, err := BuildRules(s, Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: 15})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15})
+		if err != nil {
+			t.Errorf("%q: import: %v", name, err)
+		} else if ga, _ := got.Stream.(APM); ga.Service.Name != name {
+			t.Errorf("%q: imported as %q", name, ga.Service.Name)
+		}
+	}
+}
+
+func TestAPM_Validate(t *testing.T) {
+	s := apmSpec(KPIRequestsPerSecond, false, false)
+	a, _ := s.Stream.(APM)
+	a.Service.Labels = map[string]string{"k8s.namespace": "prod"}
+	s.Stream = a
+	var all []string
+	for _, e := range s.Validate() {
+		all = append(all, e.Error())
+	}
+	if !strings.Contains(strings.Join(all, "\n"), `apm.service: label "k8s.namespace" isn't a valid label name`) {
+		t.Errorf("errors: %q", all)
+	}
+	for kpi, uses := range map[string]bool{"latency-p50": true, "latency-p99": true, KPIApdex: true, "latency-avg": false,
+		"latency-min": false, "latency-max": false, KPIRequestsPerSecond: false, KPIErrorsPerSecond: false, KPIErrorPercent: false} {
+		if UsesHistogramFamily(kpi) != uses {
+			t.Errorf("UsesHistogramFamily(%s) = %v", kpi, !uses)
+		}
+		// The claim is about the query: the family changes it exactly for these KPIs.
+		classic, _ := APM{Service: APMService{Name: "x"}, KPI: kpi}.KPIExpr(60)
+		native, _ := APM{Service: APMService{Name: "x"}, KPI: kpi, NativeHistogram: true}.KPIExpr(60)
+		if (classic != native) != uses {
+			t.Errorf("%s: family changes the query = %v", kpi, classic != native)
+		}
+	}
+}

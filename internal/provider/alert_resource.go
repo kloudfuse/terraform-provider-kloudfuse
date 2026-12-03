@@ -303,7 +303,8 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 							"`kloudfuse_apm_service` data source (`service = data.kloudfuse_apm_service.checkout`; its other " +
 							"attributes are dropped), or write the object out: `{ name = \"checkout\", labels = { namespace = " +
 							"\"prod\" }, hash = \"...\" }`. The alert matches on the name and every label; the hash is what the " +
-							"editors key their service picker by.",
+							"editors key their service picker by (left empty, the editor finds the service by name only when " +
+							"the name is unique, so the plan warns).",
 						Optional:       true,
 						AttributeTypes: apmServiceAttrTypes,
 					},
@@ -323,7 +324,8 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 					"native_histogram": schema.BoolAttribute{
 						MarkdownDescription: "Read latency from the native histogram family (`edge_latency`) rather than " +
 							"`edge_latency_bucket`. Defaults to the install's own setting (`apm.useNativeHistogram` in its " +
-							"platform config); a query on the family the install doesn't emit returns nothing.",
+							"platform config), which is read only for the KPIs that depend on it: the latency percentiles and " +
+							"`apdex`. A query on the family the install doesn't emit returns nothing.",
 						Optional: true,
 					},
 				},
@@ -521,6 +523,11 @@ func unknown(values ...attr.Value) bool {
 			for _, e := range c.Elements() {
 				elems = append(elems, e)
 			}
+		case types.Object:
+			// e.g. apm.service = { name = some_resource.x.name, ... }
+			for _, e := range c.Attributes() {
+				elems = append(elems, e)
+			}
 		}
 		if unknown(elems...) {
 			return true
@@ -670,8 +677,9 @@ func (m *AlertResourceModel) fromSpec(s alerts.Spec, nativeDefault bool) {
 			}),
 			KPI: types.StringValue(q.KPI), Filters: filters, NativeHistogram: types.BoolNull(),
 		}
-		// An alert on the install's own histogram family leaves it unset.
-		if q.NativeHistogram != nativeDefault {
+		// An alert on the install's own histogram family, or on a KPI that
+		// doesn't depend on it, leaves it unset.
+		if alerts.UsesHistogramFamily(q.KPI) && q.NativeHistogram != nativeDefault {
 			m.APM.NativeHistogram = types.BoolValue(q.NativeHistogram)
 		}
 	case alerts.Metrics:
@@ -748,6 +756,14 @@ func (r *AlertResource) ValidateConfig(ctx context.Context, req resource.Validat
 		resp.Diagnostics.AddAttributeError(path.Root("metrics").AtName("query"), "Missing query", "Set the metrics query.")
 	case logsSet && m.Logs.Query.IsNull():
 		resp.Diagnostics.AddAttributeError(path.Root("logs").AtName("query"), "Missing query", "Set the logs query.")
+	}
+	if apmSet && !m.APM.Service.IsNull() && !unknown(m.APM.Service) {
+		if h, ok := m.APM.Service.Attributes()["hash"].(types.String); ok && h.ValueString() == "" {
+			resp.Diagnostics.AddAttributeWarning(path.Root("apm").AtName("service"), "APM service without a hash",
+				"apm.service has no hash. The Kloudfuse alert editor finds the service by name when exactly one service "+
+					"has that name; otherwise it opens this alert without the service selected. Use the kloudfuse_apm_service "+
+					"data source, or set the hash.")
+		}
 	}
 	if apmSet && !m.APM.KPI.IsNull() && !m.APM.KPI.IsUnknown() && !alerts.HasExtraData(m.APM.KPI.ValueString()) {
 		resp.Diagnostics.AddAttributeWarning(path.Root("apm").AtName("kpi"), "errors-per-second alerts open only as a raw query",
@@ -887,7 +903,7 @@ func (r *AlertResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 // an APM alert's histogram family.
 func (r *AlertResource) resolveSpec(ctx context.Context, m *AlertResourceModel, diags *diag.Diagnostics) alerts.Spec {
 	s, _ := m.spec(ctx, diags)
-	if a, isAPM := s.Stream.(alerts.APM); isAPM && m.APM != nil && m.APM.NativeHistogram.IsNull() {
+	if a, isAPM := s.Stream.(alerts.APM); isAPM && m.APM != nil && m.APM.NativeHistogram.IsNull() && alerts.UsesHistogramFamily(a.KPI) {
 		native, err := r.client.NativeHistogram(ctx)
 		if err != nil {
 			diags.AddError("Failed to read the install's APM histogram setting",
@@ -1226,7 +1242,7 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		}
 	}
 	opts := alerts.ReadOptions{IntervalSecs: group.Interval, MinStepSecs: minStep, UserTrueLabels: userTrue}
-	if main.Annotations["ruleType"] == "apm" {
+	if main.Annotations["ruleType"] == "apm" && alerts.UsesHistogramFamily(alerts.APMKPIOf(*main)) {
 		// The configured family, else the install's.
 		if !importing && state.APM != nil && !state.APM.NativeHistogram.IsNull() {
 			opts.NativeHistogram = state.APM.NativeHistogram.ValueBool()

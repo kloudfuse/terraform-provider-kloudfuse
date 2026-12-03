@@ -117,8 +117,11 @@ func serviceLabelNames(labels map[string]string) []string {
 // kf_source="apm", spanTypeScope all, service_name, the service's labels
 // with empty values kept, then the extra filters with empty values dropped).
 func (a APM) selector() string {
-	// The service name goes in unescaped, as buildFilters writes it.
-	parts := []string{`kf_source="apm"`, `service_name="` + a.Service.Name + `"`}
+	// Escaped, unlike firebird's buildFilters, which writes the name raw: a
+	// quote there makes a query that doesn't parse (the editor refuses to
+	// save it) and a backslash reads as an escape (`\b` matches a different
+	// service). For every name without either, the two are identical.
+	parts := []string{`kf_source="apm"`, `service_name="` + escapeLabelValue(a.Service.Name) + `"`}
 	for _, k := range serviceLabelNames(a.Service.Labels) {
 		parts = append(parts, k+`="`+escapeLabelValue(a.Service.Labels[k])+`"`)
 	}
@@ -250,6 +253,29 @@ func jsonStringify(v any) string {
 	return unescapeLineSeparators(strings.TrimSuffix(b.String(), "\n"))
 }
 
+// UsesHistogramFamily reports whether the KPI's query depends on the
+// latency histogram family (native or classic): the latency quantiles and
+// apdex. The others read edge_latency_count/_sum/_min/_max either way.
+func UsesHistogramFamily(kpi string) bool {
+	return kpi == KPIApdex || strings.HasPrefix(kpi, "latency-p")
+}
+
+// APMKPIOf is the KPI an APM rule's extraData names, "" when none.
+func APMKPIOf(r Rule) string {
+	var extra struct {
+		APMTriggerType string `json:"apmTriggerType"`
+	}
+	if json.Unmarshal([]byte(r.Annotations["extraData"]), &extra) != nil {
+		return ""
+	}
+	for k, t := range apmTriggerTypes {
+		if t == extra.APMTriggerType {
+			return k
+		}
+	}
+	return ""
+}
+
 // HasExtraData reports whether the KPI's rules carry extraData (and so can
 // be reopened in the editors' pickers, and imported).
 func HasExtraData(kpi string) bool { _, ok := apmTriggerTypes[kpi]; return ok }
@@ -268,6 +294,13 @@ func (a APM) Validate(s *Spec) []error {
 	for _, k := range sortedFilterKeys(a.Filters) {
 		if !validLabelName.MatchString(k) {
 			add("apm.filters: %q isn't a valid label name (letters, digits and underscores, not starting with a digit)", k)
+		}
+	}
+	// The editor's query drops a label it can't match on while its extraData
+	// keeps it, which would match more than this service.
+	for _, k := range sortedFilterKeys(a.Service.Labels) {
+		if !validLabelName.MatchString(k) {
+			add("apm.service: label %q isn't a valid label name (letters, digits and underscores, not starting with a digit), so the alert couldn't match on it", k)
 		}
 	}
 	if d.Type != TypeThreshold && d.Type != TypeAnomaly {
@@ -306,7 +339,7 @@ func APMDefaultReducer(operator string) string {
 
 // readAPM reads an APM rule from its extraData, the only record the editors
 // reopen it from. nativeHistogram is the cluster's setting, tried first.
-func readAPM(s *Spec, ann map[string]string, expr string, step int64, nativeHistogram bool) ([]string, error) {
+func readAPM(s *Spec, ann map[string]string, expr string, nativeHistogram bool) ([]string, error) {
 	var extra struct {
 		APMTriggerType   string            `json:"apmTriggerType"`
 		AdditionalLabels []string          `json:"additionalLabels"`
@@ -339,12 +372,14 @@ func readAPM(s *Spec, ann map[string]string, expr string, step int64, nativeHist
 		}
 		a.Filters[strings.TrimSpace(m[1])] = m[2]
 	}
-	// The cluster's histogram family first, then the other one. When neither
-	// rebuilds query A, FromRules reports it.
+	// The cluster's histogram family first, then the other one, judged on
+	// the KPI query (expr is query A without any anomaly wrapper). When
+	// neither rebuilds it, FromRules reports it.
+	every := everySecsOf(ptr(s.withDefaults()))
 	for _, native := range []bool{nativeHistogram, !nativeHistogram} {
 		a.NativeHistogram = native
 		s.Stream = a
-		if rebuilt, err := a.Expr(ptr(s.withDefaults()), step); err == nil && rebuilt == expr {
+		if rebuilt, err := a.KPIExpr(every); err == nil && rebuilt == expr {
 			return nil, nil
 		}
 	}

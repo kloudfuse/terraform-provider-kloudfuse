@@ -11,6 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -231,6 +235,11 @@ func TestAlertAPM_ValidationErrors(t *testing.T) {
     filters = { "bad-name" = "x" }
   }
   condition { threshold = 1 }`, `isn't a valid label name`},
+		{`apm {
+    service = { name = "checkout", labels = { "k8s.namespace" = "prod" }, hash = "h" }
+    kpi     = "requests-per-second"
+  }
+  condition { threshold = 1 }`, `label "k8s.namespace" isn't a valid label name`},
 		{`apm { kpi = "requests-per-second" }
   condition { threshold = 1 }`, `Missing service`},
 		{`apm { ` + svc + ` }
@@ -478,4 +487,122 @@ func sortedFilterKeysForTest(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// A service object whose fields reference resources created in the same
+// apply is unknown at plan, and decoded only once known.
+func TestAlertAPM_ReferencesToNewResources(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "f" {
+  title = "Alerts"
+}
+
+resource "kloudfuse_alert" "test" {
+  uid    = "refs"
+  title  = "Refs"
+  folder = kloudfuse_folder.f.uid
+  apm {
+    service = { name = kloudfuse_folder.f.uid, labels = { folder = kloudfuse_folder.f.uid }, hash = kloudfuse_folder.f.uid }
+    kpi     = "requests-per-second"
+  }
+  condition { threshold = 1 }
+}
+`,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(alertAddr, "in_sync", "true"),
+				resource.TestCheckResourceAttrPair(alertAddr, "apm.service.name", "kloudfuse_folder.f", "uid"),
+			),
+		}},
+	})
+}
+
+// Only KPIs whose query depends on the histogram family read the install's
+// setting: a request-rate alert works with conf/config.json unreachable.
+func TestAlertAPM_NoConfigReadForFamilyFreeKPIs(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	ums.withAPM(func(a *fakeAPM) { a.configMissing = true })
+	cfg := alertConfig(ums.URL(), `
+  uid    = "rps"
+  title  = "T"
+  folder = "f1"
+  apm {
+    service = { name = "payments", labels = {}, hash = "h-payments" }
+    kpi     = "requests-per-second"
+  }
+  condition { threshold = 1 }
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: resource.TestCheckResourceAttr(alertAddr, "in_sync", "true")},
+			{Config: cfg, PlanOnly: true},
+			{ResourceName: alertAddr, ImportState: true, ImportStateId: "rps", ImportStateVerify: true},
+		},
+	})
+}
+
+// objValue is an object of typ with the given attributes set, the rest null.
+func objValue(typ tftypes.Object, set map[string]tftypes.Value) tftypes.Value {
+	vals := map[string]tftypes.Value{}
+	for name, at := range typ.AttributeTypes {
+		if v, ok := set[name]; ok {
+			vals[name] = v
+		} else {
+			vals[name] = tftypes.NewValue(at, nil)
+		}
+	}
+	return tftypes.NewValue(typ, vals)
+}
+
+// alertConfigWarnings runs ValidateConfig on an APM alert with the given
+// service hash and returns its warnings.
+func alertConfigWarnings(t *testing.T, hash string) []string {
+	t.Helper()
+	ctx := context.Background()
+	r := &AlertResource{}
+	var sr fwresource.SchemaResponse
+	r.Schema(ctx, fwresource.SchemaRequest{}, &sr)
+	typ, _ := sr.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	apmType, _ := typ.AttributeTypes["apm"].(tftypes.Object)
+	svcType, _ := apmType.AttributeTypes["service"].(tftypes.Object)
+	labelsType := svcType.AttributeTypes["labels"]
+	condType, _ := typ.AttributeTypes["condition"].(tftypes.Object)
+	raw := objValue(typ, map[string]tftypes.Value{
+		"title": str("T"), "folder": str("f1"),
+		"apm": objValue(apmType, map[string]tftypes.Value{
+			"service": tftypes.NewValue(svcType, map[string]tftypes.Value{
+				"name": str("checkout"), "hash": str(hash),
+				"labels": tftypes.NewValue(labelsType, map[string]tftypes.Value{"namespace": str("prod")}),
+			}),
+			"kpi": str("requests-per-second"),
+		}),
+		"condition": objValue(condType, map[string]tftypes.Value{"threshold": tftypes.NewValue(tftypes.Number, 1)}),
+	})
+	var resp fwresource.ValidateConfigResponse
+	r.ValidateConfig(ctx, fwresource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: raw}}, &resp)
+	var out []string
+	for _, d := range resp.Diagnostics {
+		if d.Severity() == diag.SeverityError {
+			t.Fatalf("unexpected error: %s: %s", d.Summary(), d.Detail())
+		}
+		out = append(out, d.Summary())
+	}
+	return out
+}
+
+// A service without a hash is allowed, with a warning: the editor finds it
+// by name only when the name is unique.
+func TestAlertAPM_ServiceWithoutHashWarns(t *testing.T) {
+	if got := alertConfigWarnings(t, ""); len(got) != 1 || got[0] != "APM service without a hash" {
+		t.Errorf("warnings without a hash = %q", got)
+	}
+	if got := alertConfigWarnings(t, "h-checkout-prod"); len(got) != 0 {
+		t.Errorf("warnings with a hash = %q", got)
+	}
 }

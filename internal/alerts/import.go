@@ -175,7 +175,7 @@ func FromRules(main Rule, warning *Rule, o ReadOptions) (Spec, error) {
 			readAnomaly(&s, p, step, &problems)
 			base = p.expr
 		}
-		p, err := readAPM(&s, ann, base, step, o.NativeHistogram)
+		p, err := readAPM(&s, ann, base, o.NativeHistogram)
 		if err != nil {
 			return Spec{}, fmt.Errorf("alert rule %q can't be managed: %w", main.UID, err)
 		}
