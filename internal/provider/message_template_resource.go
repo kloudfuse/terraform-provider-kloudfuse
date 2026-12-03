@@ -166,13 +166,34 @@ func (r *MessageTemplateResource) Update(ctx context.Context, req resource.Updat
 		resp.Diagnostics.AddError("Failed to update message template", err.Error())
 		return
 	}
+	renaming := plan.Name.ValueString() != current.Spec.Title
+	if renaming {
+		// Refuse a name another template owns, so a lost response below can
+		// only ever be reconciled to this template.
+		owner, ferr := r.client.FindTemplateByTitle(ctx, plan.Name.ValueString())
+		if ferr != nil {
+			resp.Diagnostics.AddError("Failed to update message template", ferr.Error())
+			return
+		}
+		if owner != nil && owner.Metadata.Name != current.Metadata.Name {
+			resp.Diagnostics.AddAttributeError(path.Root("name"), "Message template already exists",
+				fmt.Sprintf("A message template named %q already exists.", plan.Name.ValueString()))
+			return
+		}
+	}
 	tg, err := r.client.UpdateTemplate(ctx, current.Metadata.Name, current.Metadata.ResourceVersion,
 		plan.Name.ValueString(), plan.Template.ValueString())
 	if err != nil {
-		// The response may have been lost after the write (and a rename
-		// changes the uid): accept the template if it now reads as planned.
+		// The response may have been lost after the write (a rename changes
+		// the uid). Accept the template under the planned name only if it is
+		// this one: the same uid, or, after a rename, the old uid is gone.
 		got, ferr := r.client.FindTemplateByTitle(ctx, plan.Name.ValueString())
-		if !client.AmbiguousWrite(err) || ferr != nil || got == nil || !sameTemplate(got.Spec.Content, plan.Template.ValueString()) {
+		ok := client.AmbiguousWrite(err) && ferr == nil && got != nil && sameTemplate(got.Spec.Content, plan.Template.ValueString())
+		if ok && got.Metadata.Name != current.Metadata.Name {
+			_, gerr := r.client.GetTemplate(ctx, current.Metadata.Name)
+			ok = renaming && client.IsNotFound(gerr)
+		}
+		if !ok {
 			resp.Diagnostics.AddError("Failed to update message template", err.Error())
 			return
 		}

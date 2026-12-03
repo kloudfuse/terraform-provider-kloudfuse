@@ -420,36 +420,46 @@ func DetachMuteTiming(t PolicyTree, name string) bool {
 	return changed
 }
 
-// routeIdentity identifies a route by its receiver and matchers, which is
-// all that survives another writer's read-modify-write of the tree.
-func routeIdentity(route map[string]any) string {
+// routeKey is a route's receiver and matchers, which is all that survives
+// another writer's read-modify-write of the tree.
+func routeKey(route map[string]any) string {
 	b, _ := json.Marshal(map[string]any{"receiver": route["receiver"], "object_matchers": route["object_matchers"]})
 	return string(b)
 }
 
-func walkTree(t PolicyTree, fn func(route map[string]any)) {
-	var walk func(routes []any)
-	walk = func(routes []any) {
+// walkTree visits every route with its identity: the keys of its ancestors
+// and itself, plus its position among siblings with the same key, so
+// identical child routes under different parents (or repeated siblings)
+// don't share one.
+func walkTree(t PolicyTree, fn func(route map[string]any, identity string)) {
+	var walk func(routes []any, prefix string)
+	walk = func(routes []any, prefix string) {
+		seen := map[string]int{}
 		for _, r := range routes {
-			if route, ok := r.(map[string]any); ok {
-				fn(route)
-				sub, _ := route["routes"].([]any)
-				walk(sub)
+			route, ok := r.(map[string]any)
+			if !ok {
+				continue
 			}
+			key := routeKey(route)
+			id := fmt.Sprintf("%s/%s#%d", prefix, key, seen[key])
+			seen[key]++
+			fn(route, id)
+			sub, _ := route["routes"].([]any)
+			walk(sub, id)
 		}
 	}
-	walk(rootRoutes(t))
+	walk(rootRoutes(t), "")
 }
 
 // RoutesUsingMuteTiming returns the identities of the routes (any depth)
 // that use the mute timing, for ReattachMuteTiming.
 func RoutesUsingMuteTiming(t PolicyTree, name string) []string {
 	var out []string
-	walkTree(t, func(route map[string]any) {
+	walkTree(t, func(route map[string]any, id string) {
 		raw, _ := route["mute_time_intervals"].([]any)
 		for _, v := range raw {
 			if v == name {
-				out = append(out, routeIdentity(route))
+				out = append(out, id)
 				return
 			}
 		}
@@ -458,15 +468,17 @@ func RoutesUsingMuteTiming(t PolicyTree, name string) []string {
 }
 
 // ReattachMuteTiming adds the mute timing back to the routes identified by
-// RoutesUsingMuteTiming. It reports whether the tree changed.
+// RoutesUsingMuteTiming. It reports whether the tree changed; a route that
+// can no longer be found by its identity is left alone (the caller's check
+// then reports the restore as incomplete) rather than guessed at.
 func ReattachMuteTiming(t PolicyTree, name string, identities []string) bool {
 	want := map[string]bool{}
 	for _, id := range identities {
 		want[id] = true
 	}
 	changed := false
-	walkTree(t, func(route map[string]any) {
-		if !want[routeIdentity(route)] {
+	walkTree(t, func(route map[string]any, id string) {
+		if !want[id] {
 			return
 		}
 		raw, _ := route["mute_time_intervals"].([]any)
@@ -479,6 +491,20 @@ func ReattachMuteTiming(t PolicyTree, name string, identities []string) bool {
 		changed = true
 	})
 	return changed
+}
+
+// HasAllRoutes reports whether every identity in want is in have.
+func HasAllRoutes(have, want []string) bool {
+	set := map[string]bool{}
+	for _, id := range have {
+		set[id] = true
+	}
+	for _, id := range want {
+		if !set[id] {
+			return false
+		}
+	}
+	return true
 }
 
 // MuteTimingUsed reports whether any route in the tree uses the mute timing.

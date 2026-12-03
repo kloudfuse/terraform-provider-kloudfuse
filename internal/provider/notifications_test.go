@@ -731,6 +731,75 @@ resource "kloudfuse_contact_point" "test" {
 	})
 }
 
+func TestContactPoint_RenameWithLostResponseRolledBack(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration { type = "email" }
+  integration { type = "webhook" }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("oncall")},
+			{
+				// The first rename lands but answers 500: it must be undone too.
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) { n.loseContactPointPutResponse = true })
+				},
+				Config:      cfg("pager"),
+				ExpectError: regexp.MustCompile(`(?s)rename was undone`),
+			},
+			{
+				PreConfig: func() {
+					if got := len(ums.integrationsNamed("oncall")); got != 2 {
+						t.Errorf("%d integrations under the old name after the rollback, want 2", got)
+					}
+				},
+				Config: cfg("pager"),
+			},
+		},
+	})
+}
+
+func TestMessageTemplate_RenameOntoTakenName(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_message_template" "test" {
+  name     = "` + name + `"
+  template = "x"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("mine"),
+				Check: func(*terraform.State) error {
+					ums.withNotif(func(n *fakeNotifications) {
+						n.templates["tmpl-theirs"] = &client.TemplateGroup{
+							Metadata: client.TemplateMetadata{Name: "tmpl-theirs", ResourceVersion: "99"},
+							Spec:     client.TemplateSpec{Title: "theirs", Content: "x"},
+						}
+					})
+					return nil
+				},
+			},
+			{Config: cfg("theirs"), ExpectError: regexp.MustCompile(`Message template already exists`)},
+			{
+				PreConfig: func() { ums.withNotif(func(n *fakeNotifications) { delete(n.templates, "tmpl-theirs") }) },
+				Config:    cfg("mine"),
+			},
+		},
+	})
+}
+
 func TestNotifications_NameValidation(t *testing.T) {
 	ums := newFakeUMS(t)
 	for _, c := range []struct{ cfg, want string }{

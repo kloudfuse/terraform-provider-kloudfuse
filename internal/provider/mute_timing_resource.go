@@ -298,7 +298,9 @@ func (r *MuteTimingResource) Delete(ctx context.Context, req resource.DeleteRequ
 		if len(detached) > 0 {
 			if rerr := r.client.UpdatePolicyTree(ctx,
 				func(t client.PolicyTree) bool { return client.ReattachMuteTiming(t, name, detached) },
-				func(t client.PolicyTree) bool { return len(client.RoutesUsingMuteTiming(t, name)) >= len(detached) },
+				func(t client.PolicyTree) bool {
+					return client.HasAllRoutes(client.RoutesUsingMuteTiming(t, name), detached)
+				},
 			); rerr != nil {
 				detail += fmt.Sprintf(" It was removed from %d notification route(s) and couldn't be put back (%s); "+
 					"re-add it to those contact points.", len(detached), rerr)

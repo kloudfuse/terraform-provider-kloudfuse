@@ -55,6 +55,39 @@ func TestUpsertContactPointRoute(t *testing.T) {
 	}
 }
 
+// Identical child routes under different parents are different routes: a
+// restore puts the timing back only on the one that had it.
+func TestReattachMuteTimingIdenticalChildren(t *testing.T) {
+	pt := tree(t, `{"receiver":"default","routes":[
+		{"receiver":"p1","object_matchers":[["team","=","a"]],"routes":[{"receiver":"x","mute_time_intervals":["weekends"]}]},
+		{"receiver":"p2","object_matchers":[["team","=","b"]],"routes":[{"receiver":"x"}]},
+		{"receiver":"y"},{"receiver":"y","mute_time_intervals":["weekends"]}
+	]}`)
+	ids := RoutesUsingMuteTiming(pt, "weekends")
+	if len(ids) != 2 || !DetachMuteTiming(pt, "weekends") {
+		t.Fatalf("ids = %v", ids)
+	}
+	ReattachMuteTiming(pt, "weekends", ids)
+	routes := rootRoutes(pt)
+	child := func(i int) map[string]any {
+		p, _ := routeAt(routes, i)
+		sub, _ := p["routes"].([]any)
+		c, _ := routeAt(sub, 0)
+		return c
+	}
+	if len(RouteMuteTimings(child(0))) != 1 || len(RouteMuteTimings(child(1))) != 0 {
+		t.Fatalf("children = %v / %v", child(0), child(1))
+	}
+	y0, _ := routeAt(routes, 2)
+	y1, _ := routeAt(routes, 3)
+	if len(RouteMuteTimings(y0)) != 0 || len(RouteMuteTimings(y1)) != 1 {
+		t.Fatalf("repeated siblings = %v / %v", y0, y1)
+	}
+	if !HasAllRoutes(RoutesUsingMuteTiming(pt, "weekends"), ids) {
+		t.Fatal("restore incomplete")
+	}
+}
+
 func TestReattachMuteTiming(t *testing.T) {
 	pt := tree(t, `{"receiver":"default","routes":[
 		{"receiver":"a","object_matchers":[["a","=","true"]],"mute_time_intervals":["weekends"]},

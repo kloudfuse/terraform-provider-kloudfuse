@@ -379,15 +379,19 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 			cur, exists := byUID[uid]
 			if exists && cur.Type == plan.Integrations[i].Type.ValueString() {
 				ci, err := buildIntegration(to, plan.Integrations[i], cur.Settings)
-				if err == nil {
-					err = r.client.UpdateContactPointIntegration(ctx, uid, ci)
-				}
 				if err != nil {
 					resp.Diagnostics.AddError("Failed to update contact point integration", rollback(err))
 					return
 				}
+				// A rollback candidate before the write: a failure after Grafana
+				// applied it (lost response) must still be undone. Renaming an
+				// integration that wasn't renamed back to its own name is harmless.
 				if renaming {
 					renamedUIDs = append(renamedUIDs, uid)
+				}
+				if err := r.client.UpdateContactPointIntegration(ctx, uid, ci); err != nil {
+					resp.Diagnostics.AddError("Failed to update contact point integration", rollback(err))
+					return
 				}
 				plan.Integrations[i].UID = types.StringValue(uid)
 				continue

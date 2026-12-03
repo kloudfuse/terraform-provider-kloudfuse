@@ -46,6 +46,9 @@ type fakeNotifications struct {
 	// succeeded (-1: never), unapplied, with 500.
 	failContactPointPutsAfter int
 	contactPointPuts          int
+	// loseContactPointPutResponse applies the next contact point PUT, then
+	// answers 500 (a write that landed though the client saw a failure).
+	loseContactPointPutResponse bool
 	// refuseMuteDelete answers mute timing deletes with 409 (a rule uses it).
 	refuseMuteDelete bool
 	// loseTemplatePutResponse applies the next template PUT, then answers 502.
@@ -231,6 +234,8 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 			return
 		}
 		n.keepSecrets(&ci, stored)
+		lose := n.loseContactPointPutResponse
+		n.loseContactPointPutResponse = false
 		oldName := stored.Name
 		ci.UID = stored.UID
 		*stored = ci
@@ -248,6 +253,10 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 					ns["receiver"] = ci.Name
 				}
 			}
+		}
+		if lose {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "response lost"})
+			return
 		}
 		writeJSON(w, http.StatusAccepted, map[string]string{"message": "contactpoint updated"})
 	case len(seg) == 1 && r.Method == http.MethodDelete:
