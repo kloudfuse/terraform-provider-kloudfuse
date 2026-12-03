@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -21,9 +22,12 @@ type APMService struct {
 // Kloudfuse alert editor's picker does.
 const APMServicesWindow = time.Hour
 
+// noServicesFound is trace-query-service's answer when no service reported.
+const noServicesFound = "No services found"
+
 // ListAPMServices returns the APM services that reported in the last hour
 // (trace-query-service's services query at /v1/trace/query, as the UI
-// reads it), sorted by name then hash.
+// reads it), sorted by name then hash. None reported is an empty list.
 func (c *Client) ListAPMServices(ctx context.Context, now time.Time) ([]APMService, error) {
 	query := fmt.Sprintf(`{ services(durationSecs: %d, kfSource: "apm", timestamp: %q) { data { hash kfType labels name } } }`,
 		int(APMServicesWindow.Seconds()), now.UTC().Format(time.RFC3339))
@@ -46,7 +50,11 @@ func (c *Client) ListAPMServices(ctx context.Context, now time.Time) ([]APMServi
 		return nil, err
 	}
 	if len(out.Errors) > 0 {
-		return nil, errors.New("listing APM services: " + out.Errors[0].Message)
+		// trace-query-service reports an empty result as this error.
+		if strings.EqualFold(strings.TrimSpace(out.Errors[0].Message), noServicesFound) {
+			return nil, nil
+		}
+		return nil, errors.New(out.Errors[0].Message)
 	}
 	var services []APMService
 	for _, s := range out.Data.Services.Data {

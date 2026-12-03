@@ -57,6 +57,12 @@ func (f *fakeUMS) serveTraceQuery(w http.ResponseWriter, r *http.Request) {
 		}
 		data = append(data, map[string]any{"name": s.Name, "hash": s.Hash, "kfType": s.KfType, "labels": labels})
 	}
+	if len(data) == 0 {
+		// As trace-query-service answers when no service reported.
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"services": nil},
+			"errors": []map[string]string{{"message": "No services found"}}})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"services": map[string]any{"data": data}}})
 }
 

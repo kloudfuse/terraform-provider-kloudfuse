@@ -172,6 +172,24 @@ resource "kloudfuse_alert" "test" {
 	})
 }
 
+// With no APM data at all, trace-query-service answers "No services found"
+// as an error; the data source reports the service as not found.
+func TestAPMServiceDataSource_NoServices(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withAPM(func(a *fakeAPM) { a.services = nil })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+data "kloudfuse_apm_service" "x" {
+  name = "checkout"
+}
+`,
+			ExpectError: regexp.MustCompile(`(?s)No APM service named "checkout" reported in the last\s+hour`),
+		}},
+	})
+}
+
 func TestAPMServiceDataSource_Errors(t *testing.T) {
 	ums := newFakeUMS(t)
 	ds := func(body string) string {
