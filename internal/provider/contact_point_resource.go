@@ -570,15 +570,16 @@ func (r *ContactPointResource) renameRouting(ctx context.Context, from, to strin
 		// A rule Terraform manages is written as Terraform; any other rule
 		// without the Terraform header, so the write doesn't mark it managed.
 		// The marker is read again right before the write (the up-front read
-		// only proves the lookup works), and a header-less write refused
-		// because the rule was locked meanwhile is retried as Terraform: the
-		// rule is Terraform's now, and the rename must reach it.
+		// only proves the lookup works), and a header-less write refused by
+		// the lock (managed_by_terraform, not any 409) because the rule was
+		// locked meanwhile is retried as Terraform: the rule is Terraform's
+		// now, and the rename must reach it.
 		managed := managedRules[rule.UID()]
 		if now, err := r.client.IsManagedObject(ctx, client.ManagedTypeAlertRule, rule.UID()); err == nil {
 			managed = now
 		}
 		err := r.client.UpdateAlertRule(ctx, rule, managed)
-		if err != nil && !managed && client.IsConflict(err) {
+		if err != nil && !managed && client.IsManagedConflict(err) {
 			err = r.client.UpdateAlertRule(ctx, rule, true)
 		}
 		if err != nil {

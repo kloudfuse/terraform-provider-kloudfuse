@@ -75,6 +75,11 @@ type fakeUMS struct {
 	// times (a lock appearing between two reads).
 	markAfterGets map[string]int
 	markerGets    map[string]int
+	// lockOnHeaderlessPut: the first header-less PUT of this alert rule uid
+	// locks the rule just before it is checked (a lock racing the write).
+	lockOnHeaderlessPut string
+	// conflictOnRulePut: PUTs of this alert rule uid answer a plain 409.
+	conflictOnRulePut string
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool

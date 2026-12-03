@@ -134,6 +134,9 @@ type APIError struct {
 	Path       string
 	StatusCode int
 	Body       string
+	// RawBody is the response body as received (truncated), for callers that
+	// need a field Body's message extraction drops.
+	RawBody string
 }
 
 func (e *APIError) Error() string {
@@ -149,6 +152,20 @@ func IsNotFound(err error) bool { return hasStatus(err, http.StatusNotFound) }
 
 // IsConflict reports whether err is a 409 from the API.
 func IsConflict(err error) bool { return hasStatus(err, http.StatusConflict) }
+
+// IsManagedConflict reports whether err is user-mgmt-service's "Managed by
+// Terraform" refusal (409 with error managed_by_terraform), as opposed to any
+// other conflict.
+func IsManagedConflict(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		return false
+	}
+	var body struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal([]byte(apiErr.RawBody), &body) == nil && body.Error == "managed_by_terraform"
+}
 
 func hasStatus(err error, code int) bool {
 	var apiErr *APIError
@@ -359,7 +376,7 @@ func readError(resp *http.Response, method, path string) *APIError {
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	_, _ = io.Copy(io.Discard, resp.Body)
-	return &APIError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: errorMessage(data)}
+	return &APIError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: errorMessage(data), RawBody: string(data)}
 }
 
 // errorMessage extracts {"message": "..."} or {"error": "..."} when present,
