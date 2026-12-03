@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"regexp"
+	"sort"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -973,6 +977,191 @@ func TestAlert_GroupIntervalDrift(t *testing.T) {
 					return nil
 				},
 			},
+		},
+	})
+}
+
+// TestAccAlerts creates a metrics alert with a warning on a real install and
+// checks it lands in its own Terraform group, carries the lock (writes
+// without the Terraform header refused on the provisioning and ruler
+// routes), then edits it, moves it to another folder, drops the warning,
+// switches it to anomaly detection, imports it and destroys it. Needs
+// TF_ACC=1 and an Admin token.
+func TestAccAlerts(t *testing.T) {
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	uid := "tfacc" + suffix[len(suffix)-10:]
+	group := "tf_" + uid
+	cfg := func(folder, detection, warning, every string, threshold int) string {
+		return `
+resource "kloudfuse_folder" "a" {
+  title = "tf-acc-alerts-a-` + suffix + `"
+}
+
+resource "kloudfuse_folder" "b" {
+  title = "tf-acc-alerts-b-` + suffix + `"
+}
+
+resource "kloudfuse_contact_point" "c" {
+  name = "tf-acc-alerts-cp-` + suffix + `"
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "tf-acc@example.invalid" })
+  }
+}
+
+resource "kloudfuse_alert" "test" {
+  uid    = "` + uid + `"
+  title  = "tf-acc alert ` + suffix + `"
+  folder = kloudfuse_folder.` + folder + `.uid
+  metrics { query = "sum(rate(kf_ingester_requests_total[5m]))" }
+` + detection + `
+  condition {
+    operator  = "gt"
+    threshold = ` + fmt.Sprint(threshold) + `
+  }
+  window         = "10m"
+  evaluate_every = "` + every + `"
+` + warning + `
+  contact_points = [kloudfuse_contact_point.c.name]
+  labels         = { team = "tf-acc" }
+  summary        = "tf-acc test alert"
+}
+`
+	}
+	warn := `
+  warning { threshold = 50 }
+`
+	reducer := `
+`
+	// The rules in a folder's group, read through the ruler API.
+	groupRules := func(s *terraform.State, folderAddr string) ([]string, string, error) {
+		folder := s.RootModule().Resources[folderAddr].Primary.Attributes["uid"]
+		code, body := rawRequest(t, http.MethodGet, "/grafana/api/ruler/grafana/api/v1/rules/"+folder+"/"+group+"?subtype=cortex", nil)
+		if code == http.StatusNotFound {
+			return nil, folder, nil
+		}
+		if code != http.StatusOK {
+			return nil, folder, fmt.Errorf("reading group: %d %s", code, body)
+		}
+		var g struct {
+			Interval string `json:"interval"`
+			Rules    []struct {
+				GrafanaAlert struct {
+					UID string `json:"uid"`
+				} `json:"grafana_alert"`
+			} `json:"rules"`
+		}
+		if err := json.Unmarshal([]byte(body), &g); err != nil {
+			return nil, folder, err
+		}
+		var uids []string
+		for _, r := range g.Rules {
+			uids = append(uids, r.GrafanaAlert.UID)
+		}
+		return uids, folder + " interval=" + g.Interval, nil
+	}
+	expectGroup := func(folderAddr string, want ...string) resource.TestCheckFunc {
+		return func(s *terraform.State) error {
+			got, where, err := groupRules(s, folderAddr)
+			if err != nil {
+				return err
+			}
+			sort.Strings(got)
+			sort.Strings(want)
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				return fmt.Errorf("group %s in %s holds %v, want %v", group, where, got, want)
+			}
+			return nil
+		}
+	}
+	locked := func(s *terraform.State) error {
+		folder := s.RootModule().Resources["kloudfuse_folder.a"].Primary.Attributes["uid"]
+		ruleBody := []byte(`{"title":"edited in UI","folderUID":"` + folder + `","ruleGroup":"` + group + `","condition":"C","data":[],"for":"0s","noDataState":"NoData","execErrState":"Error"}`)
+		checks := []struct {
+			what, method, path string
+			body               []byte
+		}{
+			{"rule edit", http.MethodPut, "/grafana/api/v1/provisioning/alert-rules/" + uid, ruleBody},
+			{"rule delete", http.MethodDelete, "/grafana/api/v1/provisioning/alert-rules/" + uid, nil},
+			{"warning rule delete", http.MethodDelete, "/grafana/api/v1/provisioning/alert-rules/" + uid + "-w", nil},
+			{"new rule in the group", http.MethodPost, "/grafana/api/v1/provisioning/alert-rules", ruleBody},
+			{"group replace (pause, bulk delete)", http.MethodPut, "/grafana/api/v1/provisioning/folder/" + folder + "/rule-groups/" + group,
+				[]byte(`{"title":"` + group + `","interval":60,"rules":[]}`)},
+			{"ruler group write (Grafana UI)", http.MethodPost, "/grafana/api/ruler/grafana/api/v1/rules/" + folder,
+				[]byte(`{"name":"` + group + `","interval":"1m","rules":[]}`)},
+			{"ruler group delete", http.MethodDelete, "/grafana/api/ruler/grafana/api/v1/rules/" + folder + "/" + group, nil},
+		}
+		for _, c := range checks {
+			if code, body := rawRequest(t, c.method, c.path, c.body); code != http.StatusConflict {
+				return fmt.Errorf("%s without the Terraform header: got %d %s, want 409", c.what, code, body)
+			}
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("a", reducer, warn, "1m", 100),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(alertAddr, "warning_uid", uid+"-w"),
+					resource.TestCheckResourceAttr(alertAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(alertAddr, "in_sync", "true"),
+					expectGroup("kloudfuse_folder.a", uid, uid+"-w"),
+					locked,
+				),
+			},
+			// Grafana's own additions aren't drift.
+			{Config: cfg("a", reducer, warn, "1m", 100), PlanOnly: true},
+			{
+				// Edit in place: threshold and cadence (group interval).
+				Config: cfg("a", reducer, warn, "5m", 200),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: func(s *terraform.State) error {
+					_, where, err := groupRules(s, "kloudfuse_folder.a")
+					if err != nil {
+						return err
+					}
+					if !strings.HasSuffix(where, "interval=5m") {
+						return fmt.Errorf("group interval not updated: %s", where)
+					}
+					return nil
+				},
+			},
+			{
+				// Move to the other folder: the group goes with it.
+				Config: cfg("b", reducer, warn, "5m", 200),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectGroup("kloudfuse_folder.b", uid, uid+"-w"),
+					expectGroup("kloudfuse_folder.a"),
+					resource.TestCheckResourceAttr(alertAddr, "managed", "true"),
+				),
+			},
+			{
+				// Drop the warning.
+				Config: cfg("b", reducer, "", "5m", 200),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectGroup("kloudfuse_folder.b", uid),
+					resource.TestCheckNoResourceAttr(alertAddr, "warning_uid"),
+				),
+			},
+			{
+				// Switch to anomaly detection.
+				Config: cfg("b", `
+  anomaly {
+    algorithm = "basic"
+    bound     = "2"
+    band      = "both"
+    window    = "1h"
+  }
+`, "", "5m", 20),
+				Check: resource.TestCheckResourceAttr(alertAddr, "in_sync", "true"),
+			},
+			{ResourceName: alertAddr, ImportState: true, ImportStateId: uid, ImportStateVerify: true,
+				ImportStateVerifyIgnore: []string{"managed", "in_sync"}},
 		},
 	})
 }
