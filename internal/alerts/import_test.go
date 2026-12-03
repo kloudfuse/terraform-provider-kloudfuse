@@ -37,6 +37,18 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 				}
 				return
 			}
+			// RUM: a performance-chart alert, and = with != on one facet
+			// (which firebird runs as != for both), are refused.
+			if r := f.TF.Rum; r != nil && (r.SeriesOperation != "" || f.Name == "rum_eq_neq_same_facet") {
+				want := "has both = and != filters"
+				if r.SeriesOperation != "" {
+					want = "created from a RUM performance chart and watches the error rate (errorSeries)"
+				}
+				if _, err := FromRules(main, warning, ReadOptions{IntervalSecs: 60, DatasourceUID: f.datasource().UID}); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("RUM import: %v", err)
+				}
+				return
+			}
 			if f.TF.APM != nil && !HasExtraData(f.TF.APM.KPI) {
 				// Without extraData (errors/s) the editors reopen it only as a raw query; import refuses it.
 				if _, err := FromRules(main, warning, ReadOptions{IntervalSecs: 60}); err == nil || !strings.Contains(err.Error(), "no readable APM extraData") {
@@ -122,9 +134,9 @@ func TestImport_Refusals(t *testing.T) {
 		t.Errorf("no version: %v", err)
 	}
 	r = base()
-	r.Annotations["ruleType"] = "rum"
-	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs, APM, events and traces alerts only") {
-		t.Errorf("rum: %v", err)
+	r.Annotations["ruleType"] = "synthetics"
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs, APM, events, traces and RUM alerts only") {
+		t.Errorf("unknown stream: %v", err)
 	}
 	// LogQL logs rules, by their extraData or legacy's logQL annotation.
 	for _, ann := range []map[string]string{
@@ -496,5 +508,61 @@ func TestImport_TracesChecks(t *testing.T) {
 	main.Annotations["alertType"] = "outliers"
 	if _, err := FromRules(main, nil, opts); err == nil || !strings.Contains(err.Error(), "threshold detection only") {
 		t.Errorf("outliers: %v", err)
+	}
+}
+
+// A RUM rule whose extraData has no searchBarState chips (legacy's) reads
+// its filters from the flat maps, as rumFilterToQueryFilters does.
+func TestImport_RumFiltersFromLegacyMaps(t *testing.T) {
+	var f fixture
+	for _, fx := range loadFixtures(t) {
+		if fx.Name == "rum_filters_all_ops" {
+			f = fx
+		}
+	}
+	main, _, err := BuildRules(f.spec(t), f.datasource())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Empty queries[0]'s chips, keeping the document's key order.
+	extra := main.Annotations["extraData"]
+	start := strings.Index(extra, `"searchBarState":{"filters":[`) + len(`"searchBarState":{"filters":[`)
+	end := strings.Index(extra, `]},"visualizeAs"`)
+	main.Annotations["extraData"] = extra[:start] + extra[end:]
+	s, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, DatasourceUID: "kfuse-rum-ds"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := s.Stream.(Rum)
+	want := []Filter{
+		{Attribute: "browser.name", Operator: "=", Values: []string{"Chrome", "Firefox"}},
+		{Attribute: "geo.country", Operator: "!=", Values: []string{"US", "CA"}},
+		{Attribute: "view.url_path", Operator: "=~", Values: []string{"/checkout.*", "a OR b"}},
+	}
+	if len(r.Filters) != 8 || !reflect.DeepEqual(r.Filters[:2], want[:2]) || r.Filters[5].Values[0] != "1500.5" || r.Filters[6].Values[0] != "10000" {
+		t.Errorf("filters = %+v", r.Filters)
+	}
+}
+
+// Numbers print as JavaScript prints them; RUM escapes every control character.
+func TestRum_NumbersAndEscaping(t *testing.T) {
+	for in, want := range map[string]string{"1500.50": "1500.5", "1e4": "10000", "1e21": "1e+21", "-0": "0", "0.0000001": "1e-7", "+5": "5", ".5": "0.5"} {
+		n, ok := jsParseFloat(in)
+		if !ok || jsNumber(n).String() != want {
+			t.Errorf("%s -> %v %s, want %s", in, ok, jsNumber(n).String(), want)
+		}
+	}
+	for _, in := range []string{"1e400", "Infinity", "abc", ""} {
+		if _, ok := jsParseFloat(in); ok {
+			t.Errorf("%q read as a finite number", in)
+		}
+	}
+	got := rumFilterQuery(rumFilterMapsOf(chips([]Filter{{Attribute: "view.name", Operator: "=", Values: []string{"a\x1bb"}}})), "")
+	if !strings.Contains(got, `value: "a\u001Bb"`) {
+		t.Errorf("control character not escaped: %s", got)
+	}
+	errs := Rum{Filters: []Filter{{Attribute: "view.loading_time", Operator: ">=", Values: []string{"1e400"}}}}.Validate(&Spec{Detection: Detection{Type: TypeThreshold}})
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "out of range") {
+		t.Errorf("1e400: %v", errs)
 	}
 }

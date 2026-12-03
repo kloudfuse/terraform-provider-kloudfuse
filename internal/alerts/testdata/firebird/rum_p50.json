@@ -1,0 +1,135 @@
+{
+  "name": "rum_p50",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "rum",
+    "query": "",
+    "rum": {
+      "application": "app-web-1",
+      "aggregate": "p50",
+      "measure": "view.loading_time"
+    },
+    "condition": {
+      "threshold": 1006
+    }
+  },
+  "expected": {
+    "evalInterval": "1m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "rum",
+        "created": "2026-12-03T18:53:34.365Z",
+        "extraData": "{\"formulas\":[],\"queries\":[{\"advancedGroupBys\":[{\"by\":\"*\",\"limitTo\":\"top\",\"limitToValue\":10,\"sortAggregation\":\"percentile50\",\"sortField\":\"view.loading_time\"}],\"groupBys\":[\"*\"],\"isActive\":true,\"limitTo\":\"top\",\"limitToValue\":10,\"measure\":\"view.loading_time\",\"multiAggregations\":[{\"measure\":\"view.loading_time\",\"operation\":\"percentile50\"}],\"operation\":\"percentile50\",\"queryKey\":\"a\",\"rollup\":\"auto\",\"searchBarState\":{\"filters\":[]},\"visualizeAs\":\"list\"}],\"queryType\":\"query\",\"rumSpecificData\":{\"applicationFilter\":\"app-web-1\",\"eventType\":\"VIEW\",\"rumQueryType\":\"query\",\"searches\":[{\"advancedGroupBys\":[{\"by\":\"*\",\"limitTo\":\"top\",\"limitToValue\":10,\"sortAggregation\":\"percentile50\",\"sortField\":\"view.loading_time\"}],\"groupBys\":[\"*\"],\"isActive\":true,\"limitTo\":\"top\",\"limitToValue\":10,\"measure\":\"view.loading_time\",\"multiAggregations\":[{\"measure\":\"view.loading_time\",\"operation\":\"percentile50\"}],\"operation\":\"percentile50\",\"queryKey\":\"a\",\"rollup\":\"auto\",\"searchBarState\":{\"filters\":[]},\"visualizeAs\":\"list\"}]}}",
+        "forWindow": "5m"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-rum-ds",
+          "model": {
+            "datasource": {
+              "type": "rum",
+              "uid": "kfuse-rum-ds"
+            },
+            "expr": "{\"operationName\":null,\"query\":\"\\n    query {\\n      timeSeries(\\n        eventType: VIEW,\\n        timestamp: \\\"2026-12-03T18:53:34.365Z\\\",\\n        durationSecs: 300,\\n        filter: {and: [{attributeFilter: {eq: {key: \\\"application.id\\\", value: \\\"app-web-1\\\"}}}]},\\n        rollupSeconds: 20,\\n        aggregate: { field: \\\"view.loading_time\\\", aggregation: \\\"percentile50\\\" },\\n        groupBy: []\\n      ) {\\n        dimensions,\\n        points {\\n          ts,\\n          value,\\n        }\\n      }\\n    }\\n  \",\"variables\":{}}",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 300,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "last",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    1006
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "last"
+                },
+                "type": "query"
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}

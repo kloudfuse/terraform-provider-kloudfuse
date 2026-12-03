@@ -1,0 +1,154 @@
+{
+  "name": "rum_group_limit",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "rum",
+    "query": "",
+    "rum": {
+      "application": "app-web-1",
+      "aggregate": "p75",
+      "measure": "view.largest_contentful_paint",
+      "group_by": [
+        "view.url_path",
+        "browser.name"
+      ],
+      "limit": {
+        "direction": "bottom",
+        "count": 25
+      },
+      "roll_up": "5m"
+    },
+    "condition": {
+      "reducer": "max",
+      "threshold": 2500,
+      "recovery_threshold": 2000
+    },
+    "window": "1h",
+    "evaluate_every": "5m"
+  },
+  "expected": {
+    "evalInterval": "5m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "rum",
+        "created": "2026-12-03T18:53:34.403Z",
+        "extraData": "{\"formulas\":[],\"queries\":[{\"advancedGroupBys\":[{\"by\":\"view.url_path\",\"limitTo\":\"bottom\",\"limitToValue\":25,\"sortAggregation\":\"percentile75\",\"sortField\":\"view.largest_contentful_paint\"},{\"by\":\"browser.name\",\"limitTo\":\"bottom\",\"limitToValue\":25,\"sortAggregation\":\"percentile75\",\"sortField\":\"view.largest_contentful_paint\"}],\"groupBys\":[\"view.url_path\",\"browser.name\"],\"isActive\":true,\"limitTo\":\"bottom\",\"limitToValue\":25,\"measure\":\"view.largest_contentful_paint\",\"multiAggregations\":[{\"measure\":\"view.largest_contentful_paint\",\"operation\":\"percentile75\"}],\"operation\":\"percentile75\",\"queryKey\":\"a\",\"rollup\":\"5m\",\"searchBarState\":{\"filters\":[]},\"visualizeAs\":\"list\"}],\"queryType\":\"query\",\"rumSpecificData\":{\"applicationFilter\":\"app-web-1\",\"eventType\":\"VIEW\",\"rumQueryType\":\"query\",\"searches\":[{\"advancedGroupBys\":[{\"by\":\"view.url_path\",\"limitTo\":\"bottom\",\"limitToValue\":25,\"sortAggregation\":\"percentile75\",\"sortField\":\"view.largest_contentful_paint\"},{\"by\":\"browser.name\",\"limitTo\":\"bottom\",\"limitToValue\":25,\"sortAggregation\":\"percentile75\",\"sortField\":\"view.largest_contentful_paint\"}],\"groupBys\":[\"view.url_path\",\"browser.name\"],\"isActive\":true,\"limitTo\":\"bottom\",\"limitToValue\":25,\"measure\":\"view.largest_contentful_paint\",\"multiAggregations\":[{\"measure\":\"view.largest_contentful_paint\",\"operation\":\"percentile75\"}],\"operation\":\"percentile75\",\"queryKey\":\"a\",\"rollup\":\"5m\",\"searchBarState\":{\"filters\":[]},\"visualizeAs\":\"list\"}]}}",
+        "forWindow": "1h"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-rum-ds",
+          "model": {
+            "datasource": {
+              "type": "rum",
+              "uid": "kfuse-rum-ds"
+            },
+            "expr": "{\"operationName\":null,\"query\":\"\\n    query {\\n      timeSeries(\\n        eventType: VIEW,\\n        timestamp: \\\"2026-12-03T18:53:34.403Z\\\",\\n        durationSecs: 3600,\\n        filter: {and: [{attributeFilter: {eq: {key: \\\"application.id\\\", value: \\\"app-web-1\\\"}}}]},\\n        rollupSeconds: 300,\\n        aggregate: { field: \\\"view.largest_contentful_paint\\\", aggregation: \\\"percentile75\\\" },\\n        groupBy: [{ field: \\\"view.url_path\\\", limit: 25, sort: { order: \\\"bottom\\\", aggregation: \\\"percentile75\\\", field: \\\"view.largest_contentful_paint\\\" } }, { field: \\\"browser.name\\\", limit: 25, sort: { order: \\\"bottom\\\", aggregation: \\\"percentile75\\\", field: \\\"view.largest_contentful_paint\\\" } }]\\n      ) {\\n        dimensions,\\n        points {\\n          ts,\\n          value,\\n        }\\n      }\\n    }\\n  \",\"variables\":{}}",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 3600,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "max",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    2500
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "max"
+                },
+                "type": "query",
+                "unloadEvaluator": {
+                  "params": [
+                    2000
+                  ],
+                  "type": "lt"
+                }
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}

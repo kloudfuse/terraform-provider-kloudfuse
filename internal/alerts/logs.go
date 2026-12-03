@@ -382,6 +382,8 @@ func StreamFor(ruleType string) Stream {
 		return Events{}
 	case "traces":
 		return Traces{}
+	case "rum":
+		return Rum{}
 	}
 	return nil
 }

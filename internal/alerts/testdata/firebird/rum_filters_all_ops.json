@@ -1,0 +1,194 @@
+{
+  "name": "rum_filters_all_ops",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "rum",
+    "query": "",
+    "rum": {
+      "application": "app-web-1",
+      "event_type": "VIEW",
+      "filters": [
+        {
+          "attribute": "browser.name",
+          "operator": "=",
+          "values": [
+            "Chrome",
+            "Firefox"
+          ]
+        },
+        {
+          "attribute": "geo.country",
+          "operator": "!=",
+          "values": [
+            "US",
+            "CA"
+          ]
+        },
+        {
+          "attribute": "view.url_path",
+          "operator": "=~",
+          "values": [
+            "/checkout.*"
+          ]
+        },
+        {
+          "attribute": "view.name",
+          "operator": "=~",
+          "values": [
+            "a OR b"
+          ]
+        },
+        {
+          "attribute": "os.name",
+          "operator": "!~",
+          "values": [
+            "iOS.*"
+          ]
+        },
+        {
+          "attribute": "view.loading_time",
+          "operator": ">=",
+          "values": [
+            "1500.50"
+          ]
+        },
+        {
+          "attribute": "view.loading_time",
+          "operator": "<=",
+          "values": [
+            "1e4"
+          ]
+        },
+        {
+          "attribute": "view.error.count",
+          "operator": ">=",
+          "values": [
+            "1"
+          ]
+        }
+      ]
+    },
+    "condition": {
+      "threshold": 3
+    }
+  },
+  "expected": {
+    "evalInterval": "1m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "rum",
+        "created": "2026-12-03T18:53:34.390Z",
+        "extraData": "{\"formulas\":[],\"queries\":[{\"advancedGroupBys\":[{\"by\":\"*\",\"limitTo\":\"top\",\"limitToValue\":10,\"sortAggregation\":\"count\",\"sortField\":\"*\"}],\"groupBys\":[\"*\"],\"isActive\":true,\"limitTo\":\"top\",\"limitToValue\":10,\"measure\":null,\"multiAggregations\":[{\"measure\":null,\"operation\":\"count\"}],\"operation\":\"count\",\"queryKey\":\"a\",\"rollup\":\"auto\",\"searchBarState\":{\"filters\":[{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"browser.name\",\"operator\":\"=\",\"values\":{\"Chrome\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"browser.name\",\"operator\":\"=\",\"values\":{\"Firefox\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"geo.country\",\"operator\":\"!=\",\"values\":{\"US\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"geo.country\",\"operator\":\"!=\",\"values\":{\"CA\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.url_path\",\"operator\":\"=~\",\"values\":{\"/checkout.*\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.name\",\"operator\":\"=~\",\"values\":{\"a OR b\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"os.name\",\"operator\":\"!~\",\"values\":{\"iOS.*\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.loading_time\",\"operator\":\">=\",\"values\":{\"1500.50\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.loading_time\",\"operator\":\"<=\",\"values\":{\"1e4\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.error.count\",\"operator\":\">=\",\"values\":{\"1\":1}}}]},\"visualizeAs\":\"list\"}],\"queryType\":\"query\",\"rumSpecificData\":{\"applicationFilter\":\"app-web-1\",\"eventType\":\"VIEW\",\"facetRegex\":[{\"isEqual\":true,\"name\":\"view.url_path\",\"value\":\"/checkout.*\"},{\"isEqual\":true,\"name\":\"view.name\",\"value\":\"a OR b\"},{\"isEqual\":false,\"name\":\"os.name\",\"value\":\"iOS.*\"}],\"selectedFacetRangeByName\":{\"view.loading_time\":{\"lower\":1500.5,\"upper\":10000},\"view.error.count\":{\"lower\":1}},\"selectedFacetValuesByName\":{\"browser.name\":{\"Chrome\":1,\"Firefox\":1},\"geo.country\":{\"US\":0,\"CA\":0}},\"rumQueryType\":\"query\",\"searches\":[{\"advancedGroupBys\":[{\"by\":\"*\",\"limitTo\":\"top\",\"limitToValue\":10,\"sortAggregation\":\"count\",\"sortField\":\"*\"}],\"groupBys\":[\"*\"],\"isActive\":true,\"limitTo\":\"top\",\"limitToValue\":10,\"measure\":null,\"multiAggregations\":[{\"measure\":null,\"operation\":\"count\"}],\"operation\":\"count\",\"queryKey\":\"a\",\"rollup\":\"auto\",\"searchBarState\":{\"filters\":[{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"browser.name\",\"operator\":\"=\",\"values\":{\"Chrome\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"browser.name\",\"operator\":\"=\",\"values\":{\"Firefox\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"geo.country\",\"operator\":\"!=\",\"values\":{\"US\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"geo.country\",\"operator\":\"!=\",\"values\":{\"CA\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.url_path\",\"operator\":\"=~\",\"values\":{\"/checkout.*\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.name\",\"operator\":\"=~\",\"values\":{\"a OR b\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"os.name\",\"operator\":\"!~\",\"values\":{\"iOS.*\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.loading_time\",\"operator\":\">=\",\"values\":{\"1500.50\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.loading_time\",\"operator\":\"<=\",\"values\":{\"1e4\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"view.error.count\",\"operator\":\">=\",\"values\":{\"1\":1}}}]},\"visualizeAs\":\"list\"}]}}",
+        "forWindow": "5m"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-rum-ds",
+          "model": {
+            "datasource": {
+              "type": "rum",
+              "uid": "kfuse-rum-ds"
+            },
+            "expr": "{\"operationName\":null,\"query\":\"\\n    query {\\n      timeSeries(\\n        eventType: VIEW,\\n        timestamp: \\\"2026-12-03T18:53:34.390Z\\\",\\n        durationSecs: 300,\\n        filter: {and: [{or: [{attributeFilter: {eq: {key: \\\"browser.name\\\", value: \\\"Chrome\\\"}}}{attributeFilter: {eq: {key: \\\"browser.name\\\", value: \\\"Firefox\\\"}}}]}{and: [{attributeFilter: {neq: {key: \\\"geo.country\\\", value: \\\"US\\\"}}}{attributeFilter: {neq: {key: \\\"geo.country\\\", value: \\\"CA\\\"}}}]}{rangeFilter: {key: \\\"view.loading_time\\\", min: 1500.5, max: 10000}}{rangeFilter: {key: \\\"view.error.count\\\", min: 1, max: null}}{attributeFilter: {eq: {key: \\\"application.id\\\", value: \\\"app-web-1\\\"}}}{attributeFilter: {regex: {key: \\\"view.url_path\\\", value: \\\"/checkout.*\\\"}}}{or: [{attributeFilter: {regex: {key: \\\"view.name\\\", value: \\\"a\\\"}}}{attributeFilter: {regex: {key: \\\"view.name\\\", value: \\\"b\\\"}}}]}{attributeFilter: {nregex: {key: \\\"os.name\\\", value: \\\"iOS.*\\\"}}}]},\\n        rollupSeconds: 20,\\n        aggregate: { field: \\\"*\\\", aggregation: \\\"count\\\" },\\n        groupBy: []\\n      ) {\\n        dimensions,\\n        points {\\n          ts,\\n          value,\\n        }\\n      }\\n    }\\n  \",\"variables\":{}}",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 300,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "last",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    3
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "last"
+                },
+                "type": "query"
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}
