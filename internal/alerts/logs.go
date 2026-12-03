@@ -245,8 +245,8 @@ func (l Logs) Validate(s *Spec) []error {
 			errs = append(errs, fmt.Errorf("anomaly.algorithm: logs alerts offer the basic and agile algorithms"))
 		}
 	}
-	if d.Type != TypeThreshold && holdsDetectionStage(l.Query) {
-		errs = append(errs, fmt.Errorf("logs.query: the query already holds a detection stage, and %s detection would add a second, which the backend fails; remove it from the query", d.Type))
+	if holdsDetectionStage(l.Query) {
+		errs = append(errs, fmt.Errorf("logs.query: the query holds a detection stage (outlier, anomaly or predict); give the base query and choose detection with an outliers, forecast or anomaly block"))
 	}
 	return errs
 }

@@ -262,8 +262,12 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				MarkdownDescription: "The logs stream: a FuseQL query on the Kloudfuse logs datasource (KfuseQLDatasource). " +
 					"Detection (outliers, forecast, anomaly) is appended to it as a pipe stage, and `timeslice auto` is " +
 					"replaced with the bucket the alert's `window` calls for, as the alert editor does. LogQL isn't " +
-					"supported. The provider checks only that the query is set: FuseQL syntax errors are reported by " +
-					"Grafana or the logs query service when the alert is written or evaluated.",
+					"supported.\n\n" +
+					"Refused at plan time for logs: a query holding a detection stage (`outlier`, `anomaly`, `predict`), a " +
+					"backslash outside quotes (the escaped form older UIs stored; write the query unescaped), `change` " +
+					"detection, anomaly algorithms other than `basic` and `agile`, `anomaly.band`, and `EvaluateAsZero` " +
+					"states. The provider doesn't parse FuseQL grammar: syntax errors are reported by Grafana or the logs " +
+					"query service when the alert is written or evaluated.",
 				Attributes: map[string]schema.Attribute{
 					"query": schema.StringAttribute{
 						MarkdownDescription: "The FuseQL query, without a detection stage, e.g. " +

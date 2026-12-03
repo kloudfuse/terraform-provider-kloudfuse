@@ -333,7 +333,9 @@ func TestAlertLogs_ValidationErrors(t *testing.T) {
   condition { threshold = 1 }`, `only available for metrics threshold and outliers`},
 		{`logs { query = "x | timeslice 1m | count by (_timeslice) | outlier (_count) by 60s" }
   outliers {}
-  condition {}`, `already holds a detection stage`},
+  condition {}`, `holds a detection stage`},
+		{`logs { query = "x | timeslice 1m | count by (_timeslice) | outlier (_count) by 60s" }
+  condition { threshold = 1 }`, `holds a detection stage`},
 		{`logs { query = "  " }
   condition { threshold = 1 }`, `the query is empty`},
 		{`logs { query = "a=\\\"x\\\" | count" }
