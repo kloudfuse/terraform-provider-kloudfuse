@@ -567,6 +567,62 @@ func TestAlert_RecreateTakesBackOrphanWarning(t *testing.T) {
 	})
 }
 
+// A new configuration naming the uid of a live alert is refused before
+// anything is deleted: the live alert keeps its warning rule.
+func TestAlert_CreateOnLiveUIDDeletesNothing(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	base := `
+  title  = "Live"
+  folder = "f1"
+  metrics { query = "up" }
+  condition {
+    reducer   = "last"
+    operator  = "gt"
+    threshold = 90
+  }
+  window         = "5m"
+  evaluate_every = "1m"
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// The live alert, with a warning.
+				Config: alertConfig(ums.URL(), `
+  uid = "live"`+base+`
+  warning { threshold = 75 }
+`),
+			},
+			{
+				// Forget it from state; a second configuration claims its uid
+				// without a warning.
+				Config: providerConfig(ums.URL()) + `
+removed {
+  from = kloudfuse_alert.test
+  lifecycle { destroy = false }
+}
+`,
+			},
+			{
+				Config: alertConfig(ums.URL(), `
+  uid = "live"`+base),
+				ExpectError: regexp.MustCompile(`Alert rule uid already in use`),
+				Check:       nil,
+			},
+			{
+				PreConfig: func() {
+					if ums.alertRule("live-w") == nil {
+						t.Error("the live alert's warning rule was deleted by a refused create")
+					}
+					ums.withNotif(func(n *fakeNotifications) { n.rules = nil })
+				},
+				Config: providerConfig(ums.URL()),
+			},
+		},
+	})
+}
+
 func TestAlert_Refusals(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.addFolder("f1", "Team A")

@@ -884,39 +884,50 @@ func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, 
 	// it back, keeping its uid, or deletes it first when the configuration
 	// no longer has a warning (before anything is saved, so a failed delete
 	// is retried by the next apply rather than forgotten).
+	// Read-only checks first: an orphan exists only when the main rule is
+	// gone, so a live alert at this uid is refused before anything is
+	// deleted.
+	if !r.checkUIDsFree(ctx, "create", &resp.Diagnostics, uid) {
+		return
+	}
 	orphan, err := r.orphanWarning(ctx, uid, plan.Folder.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to create alert", err.Error())
 		return
 	}
 	var owned []string
+	if orphan != nil {
+		owned = []string{orphan.UID}
+	}
 	switch {
 	case plan.Warning != nil && orphan != nil:
 		plan.WarningUID = types.StringValue(orphan.UID)
-		owned = []string{orphan.UID}
 	case plan.Warning != nil:
 		plan.WarningUID = types.StringValue(alerts.WarningUID(uid))
 	default:
 		plan.WarningUID = types.StringNull()
-		if orphan != nil {
-			if err := r.deleteRule(ctx, orphan.UID); err != nil {
-				resp.Diagnostics.AddError("Failed to create alert",
-					fmt.Sprintf("The warning rule %q left behind by the deleted alert couldn't be removed: %s", orphan.UID, err))
-				return
-			}
-		}
 	}
 	s, _ := plan.spec(ctx, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	warningToCheck := strVal(plan.WarningUID)
-	if len(owned) > 0 && warningToCheck == owned[0] {
+	if orphan != nil && warningToCheck == orphan.UID {
 		warningToCheck = ""
 	}
-	if !r.checkUIDsFree(ctx, "create", &resp.Diagnostics, uid, warningToCheck) ||
+	if !r.checkUIDsFree(ctx, "create", &resp.Diagnostics, warningToCheck) ||
 		!r.checkGroupOwned(ctx, "create", s.FolderUID, uid, owned, &resp.Diagnostics) {
 		return
+	}
+	// Only now, with every check passed: a left-behind warning the
+	// configuration no longer has is deleted before anything is saved, so a
+	// failed delete is retried by the next apply rather than forgotten.
+	if orphan != nil && plan.Warning == nil {
+		if err := r.deleteRule(ctx, orphan.UID); err != nil {
+			resp.Diagnostics.AddError("Failed to create alert",
+				fmt.Sprintf("The warning rule %q left behind by the deleted alert couldn't be removed: %s", orphan.UID, err))
+			return
+		}
 	}
 	s.Created = client.AlertCreatedStamp(time.Now())
 	rules, err := r.build(ctx, s)
