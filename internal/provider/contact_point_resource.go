@@ -295,6 +295,7 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 	}
 
 	var rules []client.AlertRule
+	managedRules := map[string]bool{}
 	if renaming {
 		var err error
 		if rules, err = r.client.ListAlertRules(ctx); err != nil {
@@ -312,6 +313,20 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 				fmt.Sprintf("Renaming %q to %q would overwrite the existing %q label on %s.", from, to, to,
 					strings.Join(conflicts, ", ")))
 			return
+		}
+		// Which of the rules to relabel Terraform manages, read before anything
+		// changes, so a failed lookup can't stop the rename halfway.
+		for _, rule := range rules {
+			if !client.SelectsContactPoint(rule, from) {
+				continue
+			}
+			m, err := r.client.IsManagedObject(ctx, client.ManagedTypeAlertRule, rule.UID())
+			if err != nil {
+				resp.Diagnostics.AddError("Failed to rename contact point",
+					fmt.Sprintf("Checking whether alert rule %q is managed by Terraform: %s. Nothing was changed.", rule.Title(), err))
+				return
+			}
+			managedRules[rule.UID()] = m
 		}
 		if taken, err := r.client.ListContactPointIntegrations(ctx, to); err != nil {
 			resp.Diagnostics.AddError("Failed to rename contact point", err.Error())
@@ -411,7 +426,7 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 
 	plan.Routed = types.BoolValue(true)
 	if renaming {
-		if err := r.renameRouting(ctx, from, to, mutes, rules); err != nil {
+		if err := r.renameRouting(ctx, from, to, mutes, rules, managedRules); err != nil {
 			resp.Diagnostics.AddError("Failed to move the contact point's routing to its new name", err.Error())
 			return
 		}
@@ -538,7 +553,7 @@ func (r *ContactPointResource) upsertRoute(ctx context.Context, name string, mut
 // renameRouting moves routing from `from` to `to` in the UI's order: route
 // the new label, relabel the alert rules, then retire the old label's route,
 // so no rule is ever labelled for a route that doesn't exist.
-func (r *ContactPointResource) renameRouting(ctx context.Context, from, to string, mutes []string, rules []client.AlertRule) error {
+func (r *ContactPointResource) renameRouting(ctx context.Context, from, to string, mutes []string, rules []client.AlertRule, managedRules map[string]bool) error {
 	if err := r.client.UpdatePolicyTree(ctx,
 		func(t client.PolicyTree) bool { return client.AddRenamedContactPointRoute(t, from, to, mutes) },
 		func(t client.PolicyTree) bool {
@@ -554,11 +569,7 @@ func (r *ContactPointResource) renameRouting(ctx context.Context, from, to strin
 		}
 		// A rule Terraform manages is written as Terraform; any other rule
 		// without the Terraform header, so the write doesn't mark it managed.
-		managed, err := r.client.IsManagedObject(ctx, client.ManagedTypeAlertRule, rule.UID())
-		if err != nil {
-			return fmt.Errorf("checking whether alert rule %q is managed by Terraform: %w", rule.Title(), err)
-		}
-		if err := r.client.UpdateAlertRule(ctx, rule, managed); err != nil {
+		if err := r.client.UpdateAlertRule(ctx, rule, managedRules[rule.UID()]); err != nil {
 			return fmt.Errorf("relabelling alert rule %q: %w", rule.Title(), err)
 		}
 	}
