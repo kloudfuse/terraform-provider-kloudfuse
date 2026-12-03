@@ -69,6 +69,13 @@ type fakeUMS struct {
 	// templates (fake_notifications_test.go).
 	notifications *fakeNotifications
 
+	// failMarkerGet makes GETs of this "type/name" marker answer 500.
+	failMarkerGet string
+	// markAfterGets sets a "type/name" marker once it has been read that many
+	// times (a lock appearing between two reads).
+	markAfterGets map[string]int
+	markerGets    map[string]int
+
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
 	// failMarks makes the next n lock PUTs return 500.
@@ -1525,6 +1532,20 @@ func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name 
 		f.markers[key] = true
 		_, _ = w.Write([]byte(`{"entity_type":"` + typ + `","entity_name":"` + name + `","managed_by":"terraform"}`))
 	case http.MethodGet:
+		if key == f.failMarkerGet {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		if f.markerGets == nil {
+			f.markerGets = map[string]int{}
+		}
+		f.markerGets[key]++
+		if n, ok := f.markAfterGets[key]; ok && f.markerGets[key] >= n {
+			if f.markers == nil {
+				f.markers = map[string]bool{}
+			}
+			f.markers[key] = true
+		}
 		if !f.markers[key] {
 			http.Error(w, "not managed", http.StatusNotFound)
 			return

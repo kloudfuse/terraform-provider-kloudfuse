@@ -371,6 +371,66 @@ resource "kloudfuse_contact_point" "test" {
 	})
 }
 
+// A rule that selects the contact point only through simplified routing
+// isn't relabelled (Grafana renames the receiver), so its marker isn't read:
+// a failing lookup for it doesn't block the rename. And a rule locked after
+// the up-front read is still relabelled, as Terraform.
+func TestContactPoint_RenameMarkerLookups(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration { type = "email" }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("oncall"),
+				Check: func(*terraform.State) error {
+					ums.withNotif(func(n *fakeNotifications) {
+						n.rules = append(n.rules, client.AlertRule{
+							"uid": "direct", "title": "Direct", "labels": map[string]any{}, "annotations": map[string]any{},
+							"notification_settings": map[string]any{"receiver": "oncall"},
+						})
+					})
+					seedRule(ums, "late", "Locked meanwhile", map[string]any{"oncall": "true"}, map[string]any{})
+					ums.mu.Lock()
+					ums.failMarkerGet = client.ManagedTypeAlertRule + "/direct"
+					// Unmanaged at the up-front read, locked by the time it's written.
+					ums.markAfterGets = map[string]int{client.ManagedTypeAlertRule + "/late": 2}
+					ums.mu.Unlock()
+					return nil
+				},
+			},
+			{
+				Config: cfg("pager"),
+				Check: func(*terraform.State) error {
+					if got := ums.rule("late").Labels()["pager"]; got != "true" {
+						return fmt.Errorf("late rule labels = %v", ums.rule("late").Labels())
+					}
+					var headers map[string]string
+					ums.withNotif(func(n *fakeNotifications) { headers = n.rulePutManagedBy })
+					if headers["late"] != "terraform" {
+						return fmt.Errorf("rule locked meanwhile written with %q, want the Terraform header", headers["late"])
+					}
+					if _, written := headers["direct"]; written {
+						return fmt.Errorf("simplified-routing rule was written")
+					}
+					return nil
+				},
+			},
+			{
+				PreConfig: func() { ums.withNotif(func(n *fakeNotifications) { n.rules = nil }) },
+				Config:    providerConfig(ums.URL()),
+			},
+		},
+	})
+}
+
 func TestContactPoint_RenameConflictRefused(t *testing.T) {
 	ums := newFakeUMS(t)
 	cfg := func(name string) string {
