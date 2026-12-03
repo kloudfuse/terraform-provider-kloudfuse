@@ -297,6 +297,14 @@ resource "kloudfuse_contact_point" "test" {
 					seedRule(ums, "r1", "High CPU", map[string]any{"oncall": "true", "team": "core"},
 						map[string]any{"warningContacts": `["oncall","other"]`})
 					seedRule(ums, "r2", "Unrelated", map[string]any{"team": "core"}, map[string]any{})
+					// r3 is a Terraform-managed alert (kloudfuse_alert); r1 was made in the UI.
+					seedRule(ums, "r3", "Managed", map[string]any{"oncall": "true"}, map[string]any{})
+					ums.mu.Lock()
+					if ums.markers == nil {
+						ums.markers = map[string]bool{}
+					}
+					ums.markers[client.ManagedTypeAlertRule+"/r3"] = true
+					ums.mu.Unlock()
 					return nil
 				},
 			},
@@ -312,6 +320,16 @@ resource "kloudfuse_contact_point" "test" {
 					}
 					if got := r1.Annotations()["warningContacts"]; got != `["oncall-primary","other"]` {
 						return fmt.Errorf("warningContacts = %v", got)
+					}
+					// Only the managed rule is written as Terraform: a Terraform
+					// write would mark the UI rule managed.
+					var headers map[string]string
+					ums.withNotif(func(n *fakeNotifications) { headers = n.rulePutManagedBy })
+					if h, ok := headers["r1"]; !ok || h != "" {
+						return fmt.Errorf("UI rule r1 written with %s = %q (written: %v)", client.HeaderManagedBy, h, ok)
+					}
+					if headers["r3"] != "terraform" || ums.rule("r3").Labels()["oncall-primary"] != "true" {
+						return fmt.Errorf("managed rule r3 written with %s = %q, labels %v", client.HeaderManagedBy, headers["r3"], ums.rule("r3").Labels())
 					}
 					if ums.routeOf("oncall") != nil || ums.routeOf("oncall-primary") == nil {
 						return fmt.Errorf("routes not moved")

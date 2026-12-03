@@ -31,6 +31,11 @@ const (
 	// objects only when this header is present. Older installs ignore it.
 	HeaderManagedBy = "X-Kloudfuse-Managed-By"
 	managedByValue  = "terraform"
+
+	// omitHeader as a header's value in a request's extra headers removes
+	// that header from the request (used to send a write without
+	// HeaderManagedBy).
+	omitHeader = "\x00omit"
 )
 
 // Config configures a Client.
@@ -293,6 +298,10 @@ func (c *Client) send(ctx context.Context, method, target string, headers map[st
 		req.Header.Set(HeaderManagedBy, managedByValue)
 	}
 	for k, v := range headers {
+		if v == omitHeader {
+			req.Header.Del(k)
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	return c.http.Do(req)

@@ -552,7 +552,13 @@ func (r *ContactPointResource) renameRouting(ctx context.Context, from, to strin
 		if !client.RelabelRule(rule, from, to) {
 			continue
 		}
-		if err := r.client.UpdateAlertRule(ctx, rule); err != nil {
+		// A rule Terraform manages is written as Terraform; any other rule
+		// without the Terraform header, so the write doesn't mark it managed.
+		managed, err := r.client.IsManagedObject(ctx, client.ManagedTypeAlertRule, rule.UID())
+		if err != nil {
+			return fmt.Errorf("checking whether alert rule %q is managed by Terraform: %w", rule.Title(), err)
+		}
+		if err := r.client.UpdateAlertRule(ctx, rule, managed); err != nil {
 			return fmt.Errorf("relabelling alert rule %q: %w", rule.Title(), err)
 		}
 	}

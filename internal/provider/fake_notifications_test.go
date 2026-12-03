@@ -56,6 +56,9 @@ type fakeNotifications struct {
 	onMuteDeleteRefused func(n *fakeNotifications)
 	// loseTemplatePutResponse applies the next template PUT, then answers 502.
 	loseTemplatePutResponse bool
+	// rulePutManagedBy records, per rule uid, the X-Kloudfuse-Managed-By
+	// header of the last PUT ("" when absent).
+	rulePutManagedBy map[string]string
 
 	// alertState is the alert-rule side (fake_alerts_test.go).
 	alertState *fakeAlerts
@@ -359,6 +362,10 @@ func (n *fakeNotifications) serveAlertRules(w http.ResponseWriter, r *http.Reque
 		}
 		for i := range n.rules {
 			if n.rules[i].UID() == seg[0] {
+				if n.rulePutManagedBy == nil {
+					n.rulePutManagedBy = map[string]string{}
+				}
+				n.rulePutManagedBy[seg[0]] = r.Header.Get(client.HeaderManagedBy)
 				rule["uid"] = seg[0]
 				n.rules[i] = rule
 				writeJSON(w, http.StatusOK, rule)

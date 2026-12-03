@@ -567,9 +567,16 @@ func (c *Client) ListAlertRules(ctx context.Context) ([]AlertRule, error) {
 	return out, nil
 }
 
-// UpdateAlertRule writes a rule back by uid.
-func (c *Client) UpdateAlertRule(ctx context.Context, r AlertRule) error {
-	return c.DoWithHeaders(ctx, "PUT", provisioningBase+"/alert-rules/"+url.PathEscape(r.UID()), disableProvenance, r, nil)
+// UpdateAlertRule writes a rule back by uid. Only a rule Terraform manages
+// (asTerraform) is written with X-Kloudfuse-Managed-By: user-mgmt-service
+// marks every rule (and its group) a Terraform write touches as managed,
+// so a rule created in the UI is written without it and stays editable there.
+func (c *Client) UpdateAlertRule(ctx context.Context, r AlertRule, asTerraform bool) error {
+	headers := map[string]string{headerDisableProvenance: "true"}
+	if !asTerraform {
+		headers[HeaderManagedBy] = omitHeader
+	}
+	return c.DoWithHeaders(ctx, "PUT", provisioningBase+"/alert-rules/"+url.PathEscape(r.UID()), headers, r, nil)
 }
 
 // warningContacts parses the warning tier's contact points (a JSON array in
