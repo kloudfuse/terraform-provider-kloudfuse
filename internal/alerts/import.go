@@ -84,6 +84,9 @@ type ReadOptions struct {
 	UserTrueLabels map[string]bool
 	// NativeHistogram is the cluster's APM histogram family.
 	NativeHistogram bool
+	// DatasourceUID is the uid of the stream's datasource, which a GraphQL
+	// stream's query A must run on.
+	DatasourceUID string
 }
 
 // FromRules reads a spec back from a main rule (and its warning child).
@@ -162,6 +165,9 @@ func FromRules(main Rule, warning *Rule, o ReadOptions) (Spec, error) {
 		}
 		problems = append(problems, p...)
 	case "events":
+		if err := CheckQueryDatasource(main, Events{}, o.DatasourceUID); err != nil {
+			return Spec{}, err
+		}
 		if alertType != TypeThreshold {
 			return Spec{}, fmt.Errorf("alert rule %q is an events %s alert; events alerts offer threshold detection only", main.UID, alertType)
 		}

@@ -103,7 +103,9 @@ func alertFilterBlock(operators []string, extra string) schema.ListNestedBlock {
 		MarkdownDescription: "A filter. Filters AND together; the values of one filter OR (for `!=` and `!~`, " +
 			"exclude them all). Operators: " + "`" + strings.Join(operators, "`, `") + "`. `exists` and " +
 			"`not_exists` test that the attribute is present and take no values; `search` and `not_search` " +
-			"match text anywhere in the message and name no attribute." + extra,
+			"match text anywhere in the message and name no attribute: each of their values is its own search, so " +
+			"several `search` values must all match (they AND, like separate search chips in the editor) and " +
+			"`not_search` excludes each." + extra,
 		NestedObject: schema.NestedBlockObject{
 			Attributes: map[string]schema.Attribute{
 				"attribute": schema.StringAttribute{
@@ -1386,13 +1388,14 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	// The stream's datasource: its minimum step reads a forecast's interval
 	// back, and a logs rule on another datasource is LogQL.
 	var minStep int64
+	var dsUID string
 	if stream := alerts.StreamFor(main.Annotations["ruleType"]); stream != nil {
 		ds, err := r.client.DatasourceByName(ctx, stream.DatasourceName())
 		if err != nil {
 			resp.Diagnostics.AddError("Failed to read alert", fmt.Sprintf("looking up the %s datasource: %s", stream.DatasourceName(), err))
 			return
 		}
-		minStep = ds.MinStepSecs()
+		minStep, dsUID = ds.MinStepSecs(), ds.UID
 		if importing && stream.RuleType() == "logs" && alerts.QueryDatasourceUID(*main) != ds.UID {
 			resp.Diagnostics.AddError("Can't import alert", fmt.Sprintf("Alert rule %q queries datasource %q, not %s: it is a "+
 				"LogQL alert. The Kloudfuse alert editor no longer edits LogQL alerts, and the provider manages FuseQL logs alerts only.",
@@ -1400,7 +1403,7 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 			return
 		}
 	}
-	opts := alerts.ReadOptions{IntervalSecs: group.Interval, MinStepSecs: minStep, UserTrueLabels: userTrue}
+	opts := alerts.ReadOptions{IntervalSecs: group.Interval, MinStepSecs: minStep, UserTrueLabels: userTrue, DatasourceUID: dsUID}
 	if main.Annotations["ruleType"] == "apm" && alerts.UsesHistogramFamily(alerts.APMKPIOf(*main)) {
 		// The configured family, else the install's.
 		if !importing && state.APM != nil && !state.APM.NativeHistogram.IsNull() {

@@ -3,6 +3,7 @@ package alerts
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
@@ -18,6 +19,29 @@ import (
 // with the evaluation's own (kfuse-golib's prom adapter sets
 // END_TIMESTAMP_OVERRIDE): it is written as firebird writes it, kept while
 // nothing else changes, and ignored by drift and import.
+
+// graphqlRuleTypes are the streams whose query A is a GraphQL document
+// with a baked timestamp.
+var graphqlRuleTypes = map[string]bool{"events": true, "traces": true, "rum": true}
+
+// CheckQueryDatasource refuses a rule whose query A doesn't run on the
+// stream's datasource (uid dsUID): its datasourceUid and its model's
+// datasource uid must both name it.
+func CheckQueryDatasource(r Rule, stream Stream, dsUID string) error {
+	q := r.query("A")
+	if q == nil {
+		return fmt.Errorf("alert rule %q has no query A", r.UID)
+	}
+	modelUID := ""
+	if m, ok := q.Model["datasource"].(map[string]any); ok {
+		modelUID, _ = m["uid"].(string)
+	}
+	if q.DatasourceUID != dsUID || modelUID != dsUID {
+		return fmt.Errorf("alert rule %q queries datasource %q, not %s (%q), which %s alerts run on", r.UID,
+			q.DatasourceUID, stream.DatasourceName(), dsUID, stream.RuleType())
+	}
+	return nil
+}
 
 // graphqlEnvelope is alertQueryExpr.ts's graphqlEnvelope.
 func graphqlEnvelope(query string) string {
@@ -212,8 +236,34 @@ func orderedObjectKeys(raw json.RawMessage) []string {
 	return keys
 }
 
-// escapeGraphQLValue escapes a string for GraphQL source text (events'
-// escapeEventValue; the others escape the same way).
+// escapeGraphQLValue escapes a string for GraphQL source text: events'
+// escapeEventValue, plus the control characters it leaves raw (\b, \f,
+// \u00XX), which make the GraphQL string invalid.
 func escapeGraphQLValue(v string) string {
-	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, "\t", `\t`).Replace(v)
+	var b strings.Builder
+	for _, r := range v {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		default:
+			if r < 0x20 {
+				fmt.Fprintf(&b, `\u%04X`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
 }

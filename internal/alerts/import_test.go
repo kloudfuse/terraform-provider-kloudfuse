@@ -35,7 +35,7 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 				}
 				return
 			}
-			s, err := FromRules(main, warning, ReadOptions{IntervalSecs: IntervalSeconds(f.Expected.EvalInterval), MinStepSecs: f.MinStepSecs, UserTrueLabels: userTrue, NativeHistogram: f.NativeHistogram()})
+			s, err := FromRules(main, warning, ReadOptions{IntervalSecs: IntervalSeconds(f.Expected.EvalInterval), MinStepSecs: f.MinStepSecs, UserTrueLabels: userTrue, NativeHistogram: f.NativeHistogram(), DatasourceUID: f.datasource().UID})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -398,5 +398,65 @@ func TestAPM_Validate(t *testing.T) {
 		if (classic != native) != uses {
 			t.Errorf("%s: family changes the query = %v", kpi, classic != native)
 		}
+	}
+}
+
+// The baked-timestamp normalization applies to GraphQL streams only: in a
+// metrics query the same text is query text, and a change to it is drift.
+func TestDiff_TimestampNormalizedForGraphQLStreamsOnly(t *testing.T) {
+	f := 1.0
+	build := func(query string) Rule {
+		main, _, err := BuildRules(Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Metrics{Query: query}, Condition: Condition{Threshold: &f}},
+			Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return main
+	}
+	a := build(`up{note="timestamp: \"2026-01-01T00:00:00.000Z\""}`)
+	b := build(`up{note="timestamp: \"2027-01-01T00:00:00.000Z\""}`)
+	if d := Diff(a, b); len(d) == 0 {
+		t.Error("a metrics query's timestamp text change wasn't drift")
+	}
+	ev := Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Events{}, Condition: Condition{Threshold: &f}, QueryTimestamp: "2026-01-01T00:00:00.000Z"}
+	e1, _, _ := BuildRules(ev, Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+	ev.QueryTimestamp = "2027-01-01T00:00:00.000Z"
+	e2, _, _ := BuildRules(ev, Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+	if d := Diff(e1, e2); len(d) != 0 {
+		t.Errorf("an events rule's baked timestamp was drift: %v", d)
+	}
+}
+
+// An events rule whose query A runs elsewhere than the events datasource is refused.
+func TestImport_EventsDatasourceChecked(t *testing.T) {
+	f := 1.0
+	main, _, err := BuildRules(Spec{UID: "u", Title: "t", FolderUID: "f", Window: "5m", EvaluateEvery: "1m", Stream: Events{}, Condition: Condition{Threshold: &f}},
+		Datasource{UID: "kfuse-events-ds", Type: "prometheus", MinStepSecs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err != nil {
+		t.Fatalf("on its datasource: %v", err)
+	}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "other"}); err == nil || !strings.Contains(err.Error(), "not KfuseEventsAlertsDatasource") {
+		t.Errorf("datasourceUid elsewhere: %v", err)
+	}
+	// The model's datasource counts too.
+	main.Data[0].Model["datasource"] = map[string]any{"type": "prometheus", "uid": "other"}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err == nil {
+		t.Error("model datasource elsewhere was accepted")
+	}
+}
+
+// Every control character is escaped in a GraphQL string.
+func TestEscapeGraphQLValue_ControlCharacters(t *testing.T) {
+	got := escapeGraphQLValue("a\bb\fc\x01d\x1fe\"\\\n\r\t")
+	want := `a\bb\fc\u0001d\u001Fe\"\\\n\r\t`
+	if got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+	expr, _ := Events{Filters: []Filter{{Attribute: "reason", Operator: FilterEq, Values: []string{"x\by"}}}}.Expr(&Spec{Window: "5m"}, 60)
+	if !strings.Contains(expr, `value: \"x\\by\"`) {
+		t.Errorf("events query: %s", expr)
 	}
 }
