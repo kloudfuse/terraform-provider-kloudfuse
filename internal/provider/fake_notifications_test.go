@@ -115,6 +115,12 @@ func (f *fakeUMS) serveProvisioning(w http.ResponseWriter, r *http.Request, seg 
 	if r.Method != http.MethodGet && seg[0] != "policies" && r.Header.Get("X-Disable-Provenance") != "true" {
 		n.writesWithoutDisableProvenance++
 	}
+	// Like user-mgmt-service#401: a header-less write to a locked rule is refused.
+	if seg[0] == "alert-rules" && len(seg) == 2 && r.Method == http.MethodPut &&
+		r.Header.Get(client.HeaderManagedBy) != "terraform" && f.markers[client.ManagedTypeAlertRule+"/"+seg[1]] {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "managed_by_terraform", "message": "Managed by Terraform."})
+		return
+	}
 	switch seg[0] {
 	case "contact-points":
 		n.serveContactPoints(w, r, seg[1:])

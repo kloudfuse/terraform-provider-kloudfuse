@@ -630,6 +630,17 @@ func RelabelConflict(r AlertRule, from, to string) bool {
 	return ok && v != matcherTrue
 }
 
+// RuleNeedsRelabel reports whether RelabelRule would change the rule: its
+// <from>="true" label or a warningContacts entry. (notification_settings.
+// receiver isn't relabelled: Grafana renames it with the receiver.)
+func RuleNeedsRelabel(r AlertRule, from string) bool {
+	if v, _ := r.Labels()[from].(string); v == matcherTrue {
+		return true
+	}
+	names, ok := warningContacts(r)
+	return ok && contains(names, from)
+}
+
 // RelabelRule moves the rule's contact-point label and warningContacts entry
 // from `from` to `to`, as firebird does on a rename. It reports whether the
 // rule changed. (notification_settings.receiver is renamed by Grafana.)

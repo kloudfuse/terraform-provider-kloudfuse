@@ -317,7 +317,7 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 		// Which of the rules to relabel Terraform manages, read before anything
 		// changes, so a failed lookup can't stop the rename halfway.
 		for _, rule := range rules {
-			if !client.SelectsContactPoint(rule, from) {
+			if !client.RuleNeedsRelabel(rule, from) {
 				continue
 			}
 			m, err := r.client.IsManagedObject(ctx, client.ManagedTypeAlertRule, rule.UID())
@@ -569,7 +569,19 @@ func (r *ContactPointResource) renameRouting(ctx context.Context, from, to strin
 		}
 		// A rule Terraform manages is written as Terraform; any other rule
 		// without the Terraform header, so the write doesn't mark it managed.
-		if err := r.client.UpdateAlertRule(ctx, rule, managedRules[rule.UID()]); err != nil {
+		// The marker is read again right before the write (the up-front read
+		// only proves the lookup works), and a header-less write refused
+		// because the rule was locked meanwhile is retried as Terraform: the
+		// rule is Terraform's now, and the rename must reach it.
+		managed := managedRules[rule.UID()]
+		if now, err := r.client.IsManagedObject(ctx, client.ManagedTypeAlertRule, rule.UID()); err == nil {
+			managed = now
+		}
+		err := r.client.UpdateAlertRule(ctx, rule, managed)
+		if err != nil && !managed && client.IsConflict(err) {
+			err = r.client.UpdateAlertRule(ctx, rule, true)
+		}
+		if err != nil {
 			return fmt.Errorf("relabelling alert rule %q: %w", rule.Title(), err)
 		}
 	}
