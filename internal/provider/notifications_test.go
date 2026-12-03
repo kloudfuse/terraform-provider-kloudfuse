@@ -1,9 +1,12 @@
 package provider
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -579,6 +582,153 @@ resource "kloudfuse_message_template" "test" {
 			{
 				ResourceName: tmplAddr, ImportState: true, ImportStateId: "slack text",
 				ImportStateVerify: true, ImportStateVerifyIdentifierAttribute: "name",
+			},
+		},
+	})
+}
+
+// TestAccNotifications creates a mute timing, a template and a contact point
+// on a real install, checks the contact point's route and that writes
+// without the Terraform header are refused (provisioning and k8s-style
+// routes), renames the contact point, imports, and destroys. Needs TF_ACC=1
+// and an Admin token.
+func TestAccNotifications(t *testing.T) {
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	cp := "tf-acc-cp-" + suffix
+	cfg := func(name, recipient string) string {
+		return `
+resource "kloudfuse_mute_timing" "m" {
+  name = "tf-acc-mute-` + suffix + `"
+  interval {
+    weekdays = ["saturday:sunday"]
+  }
+}
+
+resource "kloudfuse_message_template" "t" {
+  name     = "tf-acc-tmpl-` + suffix + `"
+  template = "{{ define \"tfacc` + suffix + `\" }}{{ .Status }}{{ end }}"
+}
+
+resource "kloudfuse_contact_point" "c" {
+  name         = "` + name + `"
+  mute_timings = [kloudfuse_mute_timing.m.name]
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "` + recipient + `" })
+  }
+  integration {
+    type            = "webhook"
+    settings        = jsonencode({ httpMethod = "POST" })
+    secure_settings = { url = "https://example.invalid/hook/` + suffix + `" }
+  }
+}
+`
+	}
+	routeOK := func(name string, want bool) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			code, body := rawRequest(t, http.MethodGet, "/grafana/api/v1/provisioning/policies", nil)
+			if code != http.StatusOK {
+				return fmt.Errorf("reading policy tree: %d %s", code, body)
+			}
+			var tree client.PolicyTree
+			if err := json.Unmarshal([]byte(body), &tree); err != nil {
+				return err
+			}
+			route, ok := client.ContactPointRoute(tree, name)
+			if ok != want {
+				return fmt.Errorf("route for %q present = %v, want %v", name, ok, want)
+			}
+			if want && len(client.RouteMuteTimings(route)) != 1 {
+				return fmt.Errorf("route = %v", route)
+			}
+			return nil
+		}
+	}
+	locked := func(s *terraform.State) error {
+		res := s.RootModule().Resources
+		uid := res["kloudfuse_contact_point.c"].Primary.Attributes["integration.0.uid"]
+		mute := res["kloudfuse_mute_timing.m"].Primary.Attributes["name"]
+		tmplUID := res["kloudfuse_message_template.t"].Primary.Attributes["id"]
+		k8s := "/grafana/apis/notifications.alerting.grafana.app/v0alpha1/namespaces/default"
+		checks := []struct {
+			what, method, path string
+			body               []byte
+		}{
+			{"contact point edit", http.MethodPut, "/grafana/api/v1/provisioning/contact-points/" + uid,
+				[]byte(`{"name":"` + cp + `","type":"email","settings":{"addresses":"ui@example.com"}}`)},
+			{"contact point delete", http.MethodDelete, "/grafana/api/v1/provisioning/contact-points/" + uid, nil},
+			{"integration added", http.MethodPost, "/grafana/api/v1/provisioning/contact-points",
+				[]byte(`{"name":"` + cp + `","type":"email","settings":{"addresses":"ui@example.com"}}`)},
+			{"mute timing edit", http.MethodPut, "/grafana/api/v1/provisioning/mute-timings/" + mute,
+				[]byte(`{"name":"` + mute + `","time_intervals":[]}`)},
+			{"template delete (k8s)", http.MethodDelete, k8s + "/templategroups/" + tmplUID, nil},
+		}
+		for _, c := range checks {
+			if code, body := rawRequest(t, c.method, c.path, c.body); code != http.StatusConflict {
+				return fmt.Errorf("%s without the Terraform header: got %d %s, want 409", c.what, code, body)
+			}
+		}
+		// Grafana's own UI path: the receiver by its k8s uid.
+		code, body := rawRequest(t, http.MethodGet, k8s+"/receivers", nil)
+		if code != http.StatusOK {
+			return fmt.Errorf("listing receivers: %d %s", code, body)
+		}
+		var list struct {
+			Items []struct {
+				Metadata struct{ Name string }  `json:"metadata"`
+				Spec     struct{ Title string } `json:"spec"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(body), &list); err != nil {
+			return err
+		}
+		for _, it := range list.Items {
+			if it.Spec.Title == cp {
+				if code, body := rawRequest(t, http.MethodDelete, k8s+"/receivers/"+it.Metadata.Name, nil); code != http.StatusConflict {
+					return fmt.Errorf("receiver delete (k8s) without the Terraform header: got %d %s, want 409", code, body)
+				}
+				return nil
+			}
+		}
+		return fmt.Errorf("receiver %q not found through the k8s API", cp)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(cp, "sre@example.com"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("kloudfuse_contact_point.c", "routed", "true"),
+					resource.TestCheckResourceAttr("kloudfuse_contact_point.c", "managed", "true"),
+					resource.TestCheckResourceAttr("kloudfuse_mute_timing.m", "managed", "true"),
+					resource.TestCheckResourceAttr("kloudfuse_message_template.t", "managed", "true"),
+					routeOK(cp, true),
+					locked,
+				),
+			},
+			// Nothing to change on a second plan (Grafana's defaults aren't drift).
+			{Config: cfg(cp, "sre@example.com"), PlanOnly: true},
+			{
+				// Rename and edit in place.
+				Config: cfg(cp+"-2", "oncall@example.com"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kloudfuse_contact_point.c", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					routeOK(cp+"-2", true),
+					routeOK(cp, false),
+					resource.TestCheckResourceAttr("kloudfuse_contact_point.c", "managed", "true"),
+				),
+			},
+			{
+				ResourceName: "kloudfuse_contact_point.c", ImportState: true, ImportStateId: cp + "-2",
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"integration.1.secure_settings", "integration.0.settings", "integration.1.settings"},
+			},
+			{
+				ResourceName: "kloudfuse_mute_timing.m", ImportState: true, ImportStateId: "tf-acc-mute-" + suffix,
+				ImportStateVerify: true,
 			},
 		},
 	})
