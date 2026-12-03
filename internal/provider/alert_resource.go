@@ -567,7 +567,7 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Blocks: map[string]schema.Block{
 					"filter": alertFilterBlock(alerts.RumFilterOperators, " `>=` and `<=` bound a numeric measure (such as "+
 						"`view.loading_time`) with one number (durations in nanoseconds). `=` values are alternatives (OR), `!=` values are all excluded; "+
-						"an attribute takes `=` or `!=`, not both. A regex value's ` OR ` separates alternatives, as in the editor."),
+						"an attribute takes `=` or `!=`, not both. In an `=~` value, ` OR ` separates alternatives, as in the editor; a `!~` value can't contain ` OR `."),
 				},
 			},
 			"events": schema.SingleNestedBlock{
