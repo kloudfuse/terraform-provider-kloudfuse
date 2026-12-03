@@ -163,3 +163,39 @@ resource "kloudfuse_alert" "backoffs" {
   evaluate_every = "5m"
   contact_points = [kloudfuse_contact_point.oncall.name]
 }
+
+# A traces alert: p99 duration of the checkout service's entry spans, per
+# endpoint, ignoring health checks. The service comes from the
+# kloudfuse_apm_service data source above (its hash pins one deployment
+# when several share a name: attribute = "service_hash").
+resource "kloudfuse_alert" "checkout_p99" {
+  title  = "Slow checkout endpoints"
+  folder = kloudfuse_folder.sre.uid
+
+  traces {
+    span_filter = "service_entry_span"
+    filter {
+      attribute = "service_name"
+      operator  = "="
+      values    = [data.kloudfuse_apm_service.checkout.name]
+    }
+    filter {
+      attribute = "span_name"
+      operator  = "!~"
+      values    = [".*health.*"]
+    }
+    aggregate = "p99"
+    measure   = "duration_ns"
+    group_by  = ["span_name"]
+  }
+
+  # Nanoseconds: 2 seconds.
+  condition {
+    operator  = "gt"
+    threshold = 2000000000
+  }
+
+  window         = "10m"
+  evaluate_every = "5m"
+  contact_points = [kloudfuse_contact_point.oncall.name]
+}

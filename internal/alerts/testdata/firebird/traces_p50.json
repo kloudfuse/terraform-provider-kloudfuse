@@ -1,0 +1,144 @@
+{
+  "name": "traces_p50",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "traces",
+    "query": "",
+    "traces": {
+      "aggregate": "p50",
+      "measure": "duration_ns",
+      "filters": [
+        {
+          "attribute": "service_name",
+          "operator": "=",
+          "values": [
+            "checkout"
+          ]
+        }
+      ]
+    },
+    "condition": {
+      "threshold": 105
+    },
+    "window": "1h"
+  },
+  "expected": {
+    "evalInterval": "1m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "traces",
+        "created": "2026-12-03T18:21:44.626Z",
+        "extraData": "{\"spanFilter\":\"all_spans\",\"rollup\":\"auto\",\"queries\":[{\"groupBys\":[],\"isActive\":true,\"measure\":\"duration_ns\",\"operation\":\"median\",\"queryKey\":\"a\",\"searchBarState\":{\"filters\":[{\"disabled\":false,\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"service_name\",\"operator\":\"=\",\"values\":{\"checkout\":1}}}],\"traceIdSearch\":\"\"},\"visualizeAs\":\"list\"}],\"formulas\":[],\"queryType\":\"query\"}",
+        "forWindow": "1h"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-trace-ds",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "kfuse-trace-ds"
+            },
+            "expr": "{\"operationName\":null,\"query\":\"\\n    {\\n      aggregateTimeSeries(\\n        aggregation: \\\"median\\\"\\n        aggregationField: \\\"duration_ns\\\"\\n        filter: { and: [{attributeFilter: {eq: {key: \\\"service_name\\\", value: \\\"checkout\\\"}}}] }\\n        durationSecs: 3600\\n        groupBy: [\\\"*\\\"]\\n        rollUpSeconds: 60\\n        timestamp: \\\"2026-12-03T18:21:44.626Z\\\"\\n      ) {\\n        data {\\n          BucketStartSecs\\n          GroupVal\\n          Value\\n        }\\n      }\\n    }\\n  \",\"variables\":{}}",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 3600,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "last",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    105
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "last"
+                },
+                "type": "query"
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}

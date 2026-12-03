@@ -21,6 +21,7 @@ import type { FormValues } from '@/components/Form/types'
 import { layoutFieldNames } from '@/components/Form/useFormState'
 import { buildChangeExpr, changeExprRejection } from '@/domains/metrics/detectionExpr'
 import { eventsAdapter } from '@/components/QueryBuilder/adapters/eventsAdapter'
+import { tracesAdapter } from '@/components/QueryBuilder/adapters/tracesAdapter'
 
 const OUT = process.env.TF_ALERT_FIXTURES_OUT ?? ''
 
@@ -41,7 +42,9 @@ vi.mock('@/domains/alerts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/domains/alerts')>()),
   fetchDatasourceStepSecs: async () => state.minStep,
   // As a cluster names them; KfuseQLDatasource is a loki-type datasource.
-  resolveAlertDatasource: async (type: string) => (type === 'event' || type === 'events'
+  resolveAlertDatasource: async (type: string) => (type === 'tempo' || type === 'traces'
+    ? { name: 'KfuseTraceAlertsDatasource', type: 'prometheus', uid: 'kfuse-trace-ds' }
+    : type === 'event' || type === 'events'
     ? { name: 'KfuseEventsAlertsDatasource', type: 'prometheus', uid: 'kfuse-events-ds' }
     : type === 'kfuseql'
     ? { name: 'KfuseQLDatasource', type: 'loki', uid: 'kfuseql-ds' }
@@ -97,7 +100,18 @@ type TfCase = {
     title: string
     folder: string
     // The stream block: metrics unless said.
-    stream?: 'apm' | 'events' | 'logs' | 'metrics'
+    stream?: 'apm' | 'events' | 'logs' | 'metrics' | 'traces'
+    // The traces block, as the provider's schema has it.
+    traces?: {
+      span_filter?: string
+      filters?: Array<{ attribute?: string; operator: string; values?: string[] }>
+      aggregate?: string
+      measure?: string
+      group_by?: string[]
+      errors_only?: boolean
+      limit?: { direction: string; count: number }
+      roll_up?: string
+    }
     // The events block: filter blocks as the provider's schema has them.
     events?: {
       filters?: Array<{ attribute?: string; operator: string; values?: string[] }>
@@ -175,6 +189,7 @@ const formValues = (c: TfCase): Record<string, unknown> => {
   }
   if (t.stream === 'logs') v.queryLangType = 'kfuseql'
   if (t.events) v.query = { formulas: [], targets: [{ expr: eventsQuery(t.events), refId: 'A' }] }
+  if (t.traces) v.query = { formulas: [], targets: [{ expr: tracesQuery(t.traces), refId: 'A' }] }
   if (t.apm) {
     v.apmService = t.apm.service.hash
     v.apmKpi = t.apm.kpi
@@ -218,6 +233,48 @@ const eventsQuery = (e: NonNullable<TfCase['tf']['events']>): string => eventsAd
   operations: [],
   text: '',
 } as never)
+// The traces builder's own serializer, from what its controls would hold.
+const TRACE_OPERATION: Record<string, string> = { count: 'distinctcount', p50: 'median' }
+const tracesQuery = (tr: NonNullable<TfCase['tf']['traces']>): string => {
+  // The APM Errors chart's panel (ApmErrors.tsx buildErrorVolumeExpr), which "create alert" hands over as is.
+  if (tr.errors_only) {
+    return JSON.stringify({
+      _errorsOnly: true,
+      queries: [{
+        groupBys: [],
+        isActive: true,
+        measure: null,
+        operation: 'distinctcount',
+        queryKey: 'a',
+        searchBarState: {
+          filters: chipsOf(tr.filters ?? []).map((f) => ({
+            isExclude: f.op === '!=' || f.op === '!~',
+            name: f.key,
+            operator: f.op === '=~' || f.op === '!~' ? 'regex' : undefined,
+            value: f.value,
+          })),
+          traceIdSearch: '',
+        },
+        visualizeAs: 'timeseries',
+      }],
+      spanFilter: 'all_spans',
+    })
+  }
+  return tracesAdapter.buildQuery({
+    filters: chipsOf(tr.filters ?? []),
+    functions: {
+      Aggregate: TRACE_OPERATION[tr.aggregate ?? 'count'] ?? tr.aggregate,
+      ...(tr.measure ? { 'Aggregate.applyOn': `@${tr.measure}` } : {}),
+      ...(tr.limit ? { Limit: `${tr.limit.direction}:${tr.limit.count}` } : {}),
+      Rollup: tr.roll_up ?? 'auto',
+      'Span Filter': tr.span_filter ?? 'all_spans',
+    },
+    groupBy: tr.group_by ?? [],
+    mode: 'builder',
+    operations: [],
+    text: '',
+  } as never)
+}
 const PROD = { name: 'checkout', labels: { cluster: 'east', namespace: 'prod' }, hash: 'h-checkout-prod' }
 const DEV = { name: 'checkout', labels: { cluster: 'east', namespace: 'dev' }, hash: 'h-checkout-dev' }
 const LQ = 'level="error" | timeslice 1m | count by (_timeslice)'
@@ -313,6 +370,45 @@ const CASES: TfCase[] = [
   { name: 'events_count_unique_label', tf: { ...base, stream: 'events', query: '', events: { count_unique: 'pod', group_by: ['severity'], limit: { direction: 'top', count: 50 } }, condition: { reducer: 'sum', threshold: 100 }, window: '15m' } },
   { name: 'events_warning', tf: { ...base, stream: 'events', query: '', events: { filters: [{ attribute: 'severity', operator: '=', values: ['error'] }], group_by: ['host'] }, condition: { threshold: 20, recovery_threshold: 10 }, warning: { threshold: 10, contact_points: ['warn-cp'] }, summary: 'Errors on {{ $labels.host }}', no_data_state: 'OK' } },
   { name: 'events_minstep', minStepSecs: 60, tf: { ...base, stream: 'events', query: '', events: { roll_up: '30s' }, condition: { operator: 'lt', threshold: 1 }, window: '1m', is_paused: true } },
+  // Traces cases: every aggregate, span filter, operator (incl. duration bounds, $. paths, trace_id), merging, errors-only, limits, roll-ups.
+  ...['count', 'avg', 'sum', 'min', 'max', 'p50', 'p75', 'p90', 'p95', 'p99'].map((aggregate, i): TfCase => ({
+    name: `traces_${aggregate}`,
+    tf: { ...base, stream: 'traces', query: '', traces: { aggregate, ...(aggregate === 'count' ? {} : { measure: 'duration_ns' }), filters: [{ attribute: 'service_name', operator: '=', values: ['checkout'] }] }, condition: { threshold: 100 + i }, window: ['5m', '30m', '1h'][i % 3] },
+  })),
+  { name: 'traces_count_distinct', tf: { ...base, stream: 'traces', query: '', traces: { aggregate: 'count', measure: 'trace_id', group_by: ['service_name'] }, condition: { threshold: 10 } } },
+  { name: 'traces_span_root', tf: { ...base, stream: 'traces', query: '', traces: { span_filter: 'root_span' }, condition: { threshold: 1 } } },
+  { name: 'traces_span_entry', tf: { ...base, stream: 'traces', query: '', traces: { span_filter: 'service_entry_span', group_by: ['service_name', 'span_name'], limit: { direction: 'top', count: 10 } }, condition: { operator: 'lt', threshold: 5 } } },
+  { name: 'traces_filters_all_ops', tf: { ...base, stream: 'traces', query: '', traces: { filters: [
+    { attribute: 'service_name', operator: '=', values: ['checkout', 'payments'] },
+    { attribute: 'span_name', operator: '!=', values: ['GET /health'] },
+    { attribute: 'http.route', operator: '=~', values: ['/api/.*'] },
+    { attribute: 'k8s.namespace', operator: '!~', values: ['kube-.*', 'test-.*'] },
+    { attribute: 'error', operator: 'exists' },
+    { attribute: 'db.statement', operator: 'not_exists' },
+    { attribute: 'duration_ns', operator: '>=', values: ['500ms'] },
+    { attribute: 'duration_ms', operator: '<=', values: ['2500'] },
+    { attribute: '$.http.status_code', operator: '=', values: ['500'] },
+    { attribute: 'trace_id', operator: '=', values: ['4bf92f3577b34da6a3ce929d0e0e4736'] },
+    { attribute: 'parentSpanId', operator: '=', values: [''] },
+  ] }, condition: { threshold: 1 } } },
+  { name: 'traces_filters_merge_regex', tf: { ...base, stream: 'traces', query: '', traces: { filters: [
+    { attribute: 'service_name', operator: '=', values: ['b'] },
+    { attribute: 'service_name', operator: '!=', values: ['a'] },
+    { attribute: 'span_name', operator: '=~', values: ['GET .*', 'POST .*'] },
+    { attribute: 'service_name', operator: '=', values: ['10', '2'] },
+    { attribute: 'env', operator: '!=', values: ['dev'] },
+    { attribute: 'env', operator: '!=', values: ['test'] },
+  ] }, condition: { threshold: 1 } } },
+  { name: 'traces_include_minus_exclude', tf: { ...base, stream: 'traces', query: '', traces: { filters: [
+    { attribute: 'env', operator: '=', values: ['prod', 'staging'] },
+    { attribute: 'env', operator: '!=', values: ['staging'] },
+  ] }, condition: { threshold: 1 } } },
+  { name: 'traces_escaping', tf: { ...base, stream: 'traces', query: '', traces: { filters: [{ attribute: 'span_name', operator: '=', values: ['say "hi" \\ <b>&\u001b[0m\ttab'] }] }, condition: { threshold: 1 } } },
+  { name: 'traces_limit_rollup', tf: { ...base, stream: 'traces', query: '', traces: { aggregate: 'p95', measure: 'duration_ns', group_by: ['span_name'], limit: { direction: 'bottom', count: 50 }, roll_up: '5m' }, condition: { reducer: 'max', threshold: 2e9, recovery_threshold: 1e9 }, window: '1h', evaluate_every: '5m' } },
+  { name: 'traces_rollup_30s', tf: { ...base, stream: 'traces', query: '', traces: { roll_up: '30s', limit: { direction: 'top', count: 5 } }, condition: { threshold: 1 }, window: '15m' } },
+  { name: 'traces_errors_only', tf: { ...base, stream: 'traces', query: '', traces: { errors_only: true, filters: [{ attribute: 'service_name', operator: '=', values: ['checkout'] }, { attribute: 'error.type', operator: '!~', values: ['Timeout.*'] }] }, condition: { threshold: 5 } } },
+  { name: 'traces_warning', tf: { ...base, stream: 'traces', query: '', traces: { filters: [{ attribute: 'service_name', operator: '=', values: ['checkout'] }], group_by: ['span_name'] }, condition: { threshold: 20, recovery_threshold: 10 }, warning: { threshold: 10, contact_points: ['warn-cp'] }, summary: 'Spans on {{ $labels.span_name }}' } },
+  { name: 'traces_minstep', minStepSecs: 60, tf: { ...base, stream: 'traces', query: '', traces: {}, condition: { operator: 'lt', threshold: 1 }, window: '1m', is_paused: true } },
   { name: 'logs_threshold', tf: { ...base, stream: 'logs', query: LQ, condition: { threshold: 10 } } },
   { name: 'logs_threshold_auto_1h', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', condition: { threshold: 10 }, window: '1h', evaluate_every: '5m' } },
   { name: 'logs_threshold_auto_30m', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', condition: { operator: 'lt', threshold: 1 }, window: '30m' } },
@@ -396,7 +492,7 @@ const open = async (c: TfCase) => {
   state.overrides = formValues(c)
   const streamType = c.tf.stream ?? 'metrics'
   state.native = c.tf.apm?.native_histogram ?? false
-  const expr = c.tf.events ? eventsQuery(c.tf.events) : c.tf.query
+  const expr = c.tf.events ? eventsQuery(c.tf.events) : c.tf.traces ? tracesQuery(c.tf.traces) : c.tf.query
   const draft = { alertDraft: { alertType: 'threshold', streamType, ...(streamType === 'logs' ? { queryLangType: 'kfuseql' } : {}), targets: [{ expr, refId: 'A' }] } }
   await act(async () => {
     // An APM alert opens from the URL, as the landing page's APM card does.

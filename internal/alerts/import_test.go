@@ -28,6 +28,15 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 					userTrue[k] = true
 				}
 			}
+			// A traces rule whose `=` and `!=` on one facet overlap stores the
+			// difference in extraData (toLegacyTraceFilters), while query A keeps
+			// both: the editor reopens it without the `!=`, and import refuses it.
+			if f.Name == "traces_filters_merge_regex" || f.Name == "traces_include_minus_exclude" {
+				if _, err := FromRules(main, warning, ReadOptions{IntervalSecs: 60, DatasourceUID: f.datasource().UID}); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+					t.Fatalf("lossy extraData import: %v", err)
+				}
+				return
+			}
 			if f.TF.APM != nil && !HasExtraData(f.TF.APM.KPI) {
 				// Without extraData (errors/s) the editors reopen it only as a raw query; import refuses it.
 				if _, err := FromRules(main, warning, ReadOptions{IntervalSecs: 60}); err == nil || !strings.Contains(err.Error(), "no readable APM extraData") {
@@ -76,6 +85,13 @@ func sameStream(a, b Stream) bool {
 			return reflect.DeepEqual(ea.ExtraAnnotations(nil), eb.ExtraAnnotations(nil))
 		}
 	}
+	if ta, ok := a.(Traces); ok {
+		if tb, ok := b.(Traces); ok {
+			ea, _ := ta.Expr(&Spec{Window: "5m"}, 60)
+			eb, _ := tb.Expr(&Spec{Window: "5m"}, 60)
+			return ea == eb && reflect.DeepEqual(ta.ExtraAnnotations(nil), tb.ExtraAnnotations(nil))
+		}
+	}
 	norm := func(s Stream) Stream {
 		if x, ok := s.(APM); ok {
 			if len(x.Filters) == 0 {
@@ -106,9 +122,9 @@ func TestImport_Refusals(t *testing.T) {
 		t.Errorf("no version: %v", err)
 	}
 	r = base()
-	r.Annotations["ruleType"] = "traces"
-	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs, APM and events alerts only") {
-		t.Errorf("traces: %v", err)
+	r.Annotations["ruleType"] = "rum"
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs, APM, events and traces alerts only") {
+		t.Errorf("rum: %v", err)
 	}
 	// LogQL logs rules, by their extraData or legacy's logQL annotation.
 	for _, ann := range []map[string]string{
@@ -458,5 +474,27 @@ func TestEscapeGraphQLValue_ControlCharacters(t *testing.T) {
 	expr, _ := Events{Filters: []Filter{{Attribute: "reason", Operator: FilterEq, Values: []string{"x\by"}}}}.Expr(&Spec{Window: "5m"}, 60)
 	if !strings.Contains(expr, `value: \"x\\by\"`) {
 		t.Errorf("events query: %s", expr)
+	}
+}
+
+// Traces rules are refused on another datasource and with a detection other
+// than threshold, which the traces editor doesn't offer.
+func TestImport_TracesChecks(t *testing.T) {
+	f := 1.0
+	main, _, err := BuildRules(Spec{UID: "u", Title: "t", FolderUID: "f", Window: "5m", EvaluateEvery: "1m", Stream: Traces{}, Condition: Condition{Threshold: &f}},
+		Datasource{UID: "kfuse-trace-ds", Type: "prometheus", MinStepSecs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-trace-ds"}
+	if _, err := FromRules(main, nil, opts); err != nil {
+		t.Fatalf("threshold on its datasource: %v", err)
+	}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "other"}); err == nil || !strings.Contains(err.Error(), "not KfuseTraceAlertsDatasource") {
+		t.Errorf("datasource elsewhere: %v", err)
+	}
+	main.Annotations["alertType"] = "outliers"
+	if _, err := FromRules(main, nil, opts); err == nil || !strings.Contains(err.Error(), "threshold detection only") {
+		t.Errorf("outliers: %v", err)
 	}
 }
