@@ -1082,7 +1082,7 @@ resource "kloudfuse_alert" "test" {
 		if code == http.StatusNotFound {
 			return nil, folder, nil
 		}
-		if code != http.StatusOK {
+		if code < 200 || code > 299 { // Grafana's ruler answers this GET with 202
 			return nil, folder, fmt.Errorf("reading group: %d %s", code, body)
 		}
 		var g struct {
