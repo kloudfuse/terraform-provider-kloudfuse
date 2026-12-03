@@ -39,8 +39,11 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 			}
 			// RUM: a performance-chart alert, and = with != on one facet
 			// (which firebird runs as != for both), are refused.
-			if r := f.TF.Rum; r != nil && (r.SeriesOperation != "" || f.Name == "rum_eq_neq_same_facet") {
+			if r := f.TF.Rum; r != nil && (r.SeriesOperation != "" || f.Name == "rum_eq_neq_same_facet" || f.Name == "rum_distinctcount_no_measure") {
 				want := "has both = and != filters"
+				if f.Name == "rum_distinctcount_no_measure" {
+					want = "distinctcount counts the distinct values"
+				}
 				if r.SeriesOperation != "" {
 					want = "created from a RUM performance chart and watches the error rate (errorSeries)"
 				}

@@ -353,7 +353,10 @@ func TestParity_FirebirdFixtures(t *testing.T) {
 			errs := s.Validate()
 			// = and != on one RUM facet: firebird runs both as !=, which the
 			// provider refuses at plan time; the rule it writes still matches.
-			if refused := f.Name == "rum_eq_neq_same_facet"; refused != (len(errs) > 0) {
+			// distinctcount without a measure: the editor writes a plain count, which
+			// the provider refuses rather than accept with other semantics.
+			refused := f.Name == "rum_eq_neq_same_facet" || f.Name == "rum_distinctcount_no_measure"
+			if refused != (len(errs) > 0) {
 				t.Fatalf("spec errors: %v (want refused: %v)", errs, refused)
 			}
 			main, warning, err := BuildRules(s, f.datasource())

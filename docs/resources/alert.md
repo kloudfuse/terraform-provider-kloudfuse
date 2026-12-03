@@ -445,8 +445,8 @@ Required:
 
 Optional:
 
-- `attribute` (String) The attribute (facet or label) to filter on. Not set for `search`/`not_search`.
-- `values` (List of String) The values to match (one or more), or none for `exists`/`not_exists`.
+- `attribute` (String) The attribute (facet or label) to filter on.
+- `values` (List of String) The values to match (one or more). Exactly one for `>=`/`<=`.
 
 
 <a id="nestedatt--rum--limit"></a>
@@ -482,8 +482,8 @@ Required:
 
 Optional:
 
-- `attribute` (String) The attribute (facet or label) to filter on. Not set for `search`/`not_search`.
-- `values` (List of String) The values to match (one or more), or none for `exists`/`not_exists`.
+- `attribute` (String) The attribute (facet or label) to filter on.
+- `values` (List of String) The values to match (one or more), or none for `exists`/`not_exists`. Exactly one for `>=`/`<=`.
 
 
 <a id="nestedatt--traces--limit"></a>

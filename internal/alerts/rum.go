@@ -490,6 +490,10 @@ func (r Rum) Validate(s *Spec) []error {
 	if r.Aggregate != "" && !contains(RumAggregates, r.Aggregate) {
 		add("rum.aggregate: must be one of %v", RumAggregates)
 	}
+	// Without a measure the editor's query counts events, not distinct values.
+	if r.Aggregate == "distinctcount" && r.Measure == "" {
+		add("rum.measure: distinctcount counts the distinct values of a field; set measure (without one the query would count events instead)")
+	}
 	if r.Aggregate != "" && r.Aggregate != "count" && r.Aggregate != "distinctcount" {
 		switch {
 		case r.Measure == "":
@@ -500,8 +504,8 @@ func (r Rum) Validate(s *Spec) []error {
 	}
 	// Written unescaped into the query, as the editor writes them.
 	for _, name := range append([]string{r.Measure}, r.GroupBy...) {
-		if strings.ContainsAny(name, "\"\\\n\r") {
-			add("rum: %q can't be a measure or group-by: the query names it unescaped, so a quote, backslash or line break would break it", name)
+		if strings.ContainsAny(name, "\"\\") || strings.ContainsFunc(name, func(c rune) bool { return c < 0x20 }) {
+			add("rum: %q can't be a measure or group-by: the query names it unescaped, so a quote, backslash or control character would break it", name)
 		}
 	}
 	for _, g := range r.GroupBy {
@@ -723,9 +727,18 @@ func readRum(s *Spec, ann map[string]string, expr string) error {
 			limitToValue = q.AdvancedGroupBys[0].LimitToValue
 		}
 	}
+	for _, g := range q.AdvancedGroupBys {
+		if d := ptrOr(g.LimitTo, ""); d != "" && d != "top" && d != "bottom" {
+			return fmt.Errorf("its group-by limit direction, %q, isn't top or bottom", d)
+		}
+	}
 	dir, count := "top", 10
-	if ptrOr(limitTo, "") == "bottom" {
+	switch d := ptrOr(limitTo, ""); d {
+	case "", "top":
+	case "bottom":
 		dir = "bottom"
+	default:
+		return fmt.Errorf("its group-by limit direction, %q, isn't top or bottom", d)
 	}
 	if limitToValue != nil && *limitToValue != 0 {
 		count = int(*limitToValue)

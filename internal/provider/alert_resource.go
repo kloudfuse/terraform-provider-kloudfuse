@@ -136,12 +136,23 @@ func alertFilterBlock(operators []string, extra string) schema.ListNestedBlock {
 			"their values is its own search, so several `search` values must all match (they AND, like separate " +
 			"search chips in the editor) and `not_search` excludes each."
 	}
+	attrDesc := "The attribute (facet or label) to filter on."
+	if slices.Contains(operators, "search") {
+		attrDesc += " Not set for `search`/`not_search`."
+	}
+	valuesDesc := "The values to match (one or more)."
+	if slices.Contains(operators, "exists") {
+		valuesDesc = "The values to match (one or more), or none for `exists`/`not_exists`."
+	}
+	if slices.Contains(operators, ">=") {
+		valuesDesc += " Exactly one for `>=`/`<=`."
+	}
 	return schema.ListNestedBlock{
 		MarkdownDescription: desc + extra,
 		NestedObject: schema.NestedBlockObject{
 			Attributes: map[string]schema.Attribute{
 				"attribute": schema.StringAttribute{
-					MarkdownDescription: "The attribute (facet or label) to filter on. Not set for `search`/`not_search`.",
+					MarkdownDescription: attrDesc,
 					Optional:            true,
 				},
 				"operator": schema.StringAttribute{
@@ -150,7 +161,7 @@ func alertFilterBlock(operators []string, extra string) schema.ListNestedBlock {
 					Validators:          []validator.String{oneOf(operators)},
 				},
 				"values": schema.ListAttribute{
-					MarkdownDescription: "The values to match (one or more), or none for `exists`/`not_exists`.",
+					MarkdownDescription: valuesDesc,
 					ElementType:         types.StringType,
 					Optional:            true,
 				},
