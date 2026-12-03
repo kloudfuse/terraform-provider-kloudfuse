@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Copyright (c) HashiCorp, Inc.
-# SPDX-License-Identifier: MPL-2.0
-
 # Copies terraform-registry-manifest.json into dist/ under the versioned name
 # that the snapshot's SHA256SUMS lists. A real release uploads it from the repo
 # root (release.extra_files in .goreleaser.yml); a snapshot never writes it to
