@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -99,6 +100,9 @@ func (c *Client) GetPolicyTree(ctx context.Context) (PolicyTree, error) {
 
 // PutPolicyTree writes the tree. Like firebird, provenance is disabled only
 // when the tree isn't already provisioned, so a provisioned tree keeps it.
+// Never retried automatically: the body is a whole tree read earlier, so a
+// retry after a lost response could overwrite another writer's edit made in
+// between. UpdatePolicyTree re-reads instead.
 func (c *Client) PutPolicyTree(ctx context.Context, t PolicyTree) error {
 	body := PolicyTree{}
 	for k, v := range t {
@@ -110,7 +114,17 @@ func (c *Client) PutPolicyTree(ctx context.Context, t PolicyTree) error {
 	if p, _ := t["provenance"].(string); p == "" || p == "none" {
 		headers = disableProvenance
 	}
-	return c.DoWithHeaders(ctx, "PUT", provisioningBase+"/policies", headers, body, nil)
+	return c.DoOnceWithHeaders(ctx, "PUT", provisioningBase+"/policies", headers, body, nil)
+}
+
+// AmbiguousWrite reports whether a failed write may still have taken effect:
+// no HTTP response, or a 5xx.
+func AmbiguousWrite(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= 500
+	}
+	return err != nil
 }
 
 // maxPolicyAttempts bounds UpdatePolicyTree's retries.
@@ -130,9 +144,12 @@ func (c *Client) UpdatePolicyTree(ctx context.Context, mutate func(PolicyTree) b
 		if !mutate(t) {
 			return nil
 		}
-		if err := c.PutPolicyTree(ctx, t); err != nil {
-			return err
+		putErr := c.PutPolicyTree(ctx, t)
+		if putErr != nil && !AmbiguousWrite(putErr) {
+			return putErr
 		}
+		// Re-read either way: after an ambiguous failure the write may or may
+		// not have landed, and only the current tree can tell.
 		after, err := c.GetPolicyTree(ctx)
 		if err != nil {
 			return err
@@ -141,6 +158,9 @@ func (c *Client) UpdatePolicyTree(ctx context.Context, mutate func(PolicyTree) b
 			return nil
 		}
 		if attempt >= maxPolicyAttempts {
+			if putErr != nil {
+				return putErr
+			}
 			return fmt.Errorf("the notification policy tree kept changing while it was being updated (%d attempts); retry the apply", attempt)
 		}
 	}
@@ -152,9 +172,8 @@ func (c *Client) UpdatePolicyTree(ctx context.Context, mutate func(PolicyTree) b
 // select a contact point with the label <name>="true".
 
 const (
-	matcherEquals    = "="
-	matcherTrue      = "true"
-	retiredPolicyKey = "kfuse_policy"
+	matcherEquals = "="
+	matcherTrue   = "true"
 )
 
 func rootRoutes(t PolicyTree) []any {
@@ -186,15 +205,6 @@ func isLabelRoute(route map[string]any, name string) bool {
 	return len(m) == 1 && len(m[0]) == 3 && m[0][0] == name && m[0][1] == matcherEquals && m[0][2] == matcherTrue
 }
 
-func hasRetiredMatcher(route map[string]any) bool {
-	for _, m := range matchers(route) {
-		if len(m) == 3 && m[0] == retiredPolicyKey {
-			return true
-		}
-	}
-	return false
-}
-
 // isOwnRoute: the contact point's flat route, found by its label matcher, or
 // (firebird's older lookup) by receiver for a route without the retired
 // kfuse_policy matcher.
@@ -202,8 +212,11 @@ func isOwnRoute(route map[string]any, name string) bool {
 	if isLabelRoute(route, name) {
 		return true
 	}
+	// Firebird's older lookup found the route by receiver alone. Only a route
+	// with no matchers at all is safe to claim that way: one with any other
+	// matcher is an operator's own policy for that receiver.
 	recv, _ := route["receiver"].(string)
-	return recv == name && len(matchers(route)) <= 1 && !hasRetiredMatcher(route)
+	return recv == name && len(matchers(route)) == 0
 }
 
 // ContactPointRoute returns the contact point's flat route.
@@ -404,6 +417,67 @@ func DetachMuteTiming(t PolicyTree, name string) bool {
 		}
 	}
 	walk(rootRoutes(t))
+	return changed
+}
+
+// routeIdentity identifies a route by its receiver and matchers, which is
+// all that survives another writer's read-modify-write of the tree.
+func routeIdentity(route map[string]any) string {
+	b, _ := json.Marshal(map[string]any{"receiver": route["receiver"], "object_matchers": route["object_matchers"]})
+	return string(b)
+}
+
+func walkTree(t PolicyTree, fn func(route map[string]any)) {
+	var walk func(routes []any)
+	walk = func(routes []any) {
+		for _, r := range routes {
+			if route, ok := r.(map[string]any); ok {
+				fn(route)
+				sub, _ := route["routes"].([]any)
+				walk(sub)
+			}
+		}
+	}
+	walk(rootRoutes(t))
+}
+
+// RoutesUsingMuteTiming returns the identities of the routes (any depth)
+// that use the mute timing, for ReattachMuteTiming.
+func RoutesUsingMuteTiming(t PolicyTree, name string) []string {
+	var out []string
+	walkTree(t, func(route map[string]any) {
+		raw, _ := route["mute_time_intervals"].([]any)
+		for _, v := range raw {
+			if v == name {
+				out = append(out, routeIdentity(route))
+				return
+			}
+		}
+	})
+	return out
+}
+
+// ReattachMuteTiming adds the mute timing back to the routes identified by
+// RoutesUsingMuteTiming. It reports whether the tree changed.
+func ReattachMuteTiming(t PolicyTree, name string, identities []string) bool {
+	want := map[string]bool{}
+	for _, id := range identities {
+		want[id] = true
+	}
+	changed := false
+	walkTree(t, func(route map[string]any) {
+		if !want[routeIdentity(route)] {
+			return
+		}
+		raw, _ := route["mute_time_intervals"].([]any)
+		for _, v := range raw {
+			if v == name {
+				return
+			}
+		}
+		route["mute_time_intervals"] = append(raw, name)
+		changed = true
+	})
 	return changed
 }
 

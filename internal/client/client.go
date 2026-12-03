@@ -190,6 +190,11 @@ func (c *Client) DoReadPost(ctx context.Context, path string, body, out any) err
 	return c.do(ctx, http.MethodPost, path, nil, nil, body, out, c.maxRetries, true)
 }
 
+// DoOnceWithHeaders is DoOnce with extra request headers.
+func (c *Client) DoOnceWithHeaders(ctx context.Context, method, path string, headers map[string]string, body, out any) error {
+	return c.do(ctx, method, path, nil, headers, body, out, 0, isIdempotent(method))
+}
+
 // DoOnce is Do without automatic retries. Use it for writes whose target is
 // resolved by the server at request time, where a retry after a lost
 // response could act on something else.

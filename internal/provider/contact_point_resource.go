@@ -82,7 +82,7 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Contact point name, unique. Alert rules select it with the label `<name>=\"true\"`.",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1), noSlash()},
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1), noSlash(), notDotSegment()},
 			},
 			"mute_timings": schema.SetAttribute{
 				MarkdownDescription: "Names of mute timings (suppress schedules) applied to the contact point's route.",
@@ -102,7 +102,7 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 		Blocks: map[string]schema.Block{
 			"integration": schema.ListNestedBlock{
 				MarkdownDescription: "An integration. At least one.",
-				Validators:          []validator.List{listvalidator.SizeAtLeast(1)},
+				Validators:          []validator.List{listvalidator.IsRequired(), listvalidator.SizeAtLeast(1)},
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"uid": schema.StringAttribute{
@@ -155,6 +155,23 @@ func (r *ContactPointResource) ModifyPlan(ctx context.Context, req resource.Modi
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &name)...)
 	if !name.IsUnknown() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), name)...)
+	}
+	// An integration whose type changes is recreated (see Update), so its
+	// uid isn't known until apply.
+	if req.State.Raw.IsNull() {
+		return
+	}
+	var plan, state ContactPointResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for i := range plan.Integrations {
+		if i < len(state.Integrations) && !plan.Integrations[i].Type.Equal(state.Integrations[i].Type) {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx,
+				path.Root("integration").AtListIndex(i).AtName("uid"), types.StringUnknown())...)
+		}
 	}
 }
 
@@ -320,6 +337,9 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 	// Integrations pair by position: the first len(state) are updated in
 	// place, extra ones are created, missing ones deleted (after routing has
 	// moved, since Grafana refuses to delete a receiver a route still names).
+	// A position whose notifier type changed is a different integration: it
+	// is recreated rather than updated, so no stored secret of the old one
+	// (kept by sending [REDACTED]) is carried over to it.
 	plan.ID = types.StringValue(to)
 	var removed []string
 	for i := range state.Integrations {
@@ -327,25 +347,61 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 			removed = append(removed, state.Integrations[i].UID.ValueString())
 		}
 	}
+	// What this apply changed, to undo a rename that fails partway: a
+	// half-renamed contact point is split across two receivers.
+	var renamedUIDs, createdUIDs []string
+	rollback := func(cause error) string {
+		if !renaming {
+			return cause.Error()
+		}
+		var failed []string
+		for _, uid := range renamedUIDs {
+			prev := byUID[uid]
+			prev.Name = from
+			if err := r.client.UpdateContactPointIntegration(ctx, uid, prev); err != nil {
+				failed = append(failed, uid)
+			}
+		}
+		for _, uid := range createdUIDs {
+			if err := r.client.DeleteContactPointIntegration(ctx, uid); err != nil && !client.IsNotFound(err) {
+				failed = append(failed, uid)
+			}
+		}
+		if len(failed) > 0 {
+			return fmt.Sprintf("%s. Undoing the partial rename also failed for integrations %s: the contact point is "+
+				"split between %q and %q until the next apply.", cause, strings.Join(failed, ", "), from, to)
+		}
+		return fmt.Sprintf("%s. The rename was undone; %q is unchanged.", cause, from)
+	}
 	for i := range plan.Integrations {
 		if i < len(state.Integrations) {
 			uid := state.Integrations[i].UID.ValueString()
-			ci, err := buildIntegration(to, plan.Integrations[i], byUID[uid].Settings)
-			if err == nil {
-				err = r.client.UpdateContactPointIntegration(ctx, uid, ci)
+			cur, exists := byUID[uid]
+			if exists && cur.Type == plan.Integrations[i].Type.ValueString() {
+				ci, err := buildIntegration(to, plan.Integrations[i], cur.Settings)
+				if err == nil {
+					err = r.client.UpdateContactPointIntegration(ctx, uid, ci)
+				}
+				if err != nil {
+					resp.Diagnostics.AddError("Failed to update contact point integration", rollback(err))
+					return
+				}
+				if renaming {
+					renamedUIDs = append(renamedUIDs, uid)
+				}
+				plan.Integrations[i].UID = types.StringValue(uid)
+				continue
 			}
-			if err != nil {
-				resp.Diagnostics.AddError("Failed to update contact point integration", err.Error())
-				return
+			if exists {
+				removed = append(removed, uid)
 			}
-			plan.Integrations[i].UID = types.StringValue(uid)
-			continue
 		}
 		uid, err := r.createIntegration(ctx, to, plan.Integrations[i], nil)
 		if err != nil {
-			resp.Diagnostics.AddError("Failed to create contact point integration", err.Error())
+			resp.Diagnostics.AddError("Failed to create contact point integration", rollback(err))
 			return
 		}
+		createdUIDs = append(createdUIDs, uid)
 		plan.Integrations[i].UID = types.StringValue(uid)
 	}
 
@@ -430,6 +486,10 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 }
 
 func (r *ContactPointResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !validNameID(req.ID) {
+		resp.Diagnostics.AddError("Invalid import ID", invalidNameIDDetail(req.ID))
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }
@@ -636,6 +696,17 @@ func stringSetOf(ss []string) types.Set {
 		vals = append(vals, types.StringValue(s))
 	}
 	return types.SetValueMust(types.StringType, vals)
+}
+
+// validNameID: an import ID that names a contact point, mute timing or
+// template. It is used in request paths (lock markers), so "", "/", "." and
+// ".." are refused, as the schema refuses them in configuration.
+func validNameID(id string) bool {
+	return id != "" && id != "." && id != ".." && !strings.Contains(id, "/")
+}
+
+func invalidNameIDDetail(id string) string {
+	return fmt.Sprintf("%q isn't a valid name: it must not be empty, \".\" or \"..\", or contain \"/\".", id)
 }
 
 // jsonObject validates that a string is a JSON object.

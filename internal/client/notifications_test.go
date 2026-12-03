@@ -33,6 +33,44 @@ func TestUpsertContactPointRoute(t *testing.T) {
 	if !UpsertContactPointRoute(pt, "ops", nil) || len(rootRoutes(pt)) != 3 {
 		t.Fatalf("routes = %v", rootRoutes(pt))
 	}
+	// Nor is one with a single, different matcher: it's untouched on upsert
+	// and survives removal.
+	pt2 := tree(t, `{"receiver":"default","routes":[
+		{"receiver":"pager","object_matchers":[["severity","=","critical"]],"group_wait":"5s"}
+	]}`)
+	if !UpsertContactPointRoute(pt2, "pager", nil) || len(rootRoutes(pt2)) != 2 {
+		t.Fatalf("routes = %v", rootRoutes(pt2))
+	}
+	op, _ := routeAt(rootRoutes(pt2), 0)
+	if op["group_wait"] != "5s" || len(matchers(op)) != 1 || matchers(op)[0][0] != "severity" {
+		t.Fatalf("operator route changed: %v", op)
+	}
+	if !RemoveContactPointRoute(pt2, "pager") || len(rootRoutes(pt2)) != 1 {
+		t.Fatalf("routes = %v", rootRoutes(pt2))
+	}
+	// A matcher-free route for the receiver (firebird's oldest shape) is ours.
+	pt3 := tree(t, `{"receiver":"default","routes":[{"receiver":"legacy"}]}`)
+	if !UpsertContactPointRoute(pt3, "legacy", nil) || len(rootRoutes(pt3)) != 1 {
+		t.Fatalf("routes = %v", rootRoutes(pt3))
+	}
+}
+
+func TestReattachMuteTiming(t *testing.T) {
+	pt := tree(t, `{"receiver":"default","routes":[
+		{"receiver":"a","object_matchers":[["a","=","true"]],"mute_time_intervals":["weekends"]},
+		{"receiver":"b","object_matchers":[["b","=","true"]],"mute_time_intervals":["nights"],"routes":[
+			{"receiver":"c","mute_time_intervals":["weekends","nights"]}]}
+	]}`)
+	ids := RoutesUsingMuteTiming(pt, "weekends")
+	if len(ids) != 2 || !DetachMuteTiming(pt, "weekends") || MuteTimingUsed(pt, "weekends") {
+		t.Fatalf("ids = %v, tree = %v", ids, pt)
+	}
+	if !ReattachMuteTiming(pt, "weekends", ids) || len(RoutesUsingMuteTiming(pt, "weekends")) != 2 {
+		t.Fatalf("tree = %v", pt)
+	}
+	if ReattachMuteTiming(pt, "weekends", ids) {
+		t.Fatal("reattaching twice changed the tree")
+	}
 }
 
 func TestRenameRoutes(t *testing.T) {

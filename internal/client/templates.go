@@ -133,7 +133,9 @@ func (c *Client) CreateTemplate(ctx context.Context, title, content string) (*Te
 }
 
 // UpdateTemplate writes a template: PUT to the current uid with the new
-// title renames it in place.
+// title renames it in place. Never retried automatically: a rename changes
+// the uid, so a retry after a lost response would target a uid that no
+// longer exists. Callers reconcile ambiguous failures by title.
 func (c *Client) UpdateTemplate(ctx context.Context, uid, resourceVersion, title, content string) (*TemplateGroup, error) {
 	p, err := c.templatesPath(ctx)
 	if err != nil {
@@ -144,7 +146,7 @@ func (c *Client) UpdateTemplate(ctx context.Context, uid, resourceVersion, title
 		Metadata: TemplateMetadata{Name: uid, ResourceVersion: resourceVersion},
 		Spec:     TemplateSpec{Title: title, Content: content},
 	}
-	if err := c.Put(ctx, p+"/"+url.PathEscape(uid), body, &out); err != nil {
+	if err := c.DoOnce(ctx, "PUT", p+"/"+url.PathEscape(uid), nil, body, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

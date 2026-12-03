@@ -39,15 +39,27 @@ type fakeNotifications struct {
 	// secretsWritten records the last value written for each "name/key"
 	// secret.
 	secretsWritten map[string]string
+
+	// losePolicyPutResponse applies the next policy PUT, then answers 502.
+	losePolicyPutResponse bool
+	// failContactPointPutsAfter fails contact point PUTs once that many have
+	// succeeded (-1: never), unapplied, with 500.
+	failContactPointPutsAfter int
+	contactPointPuts          int
+	// refuseMuteDelete answers mute timing deletes with 409 (a rule uses it).
+	refuseMuteDelete bool
+	// loseTemplatePutResponse applies the next template PUT, then answers 502.
+	loseTemplatePutResponse bool
 }
 
 var fakeSecretKeys = map[string]bool{"url": true, "token": true, "password": true, "integrationKey": true, "apiKey": true}
 
 func newFakeNotifications() *fakeNotifications {
 	n := &fakeNotifications{
-		muteTimings:    map[string]client.MuteTiming{},
-		templates:      map[string]*client.TemplateGroup{},
-		secretsWritten: map[string]string{},
+		muteTimings:               map[string]client.MuteTiming{},
+		templates:                 map[string]*client.TemplateGroup{},
+		secretsWritten:            map[string]string{},
+		failContactPointPutsAfter: -1,
 	}
 	n.integrations = []*client.ContactPointIntegration{{
 		UID: "default", Name: "default-email", Type: "email",
@@ -207,6 +219,12 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 			writeJSON(w, http.StatusNotFound, map[string]string{"message": "contact point not found"})
 			return
 		}
+		if n.failContactPointPutsAfter >= 0 && n.contactPointPuts >= n.failContactPointPutsAfter {
+			n.failContactPointPutsAfter = -1
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "boom"})
+			return
+		}
+		n.contactPointPuts++
 		var ci client.ContactPointIntegration
 		if !decodeBody(r, &ci) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid body"})
@@ -294,6 +312,11 @@ func (n *fakeNotifications) servePolicies(w http.ResponseWriter, r *http.Request
 			client.RemoveContactPointRoute(n.tree, n.dropRouteAfterPut)
 			n.dropRouteAfterPut = ""
 		}
+		if n.losePolicyPutResponse {
+			n.losePolicyPutResponse = false
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": "bad gateway"})
+			return
+		}
 		writeJSON(w, http.StatusAccepted, map[string]string{"message": "policies updated"})
 	default:
 		http.Error(w, "unexpected", http.StatusNotFound)
@@ -376,6 +399,10 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 	case len(seg) == 1 && r.Method == http.MethodDelete:
 		if _, ok := n.muteTimings[seg[0]]; !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"message": "mute timing not found"})
+			return
+		}
+		if n.refuseMuteDelete {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": "mute timing is used by an alert rule"})
 			return
 		}
 		if n.muteTimingUsed(seg[0]) {
@@ -469,6 +496,11 @@ func (f *fakeUMS) serveTemplateAPI(w http.ResponseWriter, r *http.Request, seg [
 		n.tmplVersion++
 		tg.Metadata = client.TemplateMetadata{Name: uid, ResourceVersion: fmt.Sprint(n.tmplVersion)}
 		n.templates[uid] = &tg
+		if n.loseTemplatePutResponse {
+			n.loseTemplatePutResponse = false
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": "bad gateway"})
+			return
+		}
 		writeJSON(w, http.StatusOK, tg)
 	case len(rest) == 1 && r.Method == http.MethodDelete:
 		if _, ok := n.templates[rest[0]]; !ok {

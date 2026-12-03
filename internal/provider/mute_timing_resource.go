@@ -131,7 +131,7 @@ func (r *MuteTimingResource) Schema(ctx context.Context, req resource.SchemaRequ
 				MarkdownDescription: "Mute timing name, unique. Changing it replaces the mute timing.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1), noSlash()},
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1), noSlash(), notDotSegment()},
 			},
 		},
 		Blocks: map[string]schema.Block{
@@ -279,21 +279,40 @@ func (r *MuteTimingResource) Delete(ctx context.Context, req resource.DeleteRequ
 	}
 	name := state.Name.ValueString()
 	// Grafana refuses to delete a mute timing a route still names, so take it
-	// off every route first, as the UI does.
+	// off every route first, as the UI does, remembering which routes had it.
+	var detached []string
 	if err := r.client.UpdatePolicyTree(ctx,
-		func(t client.PolicyTree) bool { return client.DetachMuteTiming(t, name) },
+		func(t client.PolicyTree) bool {
+			detached = client.RoutesUsingMuteTiming(t, name)
+			return client.DetachMuteTiming(t, name)
+		},
 		func(t client.PolicyTree) bool { return !client.MuteTimingUsed(t, name) },
 	); err != nil {
 		resp.Diagnostics.AddError("Failed to remove the mute timing from notification routes", err.Error())
 		return
 	}
 	if err := r.client.DeleteMuteTiming(ctx, name); err != nil && !client.IsNotFound(err) {
-		resp.Diagnostics.AddError("Failed to delete mute timing",
-			fmt.Sprintf("%s. If alert rules use it (Grafana's simplified routing), remove it from them first.", err))
+		detail := fmt.Sprintf("%s. If alert rules use it (Grafana's simplified routing), remove it from them first.", err)
+		// Put it back on the routes it was taken off, so suppression keeps
+		// working while the mute timing still exists.
+		if len(detached) > 0 {
+			if rerr := r.client.UpdatePolicyTree(ctx,
+				func(t client.PolicyTree) bool { return client.ReattachMuteTiming(t, name, detached) },
+				func(t client.PolicyTree) bool { return len(client.RoutesUsingMuteTiming(t, name)) >= len(detached) },
+			); rerr != nil {
+				detail += fmt.Sprintf(" It was removed from %d notification route(s) and couldn't be put back (%s); "+
+					"re-add it to those contact points.", len(detached), rerr)
+			}
+		}
+		resp.Diagnostics.AddError("Failed to delete mute timing", detail)
 	}
 }
 
 func (r *MuteTimingResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !validNameID(req.ID) {
+		resp.Diagnostics.AddError("Invalid import ID", invalidNameIDDetail(req.ID))
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }

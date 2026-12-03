@@ -612,6 +612,247 @@ resource "kloudfuse_message_template" "test" {
 	})
 }
 
+func TestContactPoint_LostPolicyResponseNotRetried(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withNotif(func(n *fakeNotifications) { n.losePolicyPutResponse = true })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "oncall"
+  integration { type = "email" }
+}
+`,
+			Check: func(*terraform.State) error {
+				var puts int
+				ums.withNotif(func(n *fakeNotifications) { puts = n.policyPuts })
+				// The write landed; the provider re-read instead of re-sending.
+				if puts != 1 || ums.routeOf("oncall") == nil {
+					return fmt.Errorf("%d policy PUTs, route %v", puts, ums.routeOf("oncall"))
+				}
+				return nil
+			},
+		}},
+	})
+}
+
+func TestContactPoint_TypeChangeRecreatesIntegration(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(typ string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "oncall"
+  integration {
+    type     = "` + typ + `"
+    settings = jsonencode({ x = "1" })
+  }
+}
+`
+	}
+	var firstUID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("slack"),
+				Check: func(*terraform.State) error {
+					// A secret set outside Terraform (e.g. imported).
+					ums.withNotif(func(n *fakeNotifications) {
+						for _, ci := range n.integrations {
+							if ci.Name == "oncall" {
+								ci.Settings["url"] = "https://hooks.slack.test/private"
+								firstUID = ci.UID
+							}
+						}
+					})
+					return nil
+				},
+			},
+			{
+				Config: cfg("webhook"),
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("oncall")
+					if len(ints) != 1 || ints[0].UID == firstUID || ints[0].Type != "webhook" {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					if _, leaked := ints[0].Settings["url"]; leaked {
+						return fmt.Errorf("the slack webhook URL was carried over to the new integration: %v", ints[0].Settings)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestContactPoint_FailedRenameRolledBack(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration { type = "email" }
+  integration { type = "webhook" }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("oncall")},
+			{
+				// The second integration's rename fails: the first is put back.
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) { n.failContactPointPutsAfter = n.contactPointPuts + 1 })
+				},
+				Config:      cfg("pager"),
+				ExpectError: regexp.MustCompile(`(?s)rename was undone`),
+				Check:       nil,
+			},
+			{
+				PreConfig: func() {
+					if got := len(ums.integrationsNamed("oncall")); got != 2 {
+						t.Errorf("%d integrations under the old name after the rollback, want 2", got)
+					}
+					if got := len(ums.integrationsNamed("pager")); got != 0 {
+						t.Errorf("%d integrations under the new name after the rollback, want 0", got)
+					}
+				},
+				Config: cfg("pager"),
+				Check: func(*terraform.State) error {
+					if len(ums.integrationsNamed("pager")) != 2 || ums.routeOf("pager") == nil {
+						return fmt.Errorf("retry didn't complete the rename")
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestNotifications_NameValidation(t *testing.T) {
+	ums := newFakeUMS(t)
+	for _, c := range []struct{ cfg, want string }{
+		{`resource "kloudfuse_contact_point" "x" { name = "oncall" }`, `integration`},
+		{`resource "kloudfuse_contact_point" "x" {
+  name = ".."
+  integration { type = "email" }
+}`, `none of`},
+		{`resource "kloudfuse_mute_timing" "x" { name = "." }`, `none of`},
+		{`resource "kloudfuse_message_template" "x" {
+  name     = ".."
+  template = "x"
+}`, `none of`},
+	} {
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{{
+				Config: providerConfig(ums.URL()) + c.cfg, PlanOnly: true, ExpectError: regexp.MustCompile(c.want),
+			}},
+		})
+	}
+	for _, addr := range []string{"kloudfuse_contact_point.x", "kloudfuse_mute_timing.x", "kloudfuse_message_template.x"} {
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{{
+				Config: providerConfig(ums.URL()) + `
+import {
+  to = ` + addr + `
+  id = ".."
+}
+resource "kloudfuse_contact_point" "x" {
+  name = "a"
+  integration { type = "email" }
+}
+resource "kloudfuse_mute_timing" "x" { name = "a" }
+resource "kloudfuse_message_template" "x" {
+  name     = "a"
+  template = "x"
+}
+`,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Invalid import ID`),
+			}},
+		})
+	}
+}
+
+func TestMuteTiming_FailedDeleteReattaches(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: providerConfig(ums.URL()) + muteTimingConfig()},
+			{
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						client.UpsertContactPointRoute(n.tree, "default-email", []string{"weekends"})
+						n.refuseMuteDelete = true
+					})
+				},
+				Config:      providerConfig(ums.URL()),
+				ExpectError: regexp.MustCompile(`used by an alert rule`),
+			},
+			{
+				PreConfig: func() {
+					if route := ums.routeOf("default-email"); route == nil || len(client.RouteMuteTimings(route)) != 1 {
+						t.Errorf("mute timing not put back on its route: %v", route)
+					}
+					ums.withNotif(func(n *fakeNotifications) { n.refuseMuteDelete = false })
+				},
+				Config: providerConfig(ums.URL()),
+			},
+		},
+	})
+}
+
+func TestMessageTemplate_LostRenameResponse(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_message_template" "test" {
+  name     = "` + name + `"
+  template = "{{ define \"x\" }}x{{ end }}"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("before")},
+			{
+				PreConfig: func() { ums.withNotif(func(n *fakeNotifications) { n.loseTemplatePutResponse = true }) },
+				Config:    cfg("after"),
+				Check:     resource.TestCheckResourceAttr(tmplAddr, "id", "tmpl-after"),
+			},
+			{Config: cfg("after"), PlanOnly: true},
+		},
+	})
+}
+
+func TestContactPointDataSource_BrokenRouteNotRouted(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withNotif(func(n *fakeNotifications) {
+		// The label route exists but points elsewhere and doesn't continue.
+		n.tree["routes"] = []any{map[string]any{
+			"receiver": "default-email", "object_matchers": []any{[]any{"pager", "=", "true"}},
+		}}
+		n.integrations = append(n.integrations, &client.ContactPointIntegration{UID: "p", Name: "pager", Type: "email", Settings: map[string]any{}})
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+data "kloudfuse_contact_point" "d" {
+  name = "pager"
+}
+`,
+			Check: resource.TestCheckResourceAttr("data.kloudfuse_contact_point.d", "routed", "false"),
+		}},
+	})
+}
+
 // TestAccNotifications creates a mute timing, a template and a contact point
 // on a real install, checks the contact point's route and that writes
 // without the Terraform header are refused (provisioning and k8s-style

@@ -114,7 +114,9 @@ func (d *ContactPointDataSource) Read(ctx context.Context, req datasource.ReadRe
 		m.Integrations = append(m.Integrations, contactPointDataEntry{UID: types.StringValue(ci.UID), Type: types.StringValue(ci.Type)})
 	}
 	route, ok := client.ContactPointRoute(tree, name)
-	m.Routed = types.BoolValue(ok)
+	// Routed only when the route still has the shape that delivers: the label
+	// matcher, this receiver, and continue.
+	m.Routed = types.BoolValue(ok && client.RouteMatches(route, name, client.RouteMuteTimings(route)))
 	if ok {
 		m.MuteTimings = stringSetOf(client.RouteMuteTimings(route))
 	} else {

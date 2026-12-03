@@ -55,7 +55,7 @@ func (r *MessageTemplateResource) Schema(ctx context.Context, req resource.Schem
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Template group name, unique. Renaming happens in place.",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1), noSlash()},
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1), noSlash(), notDotSegment()},
 			},
 			"template": schema.StringAttribute{
 				MarkdownDescription: "Template content.",
@@ -169,8 +169,14 @@ func (r *MessageTemplateResource) Update(ctx context.Context, req resource.Updat
 	tg, err := r.client.UpdateTemplate(ctx, current.Metadata.Name, current.Metadata.ResourceVersion,
 		plan.Name.ValueString(), plan.Template.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Failed to update message template", err.Error())
-		return
+		// The response may have been lost after the write (and a rename
+		// changes the uid): accept the template if it now reads as planned.
+		got, ferr := r.client.FindTemplateByTitle(ctx, plan.Name.ValueString())
+		if !client.AmbiguousWrite(err) || ferr != nil || got == nil || !sameTemplate(got.Spec.Content, plan.Template.ValueString()) {
+			resp.Diagnostics.AddError("Failed to update message template", err.Error())
+			return
+		}
+		tg = got
 	}
 	plan.ID = types.StringValue(tg.Metadata.Name)
 	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeMessageTemplate, plan.Name.ValueString(), &resp.Diagnostics)
@@ -199,6 +205,10 @@ func (r *MessageTemplateResource) Delete(ctx context.Context, req resource.Delet
 // ImportState takes the template's name (its title), which is what users
 // see; the uid is looked up on read.
 func (r *MessageTemplateResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !validNameID(req.ID) {
+		resp.Diagnostics.AddError("Invalid import ID", invalidNameIDDetail(req.ID))
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), "")...)
 }
