@@ -17,6 +17,7 @@ const (
 	ManagedTypeContactPoint     = "contact_point"
 	ManagedTypeMuteTiming       = "mute_timing"
 	ManagedTypeMessageTemplate  = "message_template"
+	ManagedTypeAlertRule        = "alert_rule"
 )
 
 func managedObjectPath(entityType, name string) string {

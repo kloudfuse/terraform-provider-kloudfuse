@@ -1,0 +1,138 @@
+{
+  "name": "threshold_evaluate_as_zero",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "query": "sum(rate(errors_total[5m]))",
+    "condition": {
+      "operator": "lt",
+      "threshold": 5,
+      "recovery_threshold": 10
+    },
+    "no_data_state": "EvaluateAsZero"
+  },
+  "expected": {
+    "evalInterval": "1m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "metrics",
+        "created": "2026-12-03T06:39:45.775Z",
+        "defaultZero": "true",
+        "forWindow": "5m"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-ds",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "kfuse-ds"
+            },
+            "expr": "default_zero(sum(rate(errors_total[5m])))",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 300,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "last",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    5
+                  ],
+                  "type": "lt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "last"
+                },
+                "type": "query",
+                "unloadEvaluator": {
+                  "params": [
+                    10
+                  ],
+                  "type": "gt"
+                }
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "OK",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}

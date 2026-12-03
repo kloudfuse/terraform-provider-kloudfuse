@@ -1203,6 +1203,7 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_contact_point", "data_source"},
 	{"kloudfuse_mute_timing", "resource"},
 	{"kloudfuse_message_template", "resource"},
+	{"kloudfuse_alert", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1255,6 +1256,10 @@ func (f *fakeUMS) serveGrafana(w http.ResponseWriter, r *http.Request, seg []str
 		f.serveFolders(w, r, seg[1:])
 	case "dashboards":
 		f.serveDashboards(w, r, seg[1:])
+	case "ruler":
+		f.serveRuler(w, r, seg)
+	case "datasources":
+		f.serveDatasourceByName(w, r, seg)
 	default:
 		f.unexpected(w, r)
 	}

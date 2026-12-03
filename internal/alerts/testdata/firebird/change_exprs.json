@@ -1,0 +1,352 @@
+[
+  {
+    "expr": "default_zero(avg(container_cpu_usage))",
+    "type": "change",
+    "period": "1h",
+    "built": "default_zero(avg(container_cpu_usage)) - default_zero(avg(container_cpu_usage offset 1h))",
+    "rejection": null
+  },
+  {
+    "expr": "avg(m)",
+    "type": "change",
+    "period": "1h",
+    "built": "avg(m) - avg(m offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "sum(rate(m[5m]))",
+    "type": "change",
+    "period": "1h",
+    "built": "sum(rate(m[5m])) - sum(rate(m[5m] offset 1h))",
+    "rejection": null
+  },
+  {
+    "expr": "avg(rate(edge_latency_count[$__rate_interval]))",
+    "type": "change",
+    "period": "1h",
+    "built": "avg(rate(edge_latency_count[$__rate_interval])) - avg(rate(edge_latency_count[$__rate_interval] offset 1h))",
+    "rejection": null
+  },
+  {
+    "expr": "rate(m{a=\"b\"}[$__interval])",
+    "type": "change",
+    "period": "1h",
+    "built": "rate(m{a=\"b\"}[$__interval]) - rate(m{a=\"b\"}[$__interval] offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "rate(a[5m]) / rate(b[$__rate_interval])",
+    "type": "change",
+    "period": "1h",
+    "built": "(rate(a[5m]) / rate(b[$__rate_interval])) - (rate(a[5m] offset 1h) / rate(b[$__rate_interval] offset 1h))",
+    "rejection": null
+  },
+  {
+    "expr": "sum(a) - sum(b)",
+    "type": "change",
+    "period": "1h",
+    "built": "(sum(a) - sum(b)) - (sum(a offset 1h) - sum(b offset 1h))",
+    "rejection": null
+  },
+  {
+    "expr": "rate(a[5m]) / b",
+    "type": "change",
+    "period": "1h",
+    "built": "(rate(a[5m]) / b) - (rate(a[5m] offset 1h) / b offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "a + b offset 5m",
+    "type": "change",
+    "period": "1h",
+    "built": "(a + b offset 5m) - (a offset 1h + b offset 1h5m)",
+    "rejection": null
+  },
+  {
+    "expr": "rate(m[5m] offset 1d)",
+    "type": "change",
+    "period": "1h",
+    "built": "rate(m[5m] offset 1d) - rate(m[5m] offset 1d1h)",
+    "rejection": null
+  },
+  {
+    "expr": "m offset 30m",
+    "type": "change_percent",
+    "period": "30m",
+    "built": "(m offset 30m - m offset 1h) / m offset 1h",
+    "rejection": null
+  },
+  {
+    "expr": "m offset $o",
+    "type": "change",
+    "period": "1h",
+    "built": "",
+    "rejection": "Can't build the change query: can't add 1h to the offset $o"
+  },
+  {
+    "expr": "m offset -5m",
+    "type": "change",
+    "period": "1h",
+    "built": "",
+    "rejection": "Can't build the change query: can't add 1h to the offset -5m"
+  },
+  {
+    "expr": "m offset 500ms",
+    "type": "change",
+    "period": "1h",
+    "built": "",
+    "rejection": "Can't build the change query: can't add 1h to the offset 500ms"
+  },
+  {
+    "expr": "m offset $__interval",
+    "type": "change",
+    "period": "1h",
+    "built": "",
+    "rejection": "Can't build the change query: can't add 1h to the offset $__interval"
+  },
+  {
+    "expr": "rate(m[5m])[1h:] offset $o",
+    "type": "change",
+    "period": "1h",
+    "built": "rate(m[5m])[1h:] offset $o - rate(m[5m] offset 1h)[1h:] offset $o",
+    "rejection": null
+  },
+  {
+    "expr": "sum(a) + sum(b)",
+    "type": "change",
+    "period": "1h",
+    "built": "(sum(a) + sum(b)) - (sum(a offset 1h) + sum(b offset 1h))",
+    "rejection": null
+  },
+  {
+    "expr": "sum(a) > 5",
+    "type": "change",
+    "period": "1h",
+    "built": "(sum(a) > 5) - (sum(a offset 1h) > 5)",
+    "rejection": null
+  },
+  {
+    "expr": "sum(a) or sum(b)",
+    "type": "change",
+    "period": "1h",
+    "built": "(sum(a) or sum(b)) - (sum(a offset 1h) or sum(b offset 1h))",
+    "rejection": null
+  },
+  {
+    "expr": "sum(a) / sum(b)",
+    "type": "change_percent",
+    "period": "1h",
+    "built": "((sum(a) / sum(b)) - (sum(a offset 1h) / sum(b offset 1h))) / (sum(a offset 1h) / sum(b offset 1h))",
+    "rejection": null
+  },
+  {
+    "expr": "max_over_time(m[1h:1m])",
+    "type": "change",
+    "period": "1h",
+    "built": "max_over_time(m[1h:1m]) - max_over_time(m[1h:1m] offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "max_over_time(rate(m[5m])[1h:1m])",
+    "type": "change",
+    "period": "1h",
+    "built": "max_over_time(rate(m[5m])[1h:1m]) - max_over_time(rate(m[5m] offset 1h)[1h:1m])",
+    "rejection": null
+  },
+  {
+    "expr": "max_over_time(avg(m)[1h:1m])",
+    "type": "change",
+    "period": "1h",
+    "built": "max_over_time(avg(m)[1h:1m]) - max_over_time(avg(m offset 1h)[1h:1m])",
+    "rejection": null
+  },
+  {
+    "expr": "max_over_time(m[$__range:$__interval])",
+    "type": "change",
+    "period": "1h",
+    "built": "max_over_time(m[$__range:$__interval]) - max_over_time(m[$__range:$__interval] offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "max_over_time(rate(m[${win}])[$__range:])",
+    "type": "change",
+    "period": "1h",
+    "built": "max_over_time(rate(m[${win}])[$__range:]) - max_over_time(rate(m[${win}] offset 1h)[$__range:])",
+    "rejection": null
+  },
+  {
+    "expr": "default_zero(sum(rate(m[$__rate_interval])))",
+    "type": "change",
+    "period": "1h",
+    "built": "default_zero(sum(rate(m[$__rate_interval]))) - default_zero(sum(rate(m[$__rate_interval] offset 1h)))",
+    "rejection": null
+  },
+  {
+    "expr": "avg(m{pod=~\"[a-z]+\"})",
+    "type": "change",
+    "period": "1h",
+    "built": "avg(m{pod=~\"[a-z]+\"}) - avg(m{pod=~\"[a-z]+\"} offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "avg(\n  rate(m[5m]) # window[1h]\n)",
+    "type": "change",
+    "period": "1h",
+    "built": "avg(\n  rate(m[5m]) # window[1h]\n) - avg(\n  rate(m[5m] offset 1h) # window[1h]\n)",
+    "rejection": null
+  },
+  {
+    "expr": "m",
+    "type": "change",
+    "period": "1h",
+    "built": "m - m offset 1h",
+    "rejection": null
+  },
+  {
+    "expr": "vector(1)",
+    "type": "change",
+    "period": "1d",
+    "built": "",
+    "rejection": "Can't build the change query: offset modifier must be preceded by an instant vector selector or range vector selector or a subquery"
+  },
+  {
+    "expr": "1 + 1",
+    "type": "change",
+    "period": "1d",
+    "built": "",
+    "rejection": "Can't build the change query: offset modifier must be preceded by an instant vector selector or range vector selector or a subquery"
+  },
+  {
+    "expr": "m{",
+    "type": "change_percent",
+    "period": "1d",
+    "built": "",
+    "rejection": "Can't build the change query: unexpected end of input inside braces"
+  },
+  {
+    "expr": "vector(1)[1h:]",
+    "type": "change",
+    "period": "1d",
+    "built": "vector(1)[1h:] - vector(1)[1h:] offset 1d",
+    "rejection": null
+  },
+  {
+    "expr": "avg(m{pod=\"x\"})",
+    "type": "change",
+    "period": "1h",
+    "built": "avg(m{pod=\"x\"}) - avg(m{pod=\"x\"} offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "default_zero(avg(m))",
+    "type": "change_percent",
+    "period": "1h",
+    "built": "(default_zero(avg(m)) - default_zero(avg(m offset 1h))) / default_zero(avg(m offset 1h))",
+    "rejection": null
+  },
+  {
+    "expr": "avg by (host)(m)",
+    "type": "change",
+    "period": "1h",
+    "built": "avg by (host)(m) - avg by (host)(m offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "sum without (pod, zone) (m{a=\"b\"})",
+    "type": "change",
+    "period": "1h",
+    "built": "sum without (pod, zone) (m{a=\"b\"}) - sum without (pod, zone) (m{a=\"b\"} offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "avg(m) by (host)",
+    "type": "change",
+    "period": "1h",
+    "built": "avg(m) by (host) - avg(m offset 1h) by (host)",
+    "rejection": null
+  },
+  {
+    "expr": "avg(rate(m[$__rate_interval]))",
+    "type": "change_percent",
+    "period": "1d",
+    "built": "(avg(rate(m[$__rate_interval])) - avg(rate(m[$__rate_interval] offset 1d))) / avg(rate(m[$__rate_interval] offset 1d))",
+    "rejection": null
+  },
+  {
+    "expr": "(m)",
+    "type": "change",
+    "period": "1h",
+    "built": "(m) - (m offset 1h)",
+    "rejection": null
+  },
+  {
+    "expr": "-m",
+    "type": "change",
+    "period": "1h",
+    "built": "-m - -m offset 1h",
+    "rejection": null
+  },
+  {
+    "expr": "m @ 1609746000",
+    "type": "change",
+    "period": "1h",
+    "built": "m @ 1609746000 - m offset 1h @ 1609746000",
+    "rejection": null
+  },
+  {
+    "expr": "histogram_quantile(0.99, sum by (le) (rate(h_bucket[5m])))",
+    "type": "change_percent",
+    "period": "7d",
+    "built": "(histogram_quantile(0.99, sum by (le) (rate(h_bucket[5m]))) - histogram_quantile(0.99, sum by (le) (rate(h_bucket[5m] offset 7d)))) / histogram_quantile(0.99, sum by (le) (rate(h_bucket[5m] offset 7d)))",
+    "rejection": null
+  },
+  {
+    "expr": "m offset 1h30m",
+    "type": "change",
+    "period": "30m",
+    "built": "m offset 1h30m - m offset 2h",
+    "rejection": null
+  },
+  {
+    "expr": "m offset 1w",
+    "type": "change",
+    "period": "1d",
+    "built": "m offset 1w - m offset 1w1d",
+    "rejection": null
+  },
+  {
+    "expr": "{__name__=\"m\", job=\"x\"}",
+    "type": "change",
+    "period": "1h",
+    "built": "{__name__=\"m\", job=\"x\"} - {__name__=\"m\", job=\"x\"} offset 1h",
+    "rejection": null
+  },
+  {
+    "expr": "m{job=\"x\"} offset 5m + n",
+    "type": "change",
+    "period": "2h",
+    "built": "(m{job=\"x\"} offset 5m + n) - (m{job=\"x\"} offset 2h5m + n offset 2h)",
+    "rejection": null
+  },
+  {
+    "expr": "sum(rate(m[5m])) * $__interval_ms",
+    "type": "change",
+    "period": "1h",
+    "built": "(sum(rate(m[5m])) * $__interval_ms) - (sum(rate(m[5m] offset 1h)) * $__interval_ms)",
+    "rejection": null
+  },
+  {
+    "expr": "dbscan(m, 0.6, 1, 1)",
+    "type": "change",
+    "period": "1h",
+    "built": "dbscan(m, 0.6, 1, 1) - dbscan(m offset 1h, 0.6, 1, 1)",
+    "rejection": null
+  },
+  {
+    "expr": "m and on(job) n",
+    "type": "change",
+    "period": "1h",
+    "built": "(m and on(job) n) - (m offset 1h and on(job) n offset 1h)",
+    "rejection": null
+  }
+]

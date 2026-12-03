@@ -56,6 +56,9 @@ type fakeNotifications struct {
 	onMuteDeleteRefused func(n *fakeNotifications)
 	// loseTemplatePutResponse applies the next template PUT, then answers 502.
 	loseTemplatePutResponse bool
+
+	// alertState is the alert-rule side (fake_alerts_test.go).
+	alertState *fakeAlerts
 }
 
 var fakeSecretKeys = map[string]bool{"url": true, "token": true, "password": true, "integrationKey": true, "apiKey": true}
@@ -115,7 +118,16 @@ func (f *fakeUMS) serveProvisioning(w http.ResponseWriter, r *http.Request, seg 
 	case "policies":
 		n.servePolicies(w, r)
 	case "alert-rules":
+		if len(seg) == 2 && n.serveAlertRule(w, r, seg[1]) {
+			return
+		}
 		n.serveAlertRules(w, r, seg[1:])
+	case "folder":
+		if len(seg) != 4 || seg[2] != "rule-groups" {
+			f.unexpected(w, r)
+			return
+		}
+		f.serveRuleGroup(w, r, seg[1], seg[3])
 	case "mute-timings":
 		n.serveMuteTimings(w, r, seg[1:])
 	default:

@@ -1,0 +1,153 @@
+{
+  "name": "threshold_recovery_annotations",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall",
+      "slack-sre"
+    ],
+    "labels": {
+      "team": "sre",
+      "severity": "critical"
+    },
+    "query": "avg(cpu_usage{env=\"prod\"})",
+    "condition": {
+      "reducer": "max",
+      "operator": "gt",
+      "threshold": 90.5,
+      "recovery_threshold": 80
+    },
+    "window": "10m",
+    "evaluate_every": "5m",
+    "no_data_state": "Alerting",
+    "exec_err_state": "OK",
+    "summary": "CPU high on {{ $labels.host }}",
+    "description": "More than 90% for a while",
+    "runbook_url": "https://runbooks.example.com/cpu",
+    "is_paused": true
+  },
+  "expected": {
+    "evalInterval": "5m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "metrics",
+        "created": "2026-12-03T06:39:45.753Z",
+        "description": "More than 90% for a while",
+        "runbook_url": "https://runbooks.example.com/cpu",
+        "summary": "CPU high on {{ $labels.host }}",
+        "defaultZero": "",
+        "forWindow": "10m"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-ds",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "kfuse-ds"
+            },
+            "expr": "avg(cpu_usage{env=\"prod\"})",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "max",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    90.5
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "max"
+                },
+                "type": "query",
+                "unloadEvaluator": {
+                  "params": [
+                    80
+                  ],
+                  "type": "lt"
+                }
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "OK",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": true,
+      "labels": {
+        "team": "sre",
+        "severity": "critical",
+        "oncall": "true",
+        "slack-sre": "true"
+      },
+      "noDataState": "Alerting",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}

@@ -66,6 +66,9 @@ type Client struct {
 
 	tmplMu   sync.Mutex
 	tmplPath string // discovered notification templates API path
+
+	dsMu        sync.Mutex
+	datasources map[string]*Datasource // by name, for the provider run
 }
 
 // New validates cfg and returns a Client.

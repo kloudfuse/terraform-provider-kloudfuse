@@ -1,0 +1,271 @@
+// Package alerts builds Grafana alert rules exactly as the Kloudfuse alert
+// editor (firebird) writes them, so a rule written by Terraform reopens in the
+// editor, and reads such rules back. It holds no Terraform types.
+package alerts
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+)
+
+// Spec is one alert as the provider's schema describes it.
+type Spec struct {
+	UID        string
+	WarningUID string
+	Title      string
+	FolderUID  string
+	Stream     Stream
+	Detection  Detection
+	Condition  Condition
+	// Window is the query lookback ("Over the last"); stored as forWindow.
+	Window string
+	// EvaluateEvery is the rule group's interval.
+	EvaluateEvery string
+	NoDataState   string
+	ExecErrState  string
+	Warning       *Warning
+	ContactPoints []string
+	Labels        map[string]string
+	Summary       string
+	Description   string
+	RunbookURL    string
+	IsPaused      bool
+	// Created is the created annotation: set on create, kept on update.
+	Created string
+}
+
+// Detection is the detection method and its settings; Type threshold has none.
+type Detection struct {
+	Type string
+	// change
+	ChangeType string
+	CompareTo  string
+	// outliers
+	Tolerance string
+	// forecast and anomaly
+	Algorithm   string
+	Seasonality string
+	// forecast
+	Duration string
+	Interval string // seasonal only
+	// anomaly
+	Bound         string
+	Band          string
+	AnomalyWindow string
+}
+
+// Condition is the alert condition.
+type Condition struct {
+	Reducer   string
+	Operator  string
+	Threshold *float64
+	Recovery  *float64
+}
+
+// Warning is the optional warning tier, a second rule in the same group.
+type Warning struct {
+	Threshold     float64
+	Recovery      *float64
+	ContactPoints []string
+}
+
+// Datasource is the datasource a stream's rules evaluate against.
+type Datasource struct {
+	UID  string
+	Type string
+	// MinStepSecs is the datasource's minimum step (jsonData.timeInterval).
+	MinStepSecs int64
+}
+
+// Stream is a query stream (metrics now; logs, APM and traces later): what
+// differs between streams is the query a rule stores and the step it runs at.
+type Stream interface {
+	// RuleType is the ruleType annotation.
+	RuleType() string
+	// DatasourceName is the Grafana datasource the stream's rules use.
+	DatasourceName() string
+	// StoredDatasourceType is the model.datasource.type a rule stores.
+	StoredDatasourceType(resolved string) string
+	// SupportsDefaultZero reports whether "Evaluate as zero" applies.
+	SupportsDefaultZero(alertType string) bool
+	// IntervalSecs is the step the rule's query runs at.
+	IntervalSecs(s *Spec, minStepSecs int64) int64
+	// Expr is query A as stored.
+	Expr(s *Spec, intervalSecs int64) (string, error)
+	// Validate checks the stream's own settings against the spec.
+	Validate(s *Spec) []error
+}
+
+// Metrics is the metrics stream: a PromQL query on KfuseDatasource.
+type Metrics struct {
+	Query string
+}
+
+// RuleType implements Stream.
+func (Metrics) RuleType() string { return "metrics" }
+
+// DatasourceName implements Stream (firebird's KFUSE_DATASOURCE_NAMES.prometheus).
+func (Metrics) DatasourceName() string { return "KfuseDatasource" }
+
+// StoredDatasourceType implements Stream: metrics rules store the logical type.
+func (Metrics) StoredDatasourceType(string) string { return "prometheus" }
+
+// SupportsDefaultZero implements Stream: only threshold and outliers wrap
+// their query in default_zero().
+func (Metrics) SupportsDefaultZero(alertType string) bool {
+	return alertType == TypeThreshold || alertType == TypeOutliers
+}
+
+// IntervalSecs implements Stream (firebird's alertRuleIntervalSecs, metrics).
+func (Metrics) IntervalSecs(s *Spec, minStepSecs int64) int64 {
+	d := s.Detection
+	switch {
+	case d.Type == TypeAnomaly && d.Algorithm == AnomalyRobust:
+		return max(robustAnomalyStepSecs, minStepSecs)
+	case d.Type == TypeForecast && d.Algorithm == ForecastSeasonal:
+		return seasonalIntervalSecs(d)
+	case d.Type == TypeForecast:
+		return defaultForecastIntervalSecs
+	}
+	return alertQueryIntervalSecs(queryLookbackSeconds(s.Window), minStepSecs)
+}
+
+// Expr implements Stream (firebird's buildStoredAlertExpr, metrics).
+func (m Metrics) Expr(s *Spec, intervalSecs int64) (string, error) {
+	d := s.Detection
+	dz := s.NoDataState == EvaluateAsZero
+	switch d.Type {
+	case TypeOutliers:
+		return BuildOutlierExpr(m.Query, d.Tolerance, dz), nil
+	case TypeAnomaly:
+		return BuildMetricsAnomalyExpr(m.Query, d.Algorithm, d.Band, d.Bound, d.AnomalyWindow,
+			seasonalitySecs[d.Seasonality], seasonalityOrdinal[d.Seasonality], intervalSecs), nil
+	case TypeChange:
+		if r := ChangeExprRejection(m.Query, d.CompareTo); r != "" {
+			return "", errors.New(r)
+		}
+		return BuildChangeExpr(m.Query, d.ChangeType, d.CompareTo), nil
+	case TypeForecast:
+		return BuildForecastExpr(m.Query, d.Algorithm, d.Duration, seasonalityOrdinal[d.Seasonality], s.Condition.Operator), nil
+	}
+	return WrapDefaultZero(m.Query, dz), nil
+}
+
+// Validate implements Stream.
+func (m Metrics) Validate(s *Spec) []error {
+	if err := CheckPromQL(m.Query); err != nil {
+		return []error{fmt.Errorf("metrics.query: the query doesn't parse: %s", err)}
+	}
+	if s.Detection.Type == TypeChange {
+		if r := ChangeExprRejection(m.Query, s.Detection.CompareTo); r != "" {
+			return []error{fmt.Errorf("metrics.query: %s", r)}
+		}
+	}
+	return nil
+}
+
+func seasonalIntervalSecs(d Detection) int64 {
+	iv, ok := seasonalForecastIntervals[d.Seasonality]
+	if !ok {
+		iv = seasonalForecastIntervals[Daily]
+	}
+	if d.Interval != "" {
+		secs := durationToSeconds(d.Interval)
+		for _, o := range iv.options {
+			if o == secs {
+				return secs
+			}
+		}
+	}
+	return iv.def
+}
+
+// Validate checks the combinations the editor allows. Every error names the
+// attribute it concerns.
+func (s Spec) Validate() []error {
+	s = s.withDefaults()
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	d, c := s.Detection, s.Condition
+	if s.Stream == nil {
+		add("exactly one stream block (metrics) is required")
+		return errs
+	}
+	errs = append(errs, s.Stream.Validate(&s)...)
+
+	if c.Operator != "" && !contains(Operators, c.Operator) {
+		add("condition.operator: must be one of %v", Operators)
+	}
+	switch d.Type {
+	case TypeOutliers:
+		if c.Threshold != nil {
+			add("condition.threshold: outliers detection has no threshold (the rule fires on the outlier mask)")
+		}
+	case TypeAnomaly:
+		if c.Operator != OpGT {
+			add("condition.operator: anomaly detection only supports \"gt\" (the threshold is the percentage of anomalous points)")
+		}
+		if c.Threshold == nil {
+			add("condition.threshold: required (the percentage of anomalous points that fires the alert)")
+		}
+	default:
+		if c.Threshold == nil {
+			add("condition.threshold: required for %s detection", d.Type)
+		}
+	}
+	if c.Recovery != nil && d.Type != TypeThreshold {
+		add("condition.recovery_threshold: only threshold detection has a recovery threshold")
+	}
+	if s.NoDataState == EvaluateAsZero && !s.Stream.SupportsDefaultZero(d.Type) {
+		add("no_data_state: \"EvaluateAsZero\" is only available for threshold and outliers detection")
+	}
+	if s.Warning != nil && (d.Type != TypeThreshold || (c.Operator != OpGT && c.Operator != OpLT)) {
+		add("warning: a warning tier is only available for threshold detection with operator \"gt\" or \"lt\"")
+	}
+	switch d.Type {
+	case TypeForecast:
+		switch d.Algorithm {
+		case ForecastLinear:
+			if !contains(LinearForecastDurations, d.Duration) {
+				add("forecast.duration: linear forecasts offer %v", LinearForecastDurations)
+			}
+			if d.Seasonality != "" {
+				add("forecast.seasonality: only seasonal forecasts have a seasonality")
+			}
+			if d.Interval != "" {
+				add("forecast.interval: only seasonal forecasts have an interval")
+			}
+		case ForecastSeasonal:
+			if !contains(SeasonalForecastDurations, d.Duration) {
+				add("forecast.duration: seasonal forecasts offer %v", SeasonalForecastDurations)
+			}
+			if d.Interval != "" {
+				opts, _ := SeasonalForecastIntervals(d.Seasonality)
+				if !contains(opts, d.Interval) {
+					add("forecast.interval: a %s seasonal forecast offers %v", d.Seasonality, opts)
+				}
+			}
+		}
+	case TypeAnomaly:
+		usesWindow := d.Algorithm == AnomalyBasic || d.Algorithm == AnomalyRobust
+		usesSeason := d.Algorithm == AnomalyRobust || d.Algorithm == AnomalyAgileRobust
+		if !usesWindow && d.AnomalyWindow != "" {
+			add("anomaly.window: only the basic and robust algorithms learn from a window")
+		}
+		if !usesSeason && d.Seasonality != "" {
+			add("anomaly.seasonality: only the robust and agile-robust algorithms have a seasonality")
+		}
+	}
+	return errs
+}
+
+// sortedKeys returns m's keys in order.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}

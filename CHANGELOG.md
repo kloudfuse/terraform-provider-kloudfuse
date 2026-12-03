@@ -19,3 +19,4 @@ FEATURES:
 * **New resource:** `kloudfuse_folder_permission`: grants by team name, user email or role.
 * Every run checks that the install supports the provider (capabilities query and edit lock) and stops otherwise; each resource is checked for availability before it's planned (destroy always allowed).
 * Writes send `X-Kloudfuse-Managed-By: terraform` so user-mgmt-service can mark objects as Terraform-managed.
+* **New resource:** `kloudfuse_alert` (metrics stream): threshold, change, outliers, forecast and anomaly detection, and the warning tier, written exactly as the Kloudfuse alert editor writes them so the alerts open in the editor. Each alert lives in its own rule group, `tf_<uid>`; edits made in the editor show as drift (`in_sync`). Imports metrics alerts the editor wrote.

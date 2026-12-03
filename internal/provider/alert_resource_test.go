@@ -1,0 +1,674 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+const alertAddr = "kloudfuse_alert.test"
+
+func alertConfig(url, body string) string {
+	return providerConfig(url) + `
+resource "kloudfuse_alert" "test" {
+` + body + `
+}
+`
+}
+
+// ruleAnnotation returns an annotation of a stored rule.
+func ruleAnnotation(r client.AlertRule, key string) string {
+	s, _ := r.Annotations()[key].(string)
+	return s
+}
+
+// ruleExpr returns query A's expr.
+func ruleExpr(r client.AlertRule) string {
+	data, _ := r["data"].([]any)
+	for _, d := range data {
+		q, _ := d.(map[string]any)
+		if q["refId"] == "A" {
+			m, _ := q["model"].(map[string]any)
+			s, _ := m["expr"].(string)
+			return s
+		}
+	}
+	return ""
+}
+
+func ruleCondition(r client.AlertRule) string { s, _ := r["condition"].(string); return s }
+
+func checkAlert(ums *fakeUMS, uid string, fn func(main, warning client.AlertRule) error) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		return fn(ums.alertRule(uid), ums.alertRule(uid+"-w"))
+	}
+}
+
+// expectChange checks that the plan changes a top-level attribute from
+// before to after.
+func expectChange(addr, attr string, before, after any) plancheck.PlanCheck {
+	return attrChange{addr, attr, before, after}
+}
+
+type attrChange struct {
+	addr, attr    string
+	before, after any
+}
+
+func (c attrChange) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	for _, rc := range req.Plan.ResourceChanges {
+		if rc.Address != c.addr {
+			continue
+		}
+		b, _ := rc.Change.Before.(map[string]any)
+		a, _ := rc.Change.After.(map[string]any)
+		if b[c.attr] != c.before || a[c.attr] != c.after {
+			resp.Error = fmt.Errorf("%s.%s: %v -> %v, want %v -> %v", c.addr, c.attr, b[c.attr], a[c.attr], c.before, c.after)
+		}
+		return
+	}
+	resp.Error = fmt.Errorf("%s not in the plan", c.addr)
+}
+
+func TestAlert_Lifecycle(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	ums.addFolder("f2", "Team B")
+	threshold := `
+  uid    = "cpu"
+  title  = "High CPU"
+  folder = "f1"
+  metrics { query = "avg(cpu_usage{env=\"prod\"})" }
+  condition {
+    operator           = "gt"
+    threshold          = 90
+    recovery_threshold = 80
+  }
+  warning {
+    threshold      = 75
+    contact_points = ["warn-cp"]
+  }
+  contact_points = ["oncall"]
+  labels         = { team = "sre" }
+  summary        = "CPU is high"
+`
+	var created string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if ums.alertRule("cpu") != nil || ums.alertRule("cpu-w") != nil {
+				return fmt.Errorf("rules not destroyed")
+			}
+			for _, f := range []string{"f1", "f2"} {
+				if _, ok := ums.groupInterval(f, "cpu"); ok {
+					return fmt.Errorf("group tf_cpu left in %s", f)
+				}
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: alertConfig(ums.URL(), threshold),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(alertAddr, "id", "cpu"),
+					resource.TestCheckResourceAttr(alertAddr, "warning_uid", "cpu-w"),
+					resource.TestCheckResourceAttr(alertAddr, "in_sync", "true"),
+					resource.TestCheckResourceAttr(alertAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(alertAddr, "window", "5m"),
+					checkAlert(ums, "cpu", func(main, warning client.AlertRule) error {
+						if main == nil || warning == nil {
+							return fmt.Errorf("main %v warning %v", main != nil, warning != nil)
+						}
+						if main["ruleGroup"] != "tf_cpu" || main["folderUID"] != "f1" || warning["ruleGroup"] != "tf_cpu" {
+							return fmt.Errorf("groups: %v/%v, %v", main["folderUID"], main["ruleGroup"], warning["ruleGroup"])
+						}
+						if secs, _ := ums.groupInterval("f1", "cpu"); secs != 60 {
+							return fmt.Errorf("interval = %d", secs)
+						}
+						if main.Labels()["oncall"] != "true" || main.Labels()["team"] != "sre" {
+							return fmt.Errorf("main labels = %v", main.Labels())
+						}
+						if warning.Labels()["warn-cp"] != "true" || warning.Labels()["oncall"] != nil {
+							return fmt.Errorf("warning labels = %v", warning.Labels())
+						}
+						if warning.Title() != "High CPU [Warning]" || ruleAnnotation(warning, "parentRuleUid") != "cpu" {
+							return fmt.Errorf("warning = %q parent %q", warning.Title(), ruleAnnotation(warning, "parentRuleUid"))
+						}
+						if ruleAnnotation(main, "warningValue") != "75" || ruleAnnotation(main, "warningContacts") != `["warn-cp"]` {
+							return fmt.Errorf("warning annotations = %v", main.Annotations())
+						}
+						if ruleAnnotation(main, "kfuseAlertVersion") != "2.0.4" || ruleAnnotation(main, "summary") != "CPU is high" {
+							return fmt.Errorf("annotations = %v", main.Annotations())
+						}
+						created = ruleAnnotation(main, "created")
+						if !regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$`).MatchString(created) {
+							return fmt.Errorf("created = %q", created)
+						}
+						if !ums.isMarked(client.ManagedTypeAlertRule, "cpu") {
+							return fmt.Errorf("alert not locked")
+						}
+						var hdr, prov, ruler int
+						ums.withNotif(func(n *fakeNotifications) {
+							prov, ruler = n.writesWithoutDisableProvenance, n.alerts().rulerReadsWithoutEnrichHeader
+						})
+						ums.mu.Lock()
+						hdr = ums.writesWithoutHeader
+						ums.mu.Unlock()
+						if hdr+prov+ruler != 0 {
+							return fmt.Errorf("writes without managed-by %d, without disable-provenance %d, ruler reads without enrich=false %d", hdr, prov, ruler)
+						}
+						return nil
+					}),
+				),
+			},
+			// Import finds the warning rule by its parentRuleUid.
+			{ResourceName: alertAddr, ImportState: true, ImportStateId: "cpu", ImportStateVerify: true},
+			{
+				// evaluate_every rewrites the group interval; the warning goes; created is kept.
+				Config: alertConfig(ums.URL(), `
+  uid            = "cpu"
+  title          = "High CPU!"
+  folder         = "f1"
+  evaluate_every = "5m"
+  window         = "10m"
+  metrics { query = "avg(cpu_usage{env=\"prod\"})" }
+  condition { threshold = 95 }
+  contact_points = ["oncall"]
+`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(alertAddr, "warning_uid"),
+					checkAlert(ums, "cpu", func(main, warning client.AlertRule) error {
+						if warning != nil {
+							return fmt.Errorf("warning rule not deleted")
+						}
+						if secs, _ := ums.groupInterval("f1", "cpu"); secs != 300 {
+							return fmt.Errorf("interval = %d", secs)
+						}
+						if main.Title() != "High CPU!" || ruleAnnotation(main, "forWindow") != "10m" || ruleAnnotation(main, "warningValue") != "" {
+							return fmt.Errorf("main = %q %v", main.Title(), main.Annotations())
+						}
+						if got := ruleAnnotation(main, "created"); got != created {
+							return fmt.Errorf("created %q, was %q", got, created)
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				// A folder move: same group name in the new folder, old group gone.
+				Config: alertConfig(ums.URL(), `
+  uid            = "cpu"
+  title          = "High CPU!"
+  folder         = "f2"
+  evaluate_every = "5m"
+  window         = "10m"
+  metrics { query = "avg(cpu_usage{env=\"prod\"})" }
+  condition { threshold = 95 }
+  contact_points = ["oncall"]
+  warning { threshold = 90 }
+`),
+				Check: checkAlert(ums, "cpu", func(main, warning client.AlertRule) error {
+					if main["folderUID"] != "f2" || warning == nil || warning["folderUID"] != "f2" {
+						return fmt.Errorf("not moved: %v", main["folderUID"])
+					}
+					if _, ok := ums.groupInterval("f1", "cpu"); ok {
+						return fmt.Errorf("old group left behind")
+					}
+					if secs, _ := ums.groupInterval("f2", "cpu"); secs != 300 {
+						return fmt.Errorf("interval = %d", secs)
+					}
+					if warning.Labels()["oncall"] != "true" {
+						return fmt.Errorf("a warning without contact points routes like the alert: %v", warning.Labels())
+					}
+					return nil
+				}),
+			},
+			{
+				// Anomaly detection: the A/B/C/D chain.
+				Config: alertConfig(ums.URL(), `
+  uid    = "cpu"
+  title  = "High CPU!"
+  folder = "f2"
+  metrics { query = "sum(rate(requests_total[$__rate_interval]))" }
+  anomaly {
+    algorithm   = "robust"
+    seasonality = "daily"
+    band        = "upper"
+  }
+  condition { threshold = 10 }
+`),
+				Check: checkAlert(ums, "cpu", func(main, warning client.AlertRule) error {
+					want := "seasonal_decompose(sum(rate(requests_total[$__rate_interval])), 1440, 0, 300000, 1, 5)"
+					if ruleExpr(main) != want || ruleCondition(main) != "D" || ruleAnnotation(main, "alertType") != "anomaly" {
+						return fmt.Errorf("expr %q condition %q", ruleExpr(main), ruleCondition(main))
+					}
+					if warning != nil {
+						return fmt.Errorf("warning not removed")
+					}
+					return nil
+				}),
+			},
+			{ResourceName: alertAddr, ImportState: true, ImportStateId: "cpu", ImportStateVerify: true},
+		},
+	})
+}
+
+func TestAlert_DetectionTypes(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	step := func(detection, condition, want string) resource.TestStep {
+		return resource.TestStep{
+			Config: alertConfig(ums.URL(), `
+  uid    = "det"
+  title  = "Detection"
+  folder = "f1"
+  metrics { query = "sum(rate(a[5m])) / sum(rate(b[5m]))" }
+`+detection+`
+  condition {
+`+condition+`
+  }
+`),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(alertAddr, "in_sync", "true"),
+				checkAlert(ums, "det", func(main, _ client.AlertRule) error {
+					if ruleExpr(main) != want {
+						return fmt.Errorf("expr = %q, want %q", ruleExpr(main), want)
+					}
+					return nil
+				}),
+			),
+		}
+	}
+	importStep := resource.TestStep{ResourceName: alertAddr, ImportState: true, ImportStateId: "det", ImportStateVerify: true}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			step(`change {
+    type       = "change_percent"
+    compare_to = "1d"
+  }`, ` threshold = 0.5 `,
+				"((sum(rate(a[5m])) / sum(rate(b[5m]))) - (sum(rate(a[5m] offset 1d)) / sum(rate(b[5m] offset 1d)))) / (sum(rate(a[5m] offset 1d)) / sum(rate(b[5m] offset 1d)))"),
+			importStep,
+			step(`outliers { tolerance = "1.5" }`, ` reducer = "max" `, "dbscan(sum(rate(a[5m])) / sum(rate(b[5m])), 1.5, 1, 1)"),
+			importStep,
+			step(`forecast {
+    algorithm = "linear"
+    duration  = "3d"
+  }`, ` threshold = 1 `, "predict_linear((sum(rate(a[5m])) / sum(rate(b[5m])))[2d:1h], 259200)"),
+			importStep,
+			step(`forecast {
+    algorithm   = "seasonal"
+    duration    = "1w"
+    seasonality = "weekly"
+    interval    = "30m"
+  }`, `
+    operator  = "lt"
+    threshold = 1 `, "seasonal_forecast(sum(rate(a[5m])) / sum(rate(b[5m])), 2, 1, 604800)"),
+			importStep,
+			step(`anomaly {
+    algorithm = "agile-robust"
+    bound     = "2"
+  }`, ` threshold = 20 `, "prophet(sum(rate(a[5m])) / sum(rate(b[5m])), 0, 2, 6)"),
+			importStep,
+		},
+	})
+}
+
+func TestAlert_EvaluateAsZero(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: alertConfig(ums.URL(), `
+  uid           = "zero"
+  title         = "Errors"
+  folder        = "f1"
+  no_data_state = "EvaluateAsZero"
+  metrics { query = "sum(rate(errors_total[5m]))" }
+  condition {
+    operator  = "lt"
+    threshold = 5
+  }
+`),
+				Check: checkAlert(ums, "zero", func(main, _ client.AlertRule) error {
+					if ruleExpr(main) != "default_zero(sum(rate(errors_total[5m])))" || main["noDataState"] != "OK" || ruleAnnotation(main, "defaultZero") != "true" {
+						return fmt.Errorf("expr %q noData %v defaultZero %q", ruleExpr(main), main["noDataState"], ruleAnnotation(main, "defaultZero"))
+					}
+					if secs, ok := ums.groupInterval("f1", "zero"); !ok || secs != 60 {
+						return fmt.Errorf("group tf_zero interval %d (exists %v)", secs, ok)
+					}
+					return nil
+				}),
+			},
+			{ResourceName: alertAddr, ImportState: true, ImportStateId: "zero", ImportStateVerify: true},
+		},
+	})
+}
+
+func TestAlert_DriftOnUIEdit(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	cfg := alertConfig(ums.URL(), `
+  uid    = "drift"
+  title  = "Drift"
+  folder = "f1"
+  metrics { query = "up" }
+  condition {
+    operator  = "lt"
+    threshold = 1
+  }
+  contact_points = ["oncall"]
+  description    = "Service down"
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				// A title, label and annotation edit maps back to its attributes.
+				PreConfig: func() {
+					ums.editAlertRule("drift", func(r client.AlertRule) {
+						r["title"] = "Renamed in UI"
+						r.Labels()["slack"] = "true"
+						r.Labels()["team"] = "web"
+						r.Annotations()["description"] = "edited"
+						r["isPaused"] = true
+					})
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionUpdate),
+					expectChange(alertAddr, "title", "Renamed in UI", "Drift"),
+				}},
+				Check: checkAlert(ums, "drift", func(main, _ client.AlertRule) error {
+					if main.Title() != "Drift" || main.Labels()["slack"] != nil || main.Labels()["team"] != nil ||
+						ruleAnnotation(main, "description") != "Service down" || main["isPaused"] != false {
+						return fmt.Errorf("not restored: %v %v %v", main.Title(), main.Labels(), main.Annotations())
+					}
+					return nil
+				}),
+			},
+			{
+				// A query or condition edit shows as in_sync = false.
+				PreConfig: func() {
+					ums.editAlertRule("drift", func(r client.AlertRule) {
+						data, _ := r["data"].([]any)
+						q, _ := data[0].(map[string]any)
+						if m, ok := q["model"].(map[string]any); ok {
+							m["expr"] = "up{job=\"x\"}"
+						}
+					})
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionUpdate),
+					expectChange(alertAddr, "in_sync", false, true),
+				}},
+				Check: checkAlert(ums, "drift", func(main, _ client.AlertRule) error {
+					if ruleExpr(main) != "up" {
+						return fmt.Errorf("expr not restored: %q", ruleExpr(main))
+					}
+					return nil
+				}),
+			},
+			{
+				// Moved to another group in the editor: written back into tf_drift.
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						r := n.ruleByUID("drift")
+						r["ruleGroup"] = "Team_A_1m"
+						n.alerts().intervals[alertGroupKey{"f1", "Team_A_1m"}] = 60
+						delete(n.alerts().intervals, alertGroupKey{"f1", "tf_drift"})
+					})
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					expectChange(alertAddr, "in_sync", false, true),
+				}},
+				Check: func(*terraform.State) error {
+					if got := ums.rulesInGroup("f1", "tf_drift"); len(got) != 1 {
+						return fmt.Errorf("tf_drift = %v", got)
+					}
+					if got := ums.rulesInGroup("f1", "Team_A_1m"); len(got) != 0 {
+						return fmt.Errorf("Team_A_1m = %v", got)
+					}
+					return nil
+				},
+			},
+			{
+				// Deleted outside Terraform: recreated.
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) { n.rules = nil })
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionCreate),
+				}},
+			},
+		},
+	})
+}
+
+func TestAlert_Refusals(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	ums.addForeignRule("tf_taken", "someone-else", "Hand made", map[string]any{})
+	ums.addForeignRule("Team_A_1m", "exists", "Existing", map[string]any{"kfuseAlertVersion": "2.0.4"})
+	ums.addForeignRule("Team_A_1m", "future", "Future", map[string]any{"kfuseAlertVersion": "3.0.0", "ruleType": "metrics"})
+	ums.addForeignRule("Team_A_1m", "logs", "Logs", map[string]any{"kfuseAlertVersion": "2.0.4", "ruleType": "logs", "alertType": "threshold"})
+	body := func(uid string) string {
+		return `
+  uid    = "` + uid + `"
+  title  = "T"
+  folder = "f1"
+  metrics { query = "up" }
+  condition { threshold = 1 }
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: alertConfig(ums.URL(), body("taken")), ExpectError: regexp.MustCompile(`(?s)Rule group already in use.*"Hand made"`)},
+			{Config: alertConfig(ums.URL(), body("exists")), ExpectError: regexp.MustCompile(`Alert already exists`)},
+			{
+				Config: alertConfig(ums.URL(), body("future")), ResourceName: alertAddr, ImportState: true, ImportStateId: "future",
+				ExpectError: regexp.MustCompile(`(?s)kfuseAlertVersion "3.0.0".*newer\s+Kloudfuse\s+release`),
+			},
+			{
+				Config: alertConfig(ums.URL(), body("logs")), ResourceName: alertAddr, ImportState: true, ImportStateId: "logs",
+				ExpectError: regexp.MustCompile(`metrics\s+alerts\s+only`),
+			},
+		},
+	})
+}
+
+func TestAlert_ValidationErrors(t *testing.T) {
+	ums := newFakeUMS(t)
+	cases := []struct {
+		body string
+		want string
+	}{
+		{`metrics { query = "up" }
+  anomaly { algorithm = "basic" }
+  condition {
+    operator  = "lt"
+    threshold = 5
+  }`, `anomaly detection only supports "gt"`},
+		{`metrics { query = "up" }
+  outliers {}
+  condition { threshold = 5 }`, `outliers detection has no threshold`},
+		{`metrics { query = "up" }
+  change {}
+  condition { threshold = 5 }
+  warning { threshold = 3 }`, `warning tier is only available`},
+		{`metrics { query = "up" }
+  condition {
+    operator  = "gte"
+    threshold = 5
+  }
+  warning { threshold = 3 }`, `warning tier is only available`},
+		{`metrics { query = "up" }
+  change {}
+  condition {
+    threshold          = 5
+    recovery_threshold = 3
+  }`, `only threshold detection has a recovery threshold`},
+		{`metrics { query = "up" }
+  forecast { algorithm = "linear" }
+  no_data_state = "EvaluateAsZero"
+  condition { threshold = 5 }`, `"EvaluateAsZero" is only available`},
+		{`metrics { query = "up" }
+  change {}
+  outliers {}
+  condition { threshold = 5 }`, `At most one detection block`},
+		{`condition { threshold = 5 }`, `Missing stream block`},
+		{`metrics { query = "sum(rate(m[5m])" }
+  condition { threshold = 5 }`, `the query doesn't parse`},
+		{`metrics { query = "m offset $o" }
+  change {}
+  condition { threshold = 5 }`, `can't add 1h to the offset \$o`},
+		{`metrics { query = "up" }
+  forecast {
+    algorithm = "seasonal"
+    duration  = "7d"
+  }
+  condition { threshold = 5 }`, `seasonal forecasts offer`},
+		{`metrics { query = "up" }
+  forecast {
+    algorithm = "linear"
+    interval  = "10m"
+  }
+  condition { threshold = 5 }`, `only seasonal forecasts have an interval`},
+		{`metrics { query = "up" }
+  anomaly {
+    algorithm = "agile"
+    window    = "1h"
+  }
+  condition { threshold = 5 }`, `only the basic and robust algorithms`},
+		{`metrics { query = "up" }
+  anomaly { algorithm = "basic" }
+  condition {
+    reducer   = "max"
+    threshold = 5
+  }`, `Reducer not used by anomaly detection`},
+		{`metrics { query = "up" }
+  condition {}`, `required for threshold detection`},
+		{`metrics { query = "up" }
+  condition { threshold = 1 }
+  contact_points = ["oncall"]
+  labels         = { oncall = "true" }`, `Label collides with a contact point`},
+		{`metrics { query = "up" }
+  condition { threshold = 1 }
+  window = "2m"`, `value must be one of`},
+	}
+	var steps []resource.TestStep
+	for _, c := range cases {
+		steps = append(steps, resource.TestStep{
+			Config: alertConfig(ums.URL(), `
+  title  = "T"
+  folder = "f1"
+  `+c.body), PlanOnly: true, ExpectError: regexp.MustCompile(c.want),
+		})
+	}
+	resource.UnitTest(t, resource.TestCase{ProtoV6ProviderFactories: testProtoV6ProviderFactories, Steps: steps})
+}
+
+// A rule the Kloudfuse UI wrote (a firebird fixture), in a UI-named group
+// with a warning child under a random uid, imports and moves into tf_<uid>.
+func TestAlert_ImportUIRule(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("folder-1", "Team A")
+	raw, err := os.ReadFile("../alerts/testdata/firebird/threshold_warning.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fx struct {
+		Expected struct{ Main, Warning client.AlertRule } `json:"expected"`
+	}
+	if err := json.Unmarshal(raw, &fx); err != nil {
+		t.Fatal(err)
+	}
+	const uid, wuid = "6f1c2b9e-0d7a-4c1e-9b8f-2a3d4e5f6a7b", "0a9b8c7d-6e5f-4a3b-2c1d-0e9f8a7b6c5d"
+	main, warning := fx.Expected.Main, fx.Expected.Warning
+	main["uid"], main["ruleGroup"] = uid, "Team_A_1m"
+	warning["uid"], warning["ruleGroup"] = wuid, "Team_A_1m"
+	warning.Annotations()["parentRuleUid"] = uid
+	ums.withNotif(func(n *fakeNotifications) {
+		n.rules = append(n.rules, main, warning)
+		n.alerts().intervals[alertGroupKey{"folder-1", "Team_A_1m"}] = 60
+	})
+	cfg := alertConfig(ums.URL(), `
+  uid    = "`+uid+`"
+  title  = "High CPU"
+  folder = "folder-1"
+  metrics { query = "avg(cpu_usage{env=\"prod\"})" }
+  condition {
+    threshold          = 90
+    recovery_threshold = 80
+  }
+  warning {
+    threshold          = 75
+    recovery_threshold = 70
+    contact_points     = ["warn-cp"]
+  }
+  contact_points = ["oncall"]
+  labels         = { team = "sre" }
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg, ResourceName: alertAddr, ImportState: true, ImportStateId: uid, ImportStatePersist: true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					a := states[0].Attributes
+					want := map[string]string{
+						"warning_uid": wuid, "title": "High CPU", "folder": "folder-1", "metrics.query": `avg(cpu_usage{env="prod"})`,
+						"condition.threshold": "90", "condition.recovery_threshold": "80", "warning.threshold": "75",
+						"warning.recovery_threshold": "70", "warning.contact_points.0": "warn-cp", "contact_points.0": "oncall",
+						"labels.team": "sre", "evaluate_every": "1m", "window": "5m", "in_sync": "false",
+					}
+					for k, v := range want {
+						if a[k] != v {
+							return fmt.Errorf("%s = %q, want %q", k, a[k], v)
+						}
+					}
+					return nil
+				},
+			},
+			{
+				// Only the group differs: the apply moves both rules into tf_<uid>.
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: func(*terraform.State) error {
+					if got := ums.rulesInGroup("folder-1", "tf_"+uid); len(got) != 2 {
+						return fmt.Errorf("tf group = %v", got)
+					}
+					if got := ums.rulesInGroup("folder-1", "Team_A_1m"); len(got) != 0 {
+						return fmt.Errorf("old group = %v", got)
+					}
+					if c := ruleAnnotation(ums.alertRule(uid), "created"); c != ruleAnnotation(fx.Expected.Main, "created") {
+						return fmt.Errorf("created changed to %q", c)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
