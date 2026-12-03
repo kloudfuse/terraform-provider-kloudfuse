@@ -545,9 +545,17 @@ func TestAlert_RecreateTakesBackOrphanWarning(t *testing.T) {
 			},
 			{
 				// Again, with the warning gone from the configuration: the
-				// left-behind warning is removed.
-				PreConfig: dropMain,
-				Config:    cfg(""),
+				// left-behind warning is removed before anything is saved, so
+				// a failed delete fails the apply (and the next one retries).
+				PreConfig: func() {
+					dropMain()
+					ums.withNotif(func(n *fakeNotifications) { n.alerts().failDeleteOnce = "orph-w" })
+				},
+				Config:      cfg(""),
+				ExpectError: regexp.MustCompile(`left behind by the deleted alert`),
+			},
+			{
+				Config: cfg(""),
 				Check: func(*terraform.State) error {
 					if ums.alertRule("orph") == nil || ums.alertRule("orph-w") != nil {
 						return fmt.Errorf("main %v, warning %v", ums.alertRule("orph") != nil, ums.alertRule("orph-w") != nil)
@@ -770,6 +778,34 @@ func TestAlert_ImportUIRule(t *testing.T) {
 				},
 			},
 			{Config: cfg, PlanOnly: true},
+			{
+				// The main rule deleted outside Terraform: recreating takes back
+				// the warning rule with its random (imported) uid.
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						kept := n.rules[:0]
+						for _, r := range n.rules {
+							if r.UID() != uid {
+								kept = append(kept, r)
+							}
+						}
+						n.rules = kept
+					})
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(alertAddr, "warning_uid", wuid),
+					func(*terraform.State) error {
+						if got := ums.rulesInGroup("folder-1", "tf_"+uid); len(got) != 2 {
+							return fmt.Errorf("tf group = %v", got)
+						}
+						return nil
+					},
+				),
+			},
 		},
 	})
 }

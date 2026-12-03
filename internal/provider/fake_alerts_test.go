@@ -40,6 +40,8 @@ type fakeAlerts struct {
 	failGroupPut int
 	// umsMarks: group writes and deletes keep the markers, as UMS does.
 	umsMarks bool
+	// failDeleteOnce fails the next DELETE of this rule uid with 500.
+	failDeleteOnce string
 }
 
 func (n *fakeNotifications) alerts() *fakeAlerts {
@@ -129,6 +131,11 @@ func (n *fakeNotifications) serveAlertRule(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusOK, grafanaView(rule))
 		return true
 	case http.MethodDelete:
+		if uid == n.alerts().failDeleteOnce {
+			n.alerts().failDeleteOnce = ""
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "boom"})
+			return true
+		}
 		for i, rule := range n.rules {
 			if rule.UID() == uid {
 				k := ruleKey(rule)
