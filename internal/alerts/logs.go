@@ -376,6 +376,8 @@ func StreamFor(ruleType string) Stream {
 		return Metrics{}
 	case "logs":
 		return Logs{}
+	case "apm":
+		return APM{}
 	}
 	return nil
 }

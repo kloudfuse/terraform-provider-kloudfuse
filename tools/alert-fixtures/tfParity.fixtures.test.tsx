@@ -23,7 +23,18 @@ import { buildChangeExpr, changeExprRejection } from '@/domains/metrics/detectio
 
 const OUT = process.env.TF_ALERT_FIXTURES_OUT ?? ''
 
-const state = vi.hoisted(() => ({ overrides: {} as Record<string, unknown>, minStep: 15 }))
+const state = vi.hoisted(() => ({ overrides: {} as Record<string, unknown>, minStep: 15, native: false }))
+// The APM service list the picker loads (queryServices), labels in key order as trace-query-service returns them.
+const SERVICES = vi.hoisted(() => [
+  { distinctLabels: { namespace: 'prod' }, hash: 'h-checkout-prod', kfType: 'service', labels: { cluster: 'east', namespace: 'prod' }, name: 'checkout' },
+  { distinctLabels: { namespace: 'dev' }, hash: 'h-checkout-dev', kfType: 'service', labels: { cluster: 'east', namespace: 'dev' }, name: 'checkout' },
+  { distinctLabels: {}, hash: 'h-payments', kfType: 'service', labels: {}, name: 'payments' },
+  { distinctLabels: {}, hash: 'h-quoted', kfType: 'service', labels: { team: 'a"b\\c' }, name: 'quoted' },
+])
+vi.mock('@/domains/apm', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/domains/apm')>()),
+  queryServices: async () => SERVICES,
+}))
 const saveAlert = vi.hoisted(() => vi.fn(async (_args: unknown) => ({ uid: '' })))
 vi.mock('@/domains/alerts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/domains/alerts')>()),
@@ -36,7 +47,11 @@ vi.mock('@/domains/alerts', async (importOriginal) => ({
 }))
 vi.mock('@/domains/folders/api', () => mocks.folderApi)
 vi.mock('@/domains/folders/useFolderCanEdit', () => mocks.folderCanEdit)
-vi.mock('@/contexts/ConfigContext', (importOriginal) => mocks.configContext(importOriginal))
+// The cluster's platform config: apm.useNativeHistogram per case.
+vi.mock('@/contexts/ConfigContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/contexts/ConfigContext')>()),
+  usePlatformConfig: () => ({ config: { apm: { useNativeHistogram: state.native } }, loaded: true }),
+}))
 vi.mock('@/contexts/SettingsContext', (importOriginal) => mocks.settingsContext(importOriginal))
 vi.mock('@/contexts/ToastContext', () => mocks.toastContext)
 vi.mock('./AlertCreatePreview', () => mocks.alertCreatePreview)
@@ -79,7 +94,9 @@ type TfCase = {
     title: string
     folder: string
     // The stream block: metrics unless said.
-    stream?: 'logs' | 'metrics'
+    stream?: 'apm' | 'logs' | 'metrics'
+    // The apm block: the service object (as kloudfuse_apm_service returns it), KPI and filters.
+    apm?: { service: { name: string; labels: Record<string, string>; hash: string }; kpi: string; filters?: Record<string, string>; native_histogram?: boolean }
     query: string
     detection?: { type: string; [k: string]: unknown }
     condition: { reducer?: string; operator?: string; threshold?: number; recovery_threshold?: number }
@@ -146,6 +163,12 @@ const formValues = (c: TfCase): Record<string, unknown> => {
     v.forecastInterval = String(d.interval ? durSecs(d.interval as string) : FORECAST_INTERVAL_DEFAULT[season])
   }
   if (t.stream === 'logs') v.queryLangType = 'kfuseql'
+  if (t.apm) {
+    v.apmService = t.apm.service.hash
+    v.apmKpi = t.apm.kpi
+    v.apmFilters = Object.keys(t.apm.filters ?? {}).sort().map((key) => ({ key, value: (t.apm?.filters ?? {})[key] }))
+    delete v.query
+  }
   if (d.type === 'anomaly') {
     v.anomalyAlgorithm = d.algorithm
     v.anomalyBound = d.bound ?? '1'
@@ -160,6 +183,9 @@ const formValues = (c: TfCase): Record<string, unknown> => {
 
 const base = { title: 'High CPU', folder: 'folder-1', contact_points: ['oncall'], labels: { team: 'sre' } }
 const Q = 'avg(cpu_usage{env="prod"})'
+const APM_KPIS = ['requests-per-second', 'errors-per-second', 'error-percent', 'latency-p50', 'latency-p75', 'latency-p90', 'latency-p95', 'latency-p99', 'latency-avg', 'latency-min', 'latency-max', 'apdex']
+const PROD = { name: 'checkout', labels: { cluster: 'east', namespace: 'prod' }, hash: 'h-checkout-prod' }
+const DEV = { name: 'checkout', labels: { cluster: 'east', namespace: 'dev' }, hash: 'h-checkout-dev' }
 const LQ = 'level="error" | timeslice 1m | count by (_timeslice)'
 const CASES: TfCase[] = [
   { name: 'threshold_basic', tf: { ...base, query: Q, condition: { threshold: 90 } } },
@@ -208,6 +234,23 @@ const CASES: TfCase[] = [
   { name: 'anomaly_robust_minstep', minStepSecs: 120, tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'anomaly', algorithm: 'robust', band: 'upper' }, condition: { threshold: 10 } } },
   { name: 'anomaly_agile_robust_weekly', tf: { ...base, query: 'sum(rate(requests_total[$__rate_interval]))', detection: { type: 'anomaly', algorithm: 'agile-robust', seasonality: 'weekly', bound: '2' }, condition: { threshold: 15 }, window: '1h', evaluate_every: '5m' } },
   // Logs (FuseQL) cases.
+  // APM cases: every KPI, both histogram families, filters, service identities, anomaly models, warning tier.
+  ...APM_KPIS.map((kpi, i): TfCase => ({
+    name: `apm_${kpi.replace(/-/g, '_')}`,
+    tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi }, condition: { reducer: i % 2 ? 'min' : 'max', operator: i % 3 ? 'gt' : 'lt', threshold: kpi === 'apdex' ? 0.7 : 5 + i }, evaluate_every: ['1m', '5m', '10m'][i % 3] },
+  })),
+  { name: 'apm_latency_p99_native', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'latency-p99', native_histogram: true }, condition: { reducer: 'min', threshold: 500 } } },
+  { name: 'apm_apdex_native', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'apdex', native_histogram: true }, condition: { reducer: 'max', operator: 'lt', threshold: 0.8, recovery_threshold: 0.9 } } },
+  { name: 'apm_filters', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'requests-per-second', filters: { span_name: 'GET /api/orders', http_status: '', span_type: 'http' } }, condition: { reducer: 'min', threshold: 100 } } },
+  { name: 'apm_errors_filters', tf: { ...base, stream: 'apm', query: '', apm: { service: DEV, kpi: 'error-percent', filters: { span_name: 'a\\b "q"' } }, condition: { reducer: 'min', threshold: 5 } } },
+  { name: 'apm_service_no_labels', tf: { ...base, stream: 'apm', query: '', apm: { service: { name: 'payments', labels: {}, hash: 'h-payments' }, kpi: 'latency-avg' }, condition: { reducer: 'min', threshold: 300 } } },
+  { name: 'apm_service_label_quote', tf: { ...base, stream: 'apm', query: '', apm: { service: { name: 'quoted', labels: { team: 'a"b\\c' }, hash: 'h-quoted' }, kpi: 'requests-per-second' }, condition: { reducer: 'max', operator: 'lt', threshold: 1 } } },
+  { name: 'apm_warning', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'latency-p95' }, condition: { reducer: 'min', threshold: 800, recovery_threshold: 700 }, warning: { threshold: 600, recovery_threshold: 500, contact_points: ['warn-cp'] }, window: '15m' } },
+  { name: 'apm_apdex_warning_lt', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'apdex' }, condition: { reducer: 'max', operator: 'lt', threshold: 0.5 }, warning: { threshold: 0.7 } } },
+  { name: 'apm_anomaly_basic', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'requests-per-second' }, detection: { type: 'anomaly', algorithm: 'basic', bound: '2', band: 'upper', window: '1h' }, condition: { threshold: 20 } } },
+  { name: 'apm_anomaly_agile', tf: { ...base, stream: 'apm', query: '', apm: { service: DEV, kpi: 'error-percent' }, detection: { type: 'anomaly', algorithm: 'agile', bound: '3' }, condition: { threshold: 10 }, evaluate_every: '5m' } },
+  { name: 'apm_anomaly_robust', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'latency-p99', native_histogram: true }, detection: { type: 'anomaly', algorithm: 'robust', seasonality: 'daily', window: '30m' }, condition: { threshold: 10 } } },
+  { name: 'apm_anomaly_agile_robust', tf: { ...base, stream: 'apm', query: '', apm: { service: PROD, kpi: 'latency-avg' }, detection: { type: 'anomaly', algorithm: 'agile-robust', seasonality: 'weekly' }, condition: { threshold: 15 }, window: '1h' } },
   { name: 'logs_threshold', tf: { ...base, stream: 'logs', query: LQ, condition: { threshold: 10 } } },
   { name: 'logs_threshold_auto_1h', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', condition: { threshold: 10 }, window: '1h', evaluate_every: '5m' } },
   { name: 'logs_threshold_auto_30m', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', condition: { operator: 'lt', threshold: 1 }, window: '30m' } },
@@ -290,9 +333,14 @@ const open = async (c: TfCase) => {
   state.minStep = c.minStepSecs ?? 15
   state.overrides = formValues(c)
   const streamType = c.tf.stream ?? 'metrics'
+  state.native = c.tf.apm?.native_histogram ?? false
   const draft = { alertDraft: { alertType: 'threshold', streamType, ...(streamType === 'logs' ? { queryLangType: 'kfuseql' } : {}), targets: [{ expr: c.tf.query, refId: 'A' }] } }
   await act(async () => {
-    render(<MemoryRouter initialEntries={[{ pathname: '/alerts/create', state: draft }]}><AlertCreate /></MemoryRouter>)
+    // An APM alert opens from the URL, as the landing page's APM card does.
+    const entry = streamType === 'apm'
+      ? `/alerts/create?streamType=apm&alertType=${c.tf.detection?.type ?? 'threshold'}`
+      : { pathname: '/alerts/create', state: draft }
+    render(<MemoryRouter initialEntries={[entry]}><AlertCreate /></MemoryRouter>)
   })
   // Twice: a seasonality change resets the forecast interval, as a user would then pick it again.
   await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Apply' })))

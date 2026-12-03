@@ -73,8 +73,22 @@ func nameFor(m map[string]string, v string) string {
 // the editor reopens one. intervalSecs is the rule group's interval.
 // userTrueLabels are labels whose value is "true" that are labels, not
 // contact points. Fields it can't derive are listed in the error.
-// minStepSecs is the stream datasource's minimum step.
-func FromRules(main Rule, warning *Rule, intervalSecs, minStepSecs int64, userTrueLabels map[string]bool) (Spec, error) {
+// ReadOptions is what FromRules needs besides the rules.
+type ReadOptions struct {
+	// IntervalSecs is the rule group's interval.
+	IntervalSecs int64
+	// MinStepSecs is the stream datasource's minimum step.
+	MinStepSecs int64
+	// UserTrueLabels are labels whose value is "true" that are labels, not
+	// contact points.
+	UserTrueLabels map[string]bool
+	// NativeHistogram is the cluster's APM histogram family.
+	NativeHistogram bool
+}
+
+// FromRules reads a spec back from a main rule (and its warning child).
+func FromRules(main Rule, warning *Rule, o ReadOptions) (Spec, error) {
+	intervalSecs, minStepSecs, userTrueLabels := o.IntervalSecs, o.MinStepSecs, o.UserTrueLabels
 	if err := CheckVersion(main); err != nil {
 		return Spec{}, err
 	}
@@ -96,8 +110,8 @@ func FromRules(main Rule, warning *Rule, intervalSecs, minStepSecs int64, userTr
 		s.WarningUID = warning.UID
 	}
 	ruleType := ann["ruleType"]
-	if ruleType != "metrics" && ruleType != "logs" {
-		return Spec{}, fmt.Errorf("alert rule %q is a %q alert; this provider version manages metrics and logs alerts only", main.UID, ruleType)
+	if StreamFor(ruleType) == nil {
+		return Spec{}, fmt.Errorf("alert rule %q is a %q alert; this provider version manages metrics, logs and APM alerts only", main.UID, ruleType)
 	}
 	alertType := ann["alertType"]
 	if !contains([]string{TypeThreshold, TypeChange, TypeOutliers, TypeForecast, TypeAnomaly}, alertType) {
@@ -143,6 +157,25 @@ func FromRules(main Rule, warning *Rule, intervalSecs, minStepSecs int64, userTr
 	switch ruleType {
 	case "logs":
 		p, err := readLogs(&s, ann, expr, step, minStepSecs)
+		if err != nil {
+			return Spec{}, fmt.Errorf("alert rule %q can't be managed: %w", main.UID, err)
+		}
+		problems = append(problems, p...)
+	case "apm":
+		if alertType != TypeThreshold && alertType != TypeAnomaly {
+			return Spec{}, fmt.Errorf("alert rule %q is an APM %s alert; APM alerts offer threshold and anomaly detection", main.UID, alertType)
+		}
+		base := expr
+		if alertType == TypeAnomaly {
+			p := parseMetricsAnomalyExpr(expr)
+			if p == nil {
+				problems = append(problems, "anomaly: query A isn't an anomaly function the editor writes")
+				break
+			}
+			readAnomaly(&s, p, step, &problems)
+			base = p.expr
+		}
+		p, err := readAPM(&s, ann, base, step, o.NativeHistogram)
 		if err != nil {
 			return Spec{}, fmt.Errorf("alert rule %q can't be managed: %w", main.UID, err)
 		}
@@ -284,34 +317,41 @@ func readMetrics(s *Spec, expr string, step int64, defaultZero bool) []string {
 		}
 	case TypeAnomaly:
 		if p := parseMetricsAnomalyExpr(expr); p != nil {
-			base, d.Algorithm, d.Band, d.Bound = p.expr, p.algorithm, p.band, p.bound
-			if p.algorithm == AnomalyBasic || p.algorithm == AnomalyRobust {
-				d.AnomalyWindow = p.window
-			}
-			switch p.algorithm {
-			case AnomalyRobust:
-				if step > 0 {
-					for name, secs := range seasonalitySecs {
-						if max(int64(1), secs/step) == p.period {
-							d.Seasonality = name
-						}
-					}
-				}
-				if d.Seasonality == "" {
-					problems = append(problems, fmt.Sprintf("anomaly.seasonality: a period of %d points at a %ds step isn't hourly, daily or weekly", p.period, step))
-				}
-			case AnomalyAgileRobust:
-				d.Seasonality = nameFor(seasonalityOrdinal, p.prophetOrdinal)
-				if d.Seasonality == "" {
-					problems = append(problems, fmt.Sprintf("anomaly.seasonality: unknown ordinal %q", p.prophetOrdinal))
-				}
-			}
+			base = p.expr
+			readAnomaly(s, p, step, &problems)
 		} else {
 			problems = append(problems, "anomaly: query A isn't an anomaly function the editor writes")
 		}
 	}
 	s.Stream = Metrics{Query: base}
 	return problems
+}
+
+// readAnomaly reads a PromQL anomaly function's settings (metrics, APM).
+func readAnomaly(s *Spec, p *parsedAnomaly, step int64, problems *[]string) {
+	d := &s.Detection
+	d.Algorithm, d.Band, d.Bound = p.algorithm, p.band, p.bound
+	if p.algorithm == AnomalyBasic || p.algorithm == AnomalyRobust {
+		d.AnomalyWindow = p.window
+	}
+	switch p.algorithm {
+	case AnomalyRobust:
+		if step > 0 {
+			for name, secs := range seasonalitySecs {
+				if max(int64(1), secs/step) == p.period {
+					d.Seasonality = name
+				}
+			}
+		}
+		if d.Seasonality == "" {
+			*problems = append(*problems, fmt.Sprintf("anomaly.seasonality: a period of %d points at a %ds step isn't hourly, daily or weekly", p.period, step))
+		}
+	case AnomalyAgileRobust:
+		d.Seasonality = nameFor(seasonalityOrdinal, p.prophetOrdinal)
+		if d.Seasonality == "" {
+			*problems = append(*problems, fmt.Sprintf("anomaly.seasonality: unknown ordinal %q", p.prophetOrdinal))
+		}
+	}
 }
 
 // FindWarningChild returns the rule among rules whose parentRuleUid is uid.

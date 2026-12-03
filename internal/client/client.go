@@ -74,6 +74,8 @@ type Client struct {
 
 	dsMu        sync.Mutex
 	datasources map[string]*Datasource // by name, for the provider run
+	// nativeHistogram is the platform config's apm.useNativeHistogram.
+	nativeHistogram *bool
 }
 
 // New validates cfg and returns a Client.

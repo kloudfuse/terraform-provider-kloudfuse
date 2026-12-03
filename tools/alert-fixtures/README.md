@@ -37,9 +37,11 @@ The current fixtures were generated from firebird
 annotation; parity_test.go takes it from the fixture, so that churn is
 harmless.
 
-Cases cover both streams: metrics (PromQL) and logs (FuseQL, with
+Cases cover all three streams: metrics (PromQL), logs (FuseQL, with
 `stream: 'logs'`), whose datasource the stub resolves as a loki-type
-KfuseQLDatasource.
+KfuseQLDatasource, and APM (`stream: 'apm'`), opened from the APM card's URL
+with a stubbed service list (`SERVICES`) and the cluster's
+`apm.useNativeHistogram` per case.
 
 A case is described in the provider's vocabulary (the `tf` object, which
 `parity_test.go` turns into a spec) and mapped to the form values a user

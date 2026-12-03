@@ -1,0 +1,146 @@
+{
+  "name": "apm_anomaly_agile",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "apm",
+    "query": "",
+    "apm": {
+      "service": {
+        "name": "checkout",
+        "labels": {
+          "cluster": "east",
+          "namespace": "dev"
+        },
+        "hash": "h-checkout-dev"
+      },
+      "kpi": "error-percent"
+    },
+    "detection": {
+      "type": "anomaly",
+      "algorithm": "agile",
+      "bound": "3"
+    },
+    "condition": {
+      "threshold": 10
+    },
+    "evaluate_every": "5m"
+  },
+  "expected": {
+    "evalInterval": "5m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "anomaly",
+        "ruleType": "apm",
+        "created": "2026-12-03T13:04:58.518Z",
+        "extraData": "{\"apmTriggerType\":\"ErrorRate\",\"additionalLabels\":[],\"serviceName\":\"checkout\",\"uniqueLabels\":{\"cluster\":\"east\",\"namespace\":\"dev\"},\"serviceHash\":\"h-checkout-dev\"}",
+        "forWindow": "5m"
+      },
+      "condition": "D",
+      "data": [
+        {
+          "datasourceUid": "kfuse-ds",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "kfuse-ds"
+            },
+            "expr": "sarima((sum by (service_name, cluster, namespace) (rate(edge_latency_count{error=\"true\", kf_source=\"apm\", service_name=\"checkout\", cluster=\"east\", namespace=\"dev\"}[315s])) OR sum by (service_name, cluster, namespace) (rate(edge_latency_count{kf_source=\"apm\", service_name=\"checkout\", cluster=\"east\", namespace=\"dev\"}[315s])) * 0) * 100 / sum by (service_name, cluster, namespace) (rate(edge_latency_count{kf_source=\"apm\", service_name=\"checkout\", cluster=\"east\", namespace=\"dev\"}[315s])), 2, 1, 2, 0, 0, 0, 0, 3, 6)",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 300,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "sum",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "count",
+            "refId": "C",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "C"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "$B / $C * 100 > 10",
+            "hide": false,
+            "refId": "D",
+            "type": "math"
+          },
+          "queryType": "",
+          "refId": "D"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}

@@ -28,7 +28,14 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 					userTrue[k] = true
 				}
 			}
-			s, err := FromRules(main, warning, IntervalSeconds(f.Expected.EvalInterval), f.MinStepSecs, userTrue)
+			if f.TF.APM != nil && !HasExtraData(f.TF.APM.KPI) {
+				// Without extraData (errors/s) the editors reopen it only as a raw query; import refuses it.
+				if _, err := FromRules(main, warning, ReadOptions{IntervalSecs: 60}); err == nil || !strings.Contains(err.Error(), "no readable APM extraData") {
+					t.Fatalf("errors/s import: %v", err)
+				}
+				return
+			}
+			s, err := FromRules(main, warning, ReadOptions{IntervalSecs: IntervalSeconds(f.Expected.EvalInterval), MinStepSecs: f.MinStepSecs, UserTrueLabels: userTrue, NativeHistogram: f.NativeHistogram()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -53,11 +60,28 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 			if want.Detection.Interval == "" {
 				got.Detection.Interval = ""
 			}
-			if got.Stream != want.Stream || !reflect.DeepEqual(got.Detection, want.Detection) || !reflect.DeepEqual(got.Condition, want.Condition) {
+			if !sameStream(got.Stream, want.Stream) || !reflect.DeepEqual(got.Detection, want.Detection) || !reflect.DeepEqual(got.Condition, want.Condition) {
 				t.Errorf("spec differs:\n got  %+v %+v %+v\n want %+v %+v %+v", got.Stream, got.Detection, got.Condition, want.Stream, want.Detection, want.Condition)
 			}
 		})
 	}
+}
+
+// sameStream compares streams, an empty map equal to none.
+func sameStream(a, b Stream) bool {
+	norm := func(s Stream) Stream {
+		if x, ok := s.(APM); ok {
+			if len(x.Filters) == 0 {
+				x.Filters = nil
+			}
+			if len(x.Service.Labels) == 0 {
+				x.Service.Labels = nil
+			}
+			return x
+		}
+		return s
+	}
+	return reflect.DeepEqual(norm(a), norm(b))
 }
 
 func TestImport_Refusals(t *testing.T) {
@@ -66,17 +90,17 @@ func TestImport_Refusals(t *testing.T) {
 	}
 	r := base()
 	r.Annotations["kfuseAlertVersion"] = "2.1.0"
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "newer Kloudfuse release") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "newer Kloudfuse release") {
 		t.Errorf("unknown version: %v", err)
 	}
 	r = base()
 	delete(r.Annotations, "kfuseAlertVersion")
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "wasn't written by the Kloudfuse alert editor") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "wasn't written by the Kloudfuse alert editor") {
 		t.Errorf("no version: %v", err)
 	}
 	r = base()
 	r.Annotations["ruleType"] = "traces"
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "metrics and logs alerts only") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs and APM alerts only") {
 		t.Errorf("traces: %v", err)
 	}
 	// LogQL logs rules, by their extraData or legacy's logQL annotation.
@@ -90,7 +114,7 @@ func TestImport_Refusals(t *testing.T) {
 			r.Annotations[k] = v
 		}
 		r.Data = []Query{{RefID: "A", Model: map[string]any{"expr": `{app="api"} |= "error"`}}}
-		if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "LogQL") {
+		if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "LogQL") {
 			t.Errorf("LogQL %v: %v", ann, err)
 		}
 	}
@@ -211,18 +235,18 @@ func TestImport_RefusesQueriesItWouldRewrite(t *testing.T) {
 	entry, _ := conds[0].(map[string]any)
 	ev, _ := entry["evaluator"].(map[string]any)
 	ev["type"] = OpLT
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
 		t.Errorf("band against operator: %v", err)
 	}
 	// Evaluate-as-zero marked, but query A has no default_zero().
 	r = fixtureRule(t, "threshold_basic")
 	r.NoDataState, r.Annotations["defaultZero"] = "OK", "true"
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
 		t.Errorf("defaultZero without wrapper: %v", err)
 	}
 	// The untouched rules import.
 	for _, name := range []string{"forecast_seasonal_daily", "threshold_basic", "threshold_evaluate_as_zero"} {
-		if _, err := FromRules(fixtureRule(t, name), nil, 60, 15, nil); err != nil {
+		if _, err := FromRules(fixtureRule(t, name), nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -237,7 +261,7 @@ func TestImport_AnomalyThresholdNotation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := FromRules(main, nil, 60, 15, nil)
+		got, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15})
 		if err != nil {
 			t.Errorf("%v: %v", v, err)
 			continue
@@ -260,7 +284,7 @@ func TestImport_AnomalyThresholdOutOfRange(t *testing.T) {
 	}
 	d := main.query("D")
 	d.Model["expression"] = "$B / $C * 100 > 1e999"
-	if _, err := FromRules(main, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "isn't a finite number") {
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "isn't a finite number") {
 		t.Fatalf("err = %v", err)
 	}
 }
