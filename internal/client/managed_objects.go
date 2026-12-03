@@ -18,7 +18,12 @@ const (
 	ManagedTypeMuteTiming       = "mute_timing"
 	ManagedTypeMessageTemplate  = "message_template"
 	ManagedTypeAlertRule        = "alert_rule"
+	// ManagedTypeAlertRuleGroup is keyed AlertRuleGroupKey(folder, group).
+	ManagedTypeAlertRuleGroup = "alert_rule_group"
 )
+
+// AlertRuleGroupKey is a rule group's alert_rule_group marker name.
+func AlertRuleGroupKey(folderUID, group string) string { return folderUID + ":" + group }
 
 func managedObjectPath(entityType, name string) string {
 	return "/rbac/managed-objects/" + url.PathEscape(entityType) + "/" + url.PathEscape(name)

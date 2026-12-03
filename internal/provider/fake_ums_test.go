@@ -1511,8 +1511,20 @@ func (f *fakeUMS) perms(uid string) []client.FolderPermissionItem {
 }
 
 // serveMarker serves PUT/GET/DELETE /rbac/managed-objects/{type}/{name}.
+// fakeManagedTypes are the entity types UMS accepts (ManagedEntityTypes).
+var fakeManagedTypes = map[string]bool{
+	client.ManagedTypeGroup: true, client.ManagedTypeUser: true, client.ManagedTypeServiceAccount: true,
+	client.ManagedTypePolicy: true, client.ManagedTypeFolder: true, client.ManagedTypeDashboard: true,
+	client.ManagedTypeFolderPermission: true, client.ManagedTypeContactPoint: true, client.ManagedTypeMuteTiming: true,
+	client.ManagedTypeMessageTemplate: true, client.ManagedTypeAlertRule: true, client.ManagedTypeAlertRuleGroup: true,
+}
+
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
 	key := typ + "/" + name
+	if !fakeManagedTypes[typ] {
+		http.Error(w, "invalid entity type", http.StatusBadRequest)
+		return
+	}
 	switch r.Method {
 	case http.MethodPut:
 		if r.Header.Get("X-Kloudfuse-Managed-By") != "terraform" {

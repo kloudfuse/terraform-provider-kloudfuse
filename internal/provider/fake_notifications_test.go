@@ -121,7 +121,7 @@ func (f *fakeUMS) serveProvisioning(w http.ResponseWriter, r *http.Request, seg 
 	case "policies":
 		n.servePolicies(w, r)
 	case "alert-rules":
-		if len(seg) == 2 && n.serveAlertRule(w, r, seg[1]) {
+		if len(seg) == 2 && n.serveAlertRule(w, r, seg[1], f.umsUnmark) {
 			return
 		}
 		n.serveAlertRules(w, r, seg[1:])

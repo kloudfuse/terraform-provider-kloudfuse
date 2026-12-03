@@ -855,7 +855,7 @@ func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, 
 		}
 	}
 	plan.InSync = types.BoolValue(true)
-	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeAlertRule, uid, &resp.Diagnostics)
+	plan.Managed = r.lock(ctx, s.FolderUID, uid, strVal(plan.WarningUID), lockAfterCreate, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -946,7 +946,7 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		resp.Diagnostics.AddWarning("Alert changed outside Terraform",
 			fmt.Sprintf("Alert %q differs from its configuration (%s). The next apply writes it back.", uid, strings.Join(drift, "; ")))
 	}
-	state.Managed = readLocked(ctx, r.client, client.ManagedTypeAlertRule, uid, &resp.Diagnostics)
+	state.Managed = r.readLock(ctx, main.FolderUID, uid, strVal(state.WarningUID), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -1044,7 +1044,7 @@ func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		}
 	}
 	plan.InSync = types.BoolValue(true)
-	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeAlertRule, uid, &resp.Diagnostics)
+	plan.Managed = r.lock(ctx, s.FolderUID, uid, strVal(plan.WarningUID), lockObject, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -1079,9 +1079,46 @@ func (r *AlertResource) Delete(ctx context.Context, req resource.DeleteRequest, 
 			return
 		}
 	}
-	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeAlertRule, uid); err != nil {
-		resp.Diagnostics.AddWarning("Failed to remove the alert's Managed by Terraform lock", err.Error())
+	// The markers go with the rules: user-mgmt-service unmarks deleted rules
+	// and groups.
+}
+
+// alertLocks are the markers of an alert: its group, its rule and its
+// warning rule.
+func alertLocks(folderUID, uid, warningUID string) [][2]string {
+	locks := [][2]string{
+		{client.ManagedTypeAlertRuleGroup, client.AlertRuleGroupKey(folderUID, alerts.GroupName(uid))},
+		{client.ManagedTypeAlertRule, uid},
 	}
+	if warningUID != "" {
+		locks = append(locks, [2]string{client.ManagedTypeAlertRule, warningUID})
+	}
+	return locks
+}
+
+// lock sets the alert's markers with lockAfterCreate or lockObject. (The
+// group write already marks them; this also covers an import, whose first
+// apply locks it.) A folder move's old group marker is user-mgmt-service's
+// to remove.
+func (r *AlertResource) lock(ctx context.Context, folderUID, uid, warningUID string,
+	set func(context.Context, *client.Client, string, string, *diag.Diagnostics) types.Bool, diags *diag.Diagnostics) types.Bool {
+	for _, l := range alertLocks(folderUID, uid, warningUID) {
+		if !set(ctx, r.client, l[0], l[1], diags).ValueBool() {
+			return types.BoolValue(false)
+		}
+	}
+	return types.BoolValue(true)
+}
+
+// readLock reports the alert as locked when its group and every rule are.
+func (r *AlertResource) readLock(ctx context.Context, folderUID, uid, warningUID string, diags *diag.Diagnostics) types.Bool {
+	for _, l := range alertLocks(folderUID, uid, warningUID) {
+		locked := readLocked(ctx, r.client, l[0], l[1], diags)
+		if !locked.ValueBool() {
+			return locked
+		}
+	}
+	return types.BoolValue(true)
 }
 
 func (r *AlertResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {

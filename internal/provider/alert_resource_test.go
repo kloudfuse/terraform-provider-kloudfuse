@@ -81,6 +81,8 @@ func (c attrChange) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest,
 
 func TestAlert_Lifecycle(t *testing.T) {
 	ums := newFakeUMS(t)
+	// Locked by the provider's own calls, not by the fake's UMS-side marking.
+	ums.withNotif(func(n *fakeNotifications) { n.alerts().umsMarks = false })
 	ums.addFolder("f1", "Team A")
 	ums.addFolder("f2", "Team B")
 	threshold := `
@@ -153,8 +155,10 @@ func TestAlert_Lifecycle(t *testing.T) {
 						if !regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$`).MatchString(created) {
 							return fmt.Errorf("created = %q", created)
 						}
-						if !ums.isMarked(client.ManagedTypeAlertRule, "cpu") {
-							return fmt.Errorf("alert not locked")
+						for _, m := range [][2]string{{client.ManagedTypeAlertRuleGroup, "f1:tf_cpu"}, {client.ManagedTypeAlertRule, "cpu"}, {client.ManagedTypeAlertRule, "cpu-w"}} {
+							if !ums.isMarked(m[0], m[1]) {
+								return fmt.Errorf("%s %q not locked", m[0], m[1])
+							}
 						}
 						var hdr, prov, ruler int
 						ums.withNotif(func(n *fakeNotifications) {
@@ -231,6 +235,9 @@ func TestAlert_Lifecycle(t *testing.T) {
 					}
 					if warning.Labels()["oncall"] != "true" {
 						return fmt.Errorf("a warning without contact points routes like the alert: %v", warning.Labels())
+					}
+					if !ums.isMarked(client.ManagedTypeAlertRuleGroup, "f2:tf_cpu") {
+						return fmt.Errorf("new group not locked")
 					}
 					return nil
 				}),
@@ -450,6 +457,28 @@ func TestAlert_DriftOnUIEdit(t *testing.T) {
 				},
 			},
 			{
+				// An admin detached the group: managed plans false -> true and the apply relocks it.
+				PreConfig: func() { ums.detachMarker(client.ManagedTypeAlertRuleGroup, "f1:tf_drift") },
+				Config:    cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					expectChange(alertAddr, "managed", false, true),
+				}},
+				Check: func(*terraform.State) error {
+					if !ums.isMarked(client.ManagedTypeAlertRuleGroup, "f1:tf_drift") {
+						return fmt.Errorf("group not relocked")
+					}
+					return nil
+				},
+			},
+			{
+				// A detached rule marker counts too.
+				PreConfig: func() { ums.detachMarker(client.ManagedTypeAlertRule, "drift") },
+				Config:    cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					expectChange(alertAddr, "managed", false, true),
+				}},
+			},
+			{
 				// Deleted outside Terraform: recreated.
 				PreConfig: func() {
 					ums.withNotif(func(n *fakeNotifications) { n.rules = nil })
@@ -639,7 +668,7 @@ func TestAlert_ImportUIRule(t *testing.T) {
 						"warning_uid": wuid, "title": "High CPU", "folder": "folder-1", "metrics.query": `avg(cpu_usage{env="prod"})`,
 						"condition.threshold": "90", "condition.recovery_threshold": "80", "warning.threshold": "75",
 						"warning.recovery_threshold": "70", "warning.contact_points.0": "warn-cp", "contact_points.0": "oncall",
-						"labels.team": "sre", "evaluate_every": "1m", "window": "5m", "in_sync": "false",
+						"labels.team": "sre", "evaluate_every": "1m", "window": "5m", "in_sync": "false", "managed": "false",
 					}
 					for k, v := range want {
 						if a[k] != v {
@@ -661,6 +690,11 @@ func TestAlert_ImportUIRule(t *testing.T) {
 					}
 					if got := ums.rulesInGroup("folder-1", "Team_A_1m"); len(got) != 0 {
 						return fmt.Errorf("old group = %v", got)
+					}
+					for _, m := range [][2]string{{client.ManagedTypeAlertRuleGroup, "folder-1:tf_" + uid}, {client.ManagedTypeAlertRule, uid}, {client.ManagedTypeAlertRule, wuid}} {
+						if !ums.isMarked(m[0], m[1]) {
+							return fmt.Errorf("%s %q not locked after the first apply", m[0], m[1])
+						}
 					}
 					if c := ruleAnnotation(ums.alertRule(uid), "created"); c != ruleAnnotation(fx.Expected.Main, "created") {
 						return fmt.Errorf("created changed to %q", c)

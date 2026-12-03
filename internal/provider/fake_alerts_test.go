@@ -21,6 +21,10 @@ import (
 //     added to every model, so the provider's drift check must ignore them.
 //   - Deleting a rule or group that doesn't exist answers 500, as the
 //     AlertProxy does (its lookup error isn't an HTTP error).
+//   - Like user-mgmt-service's alert lock (#401), a group PUT sent as
+//     Terraform marks the group and every rule in it, and rules dropped from
+//     a group or deleted lose their markers (umsMarks; a test turns it off
+//     to check the provider's own lock calls).
 
 type alertGroupKey struct{ folder, group string }
 
@@ -34,11 +38,13 @@ type fakeAlerts struct {
 	rulerReadsWithoutEnrichHeader int
 	// failGroupPut fails the next group PUT with this status, unapplied.
 	failGroupPut int
+	// umsMarks: group writes and deletes keep the markers, as UMS does.
+	umsMarks bool
 }
 
 func (n *fakeNotifications) alerts() *fakeAlerts {
 	if n.alertState == nil {
-		n.alertState = &fakeAlerts{intervals: map[alertGroupKey]int64{}, dsTimeInterval: "15s"}
+		n.alertState = &fakeAlerts{intervals: map[alertGroupKey]int64{}, dsTimeInterval: "15s", umsMarks: true}
 	}
 	return n.alertState
 }
@@ -112,7 +118,7 @@ func (n *fakeNotifications) deleteRuleAt(i int) {
 }
 
 // serveAlertRule serves GET and DELETE /provisioning/alert-rules/{uid}.
-func (n *fakeNotifications) serveAlertRule(w http.ResponseWriter, r *http.Request, uid string) bool {
+func (n *fakeNotifications) serveAlertRule(w http.ResponseWriter, r *http.Request, uid string, unmark func(typ, name string)) bool {
 	switch r.Method {
 	case http.MethodGet:
 		rule := n.ruleByUID(uid)
@@ -127,8 +133,10 @@ func (n *fakeNotifications) serveAlertRule(w http.ResponseWriter, r *http.Reques
 			if rule.UID() == uid {
 				k := ruleKey(rule)
 				n.deleteRuleAt(i)
+				unmark(client.ManagedTypeAlertRule, uid)
 				if len(n.rulesIn(k)) == 0 {
 					delete(n.alerts().intervals, k)
+					unmark(client.ManagedTypeAlertRuleGroup, client.AlertRuleGroupKey(k.folder, k.group))
 				}
 				w.WriteHeader(http.StatusNoContent)
 				return true
@@ -192,9 +200,18 @@ func (f *fakeUMS) serveRuleGroup(w http.ResponseWriter, r *http.Request, folder,
 		for _, rule := range n.rules {
 			// Replaced (here or moved from elsewhere), or dropped from this group.
 			if incoming[rule.UID()] || ruleKey(rule) == k {
+				if !incoming[rule.UID()] {
+					f.umsUnmark(client.ManagedTypeAlertRule, rule.UID())
+				}
 				continue
 			}
 			kept = append(kept, rule)
+		}
+		if a.umsMarks && r.Header.Get(client.HeaderManagedBy) == "terraform" {
+			f.umsMark(client.ManagedTypeAlertRuleGroup, client.AlertRuleGroupKey(folder, group))
+			for uid := range incoming {
+				f.umsMark(client.ManagedTypeAlertRule, uid)
+			}
 		}
 		n.rules = kept
 		for _, rule := range body.Rules {
@@ -224,13 +241,33 @@ func (f *fakeUMS) serveRuleGroup(w http.ResponseWriter, r *http.Request, folder,
 		for _, rule := range n.rules {
 			if ruleKey(rule) != k {
 				kept = append(kept, rule)
+			} else {
+				f.umsUnmark(client.ManagedTypeAlertRule, rule.UID())
 			}
 		}
 		n.rules = kept
 		delete(a.intervals, k)
+		f.umsUnmark(client.ManagedTypeAlertRuleGroup, client.AlertRuleGroupKey(folder, group))
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		f.unexpected(w, r)
+	}
+}
+
+// umsMark and umsUnmark keep markers as UMS's alert lock does (the lock is
+// held by the caller); both do nothing when umsMarks is off.
+func (f *fakeUMS) umsMark(typ, name string) {
+	if f.notif().alerts().umsMarks {
+		if f.markers == nil {
+			f.markers = map[string]bool{}
+		}
+		f.markers[typ+"/"+name] = true
+	}
+}
+
+func (f *fakeUMS) umsUnmark(typ, name string) {
+	if f.notif().alerts().umsMarks {
+		delete(f.markers, typ+"/"+name)
 	}
 }
 
