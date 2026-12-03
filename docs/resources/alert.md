@@ -190,7 +190,7 @@ Optional:
 
 - `operator` (String) `gt`, `lt`, `gte` or `lte`. Anomaly detection supports only `gt`.
 - `recovery_threshold` (Number) Threshold detection only: the alert resolves only once the value crosses back past this.
-- `reducer` (String) How each series' points reduce to one value: `last`, `mean`, `median`, `min`, `max`, `sum` or `count`. Not used by anomaly detection.
+- `reducer` (String) How each series' points reduce to one value: `last`, `mean`, `median`, `min`, `max`, `sum` or `count`. Not used by anomaly detection, which allows only the default.
 - `threshold` (Number) The threshold. Required, except for outliers detection, which has none. For anomaly detection, the percentage of anomalous points.
 
 
