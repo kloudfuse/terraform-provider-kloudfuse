@@ -78,13 +78,15 @@ func TestReattachMuteTimingIdenticalChildren(t *testing.T) {
 	if len(RouteMuteTimings(child(0))) != 1 || len(RouteMuteTimings(child(1))) != 0 {
 		t.Fatalf("children = %v / %v", child(0), child(1))
 	}
+	// Identical siblings can't be told apart once the tree may have changed:
+	// neither is restored, and the restore is reported incomplete.
 	y0, _ := routeAt(routes, 2)
 	y1, _ := routeAt(routes, 3)
-	if len(RouteMuteTimings(y0)) != 0 || len(RouteMuteTimings(y1)) != 1 {
+	if len(RouteMuteTimings(y0)) != 0 || len(RouteMuteTimings(y1)) != 0 {
 		t.Fatalf("repeated siblings = %v / %v", y0, y1)
 	}
-	if !HasAllRoutes(RoutesUsingMuteTiming(pt, "weekends"), ids) {
-		t.Fatal("restore incomplete")
+	if HasAllRoutes(RoutesUsingMuteTiming(pt, "weekends"), ids) {
+		t.Fatal("restore reported complete despite an ambiguous route")
 	}
 }
 

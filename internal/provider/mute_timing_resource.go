@@ -294,17 +294,28 @@ func (r *MuteTimingResource) Delete(ctx context.Context, req resource.DeleteRequ
 	if err := r.client.DeleteMuteTiming(ctx, name); err != nil && !client.IsNotFound(err) {
 		detail := fmt.Sprintf("%s. If alert rules use it (Grafana's simplified routing), remove it from them first.", err)
 		// Put it back on the routes it was taken off, so suppression keeps
-		// working while the mute timing still exists.
-		if len(detached) > 0 {
+		// working while the mute timing still exists. Routes with an identical
+		// sibling can't be identified again and are reported, not guessed at.
+		var known []string
+		for _, id := range detached {
+			if id != "" {
+				known = append(known, id)
+			}
+		}
+		if len(known) > 0 {
 			if rerr := r.client.UpdatePolicyTree(ctx,
-				func(t client.PolicyTree) bool { return client.ReattachMuteTiming(t, name, detached) },
+				func(t client.PolicyTree) bool { return client.ReattachMuteTiming(t, name, known) },
 				func(t client.PolicyTree) bool {
-					return client.HasAllRoutes(client.RoutesUsingMuteTiming(t, name), detached)
+					return client.HasAllRoutes(client.RoutesUsingMuteTiming(t, name), known)
 				},
 			); rerr != nil {
 				detail += fmt.Sprintf(" It was removed from %d notification route(s) and couldn't be put back (%s); "+
-					"re-add it to those contact points.", len(detached), rerr)
+					"re-add it to those contact points.", len(known), rerr)
 			}
+		}
+		if n := len(detached) - len(known); n > 0 {
+			detail += fmt.Sprintf(" It was also removed from %d route(s) that have an identical sibling route, which "+
+				"can't be told apart safely; re-add it to those routes by hand.", n)
 		}
 		resp.Diagnostics.AddError("Failed to delete mute timing", detail)
 	}
