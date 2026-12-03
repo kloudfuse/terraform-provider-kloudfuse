@@ -388,6 +388,19 @@ func TestAccAlertsRum(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The data source needs RUM on this install (config-mgmt-service's
+	// capabilities report it unavailable when the RUM stream is off).
+	caps, err := c.GetCapabilities(t.Context())
+	if err != nil {
+		t.Fatalf("reading capabilities: %v", err)
+	}
+	if rc := caps.Lookup("kloudfuse_rum_application", "data_source"); rc == nil || !rc.Available {
+		reason := "not listed (config-mgmt-service predates it)"
+		if rc != nil && rc.Reason != nil {
+			reason = *rc.Reason
+		}
+		t.Skipf("kloudfuse_rum_application is unavailable on this install: %s", reason)
+	}
 	apps, err := c.ListRumApplications(t.Context())
 	if err != nil {
 		t.Fatalf("listing RUM applications: %v", err)
