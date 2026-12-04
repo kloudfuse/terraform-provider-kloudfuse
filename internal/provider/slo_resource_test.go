@@ -245,6 +245,7 @@ func TestSLO_Validation(t *testing.T) {
 		{"name = \"Checkout latency\"\n type = \"Availability\"\n " + svc + "\n objective = 99", `letters, digits and underscores`},
 		{"name = \"x\"\n type = \"Custom\"\n good_events_query = \"sum(rate(m[{{ .time_window }}]))\"\n total_events_query = \"sum(rate(m[{{.time_window}}]))\"\n objective = 99", `{{ .time_window }}: Kloudfuse fills only`},
 		{"name = \"x\"\n type = \"Custom\"\n good_events_query = \"sum(rate(m[{{.time_window}}]))\"\n total_events_query = \"sum(rate(m[{{.slo_window}}]))\"\n objective = 99", `Unknown placeholder`},
+		{"name = \"x\"\n type = \"Custom\"\n good_events_query = \"sum(rate(m[{{\\n.time_window}}]))\"\n total_events_query = \"sum(rate(m[{{.time_window}}]))\"\n objective = 99", `Unknown placeholder`},
 	} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,

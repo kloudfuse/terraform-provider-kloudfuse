@@ -52,11 +52,11 @@ var (
 	sloLabelKeyRE = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 	// sloAnnotationKeyRE is an annotation key as firebird saves it (sanitizeAnnotationKey).
 	sloAnnotationKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	sloNonBlankRE      = regexp.MustCompile(`\S`)
 	// sloNameRE is the SLO editor's name rule (validateName).
 	sloNameRE = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
-	// sloTemplateRE finds Go-template placeholders in an SLI query.
-	sloTemplateRE = regexp.MustCompile(`\{\{.*?\}\}`)
+	// sloTemplateRE finds Go-template placeholders in an SLI query, across
+	// lines too (a heredoc can split one).
+	sloTemplateRE = regexp.MustCompile(`(?s)\{\{.*?\}\}`)
 	// sloReservedLabels are stamped by trace-query-service on every alert
 	// rule an SLO generates (firebird's SLO_RESERVED_LABEL_KEYS).
 	sloReservedLabels = map[string]bool{"category": true, "slo_id": true, "slo_name": true, "slo_service": true, "slo_window": true}
