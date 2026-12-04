@@ -243,7 +243,12 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			return fmt.Errorf("encoding request body: %w", err)
 		}
 	}
+	return c.doPayload(ctx, method, path, query, headers, payload, out, maxRetries, idempotent)
+}
 
+// doPayload is do with the body already encoded (its Content-Type, when it
+// isn't JSON, is in headers).
+func (c *Client) doPayload(ctx context.Context, method, path string, query url.Values, headers map[string]string, payload []byte, out any, maxRetries int, idempotent bool) error {
 	target, err := c.resolve(path, query)
 	if err != nil {
 		return err
