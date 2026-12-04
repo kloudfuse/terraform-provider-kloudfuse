@@ -1,0 +1,25 @@
+# An ingest key for the production OpenTelemetry collectors. Every data point
+# sent with its token is labelled env="prod", team="observability".
+resource "kloudfuse_ingest_key" "otel_prod" {
+  display_name = "otel-collector-prod"
+  labels = {
+    env  = "prod"
+    team = "observability"
+  }
+}
+
+# Created disabled, with a token that expires: enable it when the senders
+# are ready.
+resource "kloudfuse_ingest_key" "staging" {
+  display_name     = "staging"
+  enabled          = false
+  token_name       = "staging-2027"
+  token_expires_at = "2027-06-30T00:00:00Z"
+}
+
+# The token is sensitive and lives in state: use an encrypted backend. To
+# rotate it, replace the key: terraform apply -replace=kloudfuse_ingest_key.otel_prod
+output "otel_prod_token" {
+  value     = kloudfuse_ingest_key.otel_prod.token
+  sensitive = true
+}

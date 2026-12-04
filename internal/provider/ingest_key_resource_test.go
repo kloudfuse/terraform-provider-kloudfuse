@@ -1,0 +1,631 @@
+package provider
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+const ingestKeyAddr = "kloudfuse_ingest_key.test"
+
+func ingestKeyConfig(url, body string) string {
+	return providerConfig(url) + `
+resource "kloudfuse_ingest_key" "test" {
+` + body + `
+}
+`
+}
+
+func ingestKeyAttr(s *terraform.State, attr string) (string, error) {
+	rs, ok := s.RootModule().Resources[ingestKeyAddr]
+	if !ok {
+		return "", fmt.Errorf("%s not in state", ingestKeyAddr)
+	}
+	return rs.Primary.Attributes[attr], nil
+}
+
+// checkIngestKey checks the stored key (and the fake's state).
+func checkIngestKey(ums *fakeUMS, fn func(k *fakeIngestKey, s *fakeIngestKeys, st map[string]string) error) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[ingestKeyAddr]
+		if !ok {
+			return fmt.Errorf("%s not in state", ingestKeyAddr)
+		}
+		var err error
+		ums.withIngestKeys(func(f *fakeIngestKeys) {
+			k := f.keys[rs.Primary.ID]
+			if k == nil {
+				err = fmt.Errorf("ingest key %s not stored", rs.Primary.ID)
+				return
+			}
+			err = fn(k, f, rs.Primary.Attributes)
+		})
+		return err
+	}
+}
+
+// rawConfigGraph sends a GraphQL request to the fake as the UI would: without
+// the managed-by header.
+func rawConfigGraph(t *testing.T, ums *fakeUMS, query string, vars map[string]any) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"query": query, "variables": vars})
+	req, err := http.NewRequest(http.MethodPost, ums.URL()+"/config/graph/api", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b)
+}
+
+const (
+	rawUpdateIngestKey = `mutation($id: ID!, $input: UpdateAuthKeyLabelInput!) { updateAuthKeyLabel(id: $id, input: $input) { id } }`
+	rawAddIngestToken  = `mutation($authKeyId: ID!, $input: AddAuthKeyTokenInput!) { addAuthKeyToken(authKeyId: $authKeyId, input: $input) { id } }`
+	rawDelIngestToken  = `mutation($authKeyId: ID!, $tokenId: ID!) { deleteAuthKeyToken(authKeyId: $authKeyId, tokenId: $tokenId) }`
+	rawDelIngestKey    = `mutation($id: ID!) { deleteAuthKeyLabel(id: $id) }`
+)
+
+func TestIngestKey_Lifecycle(t *testing.T) {
+	ums := newFakeUMS(t)
+	expires := time.Now().Add(30 * 24 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339)
+	var firstID, firstToken string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			var n int
+			ums.withIngestKeys(func(f *fakeIngestKeys) { n = len(f.keys) })
+			if n != 0 {
+				return fmt.Errorf("%d ingest keys left", n)
+			}
+			ums.mu.Lock()
+			defer ums.mu.Unlock()
+			for k, v := range ums.markers {
+				if v && strings.HasPrefix(k, client.ManagedTypeIngestKey+"/") {
+					return fmt.Errorf("marker %s left", k)
+				}
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: ingestKeyConfig(ums.URL(), `
+  display_name     = "otel-collector"
+  labels           = { team = "obs", env = "prod" }
+  token_expires_at = "`+expires+`"
+`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(ingestKeyAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "enabled", "true"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "token_name", "terraform"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "token_expires_at", expires),
+					resource.TestCheckResourceAttrSet(ingestKeyAddr, "token_id"),
+					checkIngestKey(ums, func(k *fakeIngestKey, f *fakeIngestKeys, st map[string]string) error {
+						firstID, firstToken = k.key.ID, st["token"]
+						if len(f.generated) != 1 || firstToken != f.generated[0] {
+							return fmt.Errorf("token in state isn't the generated one (generated %d)", len(f.generated))
+						}
+						if !regexp.MustCompile(`^kf_[0-9a-f]{64}$`).MatchString(firstToken) {
+							return fmt.Errorf("token isn't in generateAuthKeyToken's format")
+						}
+						if len(k.tokens) != 1 || k.tokens[0].hash != ingestHash(firstToken) || k.tokens[0].Name != "terraform" ||
+							k.tokens[0].ID != st["token_id"] || k.tokens[0].ExpiresAt == nil || *k.tokens[0].ExpiresAt != expires {
+							return fmt.Errorf("stored token doesn't match state")
+						}
+						labels, _ := json.Marshal(f.lastCreate["labels"])
+						if string(labels) != `[{"name":"env","value":"prod"},{"name":"team","value":"obs"}]` {
+							return fmt.Errorf("create labels = %s", labels)
+						}
+						return nil
+					}),
+					func(*terraform.State) error {
+						ums.mu.Lock()
+						defer ums.mu.Unlock()
+						if !ums.markers[client.ManagedTypeIngestKey+"/"+firstID] {
+							return fmt.Errorf("ingest key %s not locked", firstID)
+						}
+						return nil
+					},
+				),
+			},
+			{Config: ingestKeyConfig(ums.URL(), `
+  display_name     = "otel-collector"
+  labels           = { team = "obs", env = "prod" }
+  token_expires_at = "`+expires+`"
+`), PlanOnly: true},
+			{
+				// In place: display name, labels, enabled. The token isn't sent.
+				Config: ingestKeyConfig(ums.URL(), `
+  display_name     = "otel-collector-prod"
+  labels           = { env = "prod" }
+  enabled          = false
+  token_expires_at = "`+expires+`"
+`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(ingestKeyAddr, plancheck.ResourceActionUpdate)}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(ingestKeyAddr, "display_name", "otel-collector-prod"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "enabled", "false"),
+					resource.TestCheckNoResourceAttr(ingestKeyAddr, "labels.team"),
+					checkIngestKey(ums, func(k *fakeIngestKey, f *fakeIngestKeys, st map[string]string) error {
+						if k.key.ID != firstID || st["token"] != firstToken || f.creates != 1 || f.tokenWrites != 0 || len(f.generated) != 1 {
+							return fmt.Errorf("update changed the key or token (creates %d, token writes %d)", f.creates, f.tokenWrites)
+						}
+						if _, sent := f.lastUpdate["token"]; sent || len(f.lastUpdate) != 3 {
+							return fmt.Errorf("update input = %v", f.lastUpdate)
+						}
+						if k.key.Enabled || k.key.DisplayName != "otel-collector-prod" || len(k.key.Labels) != 1 {
+							return fmt.Errorf("stored key = %+v", k.key)
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				// A refresh leaves the token alone.
+				RefreshState: true,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrWith(ingestKeyAddr, "token", func(v string) error {
+						if v != firstToken {
+							return fmt.Errorf("token changed on refresh")
+						}
+						return nil
+					}),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "managed", "true"),
+				),
+			},
+			{
+				// Changed in the UI (after a detach): the plan shows it.
+				PreConfig: func() {
+					ums.withIngestKeys(func(f *fakeIngestKeys) { f.keys[firstID].key.Labels = nil })
+				},
+				Config: ingestKeyConfig(ums.URL(), `
+  display_name     = "otel-collector-prod"
+  labels           = { env = "prod" }
+  enabled          = false
+  token_expires_at = "`+expires+`"
+`),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				// A new token name replaces the key, with a new token.
+				Config: ingestKeyConfig(ums.URL(), `
+  display_name = "otel-collector-prod"
+  labels       = { env = "prod" }
+  token_name   = "otel-v2"
+`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(ingestKeyAddr, plancheck.ResourceActionDestroyBeforeCreate)}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(ingestKeyAddr, "token_name", "otel-v2"),
+					resource.TestCheckNoResourceAttr(ingestKeyAddr, "token_expires_at"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "enabled", "true"),
+					checkIngestKey(ums, func(k *fakeIngestKey, f *fakeIngestKeys, st map[string]string) error {
+						if k.key.ID == firstID || st["token"] == firstToken || f.keys[firstID] != nil || f.creates != 2 {
+							return fmt.Errorf("not replaced (creates %d)", f.creates)
+						}
+						if k.tokens[0].hash != ingestHash(st["token"]) || k.tokens[0].ExpiresAt != nil {
+							return fmt.Errorf("new token doesn't match state")
+						}
+						return nil
+					}),
+					func(*terraform.State) error {
+						ums.mu.Lock()
+						defer ums.mu.Unlock()
+						if ums.markers[client.ManagedTypeIngestKey+"/"+firstID] {
+							return fmt.Errorf("the replaced key's marker is left")
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+func TestIngestKey_CreateDisabled(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := ingestKeyConfig(ums.URL(), `
+  display_name = "staging"
+  enabled      = false
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(ingestKeyAddr, "enabled", "false"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "managed", "true"),
+					resource.TestCheckNoResourceAttr(ingestKeyAddr, "labels"),
+					checkIngestKey(ums, func(k *fakeIngestKey, f *fakeIngestKeys, _ map[string]string) error {
+						if k.key.Enabled || f.creates != 1 || f.updates != 1 {
+							return fmt.Errorf("enabled %v, creates %d, updates %d", k.key.Enabled, f.creates, f.updates)
+						}
+						return nil
+					}),
+				),
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+func TestIngestKey_Validation(t *testing.T) {
+	ums := newFakeUMS(t)
+	var many []string
+	for i := 0; i < 65; i++ {
+		many = append(many, fmt.Sprintf("l%d = \"v\"", i))
+	}
+	for _, tc := range []struct{ body, want string }{
+		{`display_name = "Otel"`, `display_name isn't lowercase`},
+		{`display_name = " otel"`, `Write\s+"otel"`},
+		{`display_name = "  "`, `Missing display_name`},
+		{`display_name = "` + strings.Repeat("a", 129) + `"`, `display_name too long`},
+		{`display_name = "a\tb"`, `Control characters`},
+		{"display_name = \"otel\"\n token_name = \"\"", `Missing token_name`},
+		{"display_name = \"otel\"\n token_name = \"ci \"", `Invalid token_name`},
+		{"display_name = \"otel\"\n token_name = \"" + strings.Repeat("t", 65) + "\"", `token_name too long`},
+		{"display_name = \"otel\"\n labels = { \"1env\" = \"x\" }", `Invalid label name`},
+		{"display_name = \"otel\"\n labels = { \"env-name\" = \"x\" }", `Invalid label name`},
+		{"display_name = \"otel\"\n labels = { __env = \"x\" }", `Reserved label name`},
+		{"display_name = \"otel\"\n labels = { env = \"" + strings.Repeat("v", 1025) + "\" }", `Label value too long`},
+		{"display_name = \"otel\"\n labels = { " + strings.Join(many, ", ") + " }", `Too many labels`},
+		{"display_name = \"otel\"\n token_expires_at = \"next week\"", `isn't an RFC 3339 time`},
+		{"display_name = \"otel\"\n token_expires_at = \"2020-01-01T00:00:00Z\"", `token_expires_at is in the past`},
+	} {
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps:                    []resource.TestStep{{Config: ingestKeyConfig(ums.URL(), tc.body), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)}},
+		})
+	}
+	ums.withIngestKeys(func(f *fakeIngestKeys) {
+		if ums.configWrites != 0 || len(f.generated) != 0 {
+			t.Errorf("%d writes from refused configurations", ums.configWrites)
+		}
+	})
+}
+
+// A key made in the UI imports without its token (which can't be read back);
+// the first apply locks it and records token_name without replacing the key.
+func TestIngestKey_ImportUIKey(t *testing.T) {
+	ums := newFakeUMS(t)
+	const id = "7d0c1d0e-2b8a-4f0e-9a51-0c6f3c1e2a77"
+	ums.withIngestKeys(func(f *fakeIngestKeys) {
+		f.keys[id] = &fakeIngestKey{
+			key: client.IngestKey{ID: id, DisplayName: "fluent-bit", Enabled: true, Source: "user",
+				Labels: []client.IngestKeyLabel{{Name: "team", Value: "logs"}}},
+			tokens: []fakeIngestToken{
+				{IngestKeyToken: client.IngestKeyToken{ID: "t-1", Name: "default"}, hash: ingestHash("kf_ui_secret_0001")},
+				{IngestKeyToken: client.IngestKeyToken{ID: "t-2", Name: "rotation"}, hash: ingestHash("kf_ui_secret_0002")},
+			},
+		}
+	})
+	cfg := func(extra string) string {
+		return ingestKeyConfig(ums.URL(), `
+  display_name = "fluent-bit"
+  labels       = { team = "logs" }
+`+extra)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(""), ResourceName: ingestKeyAddr, ImportState: true, ImportStateId: id, ImportStatePersist: true,
+				ImportStateCheck: func(s []*terraform.InstanceState) error {
+					a := s[0].Attributes
+					want := map[string]string{"display_name": "fluent-bit", "labels.team": "logs", "enabled": "true", "managed": "false"}
+					for k, v := range want {
+						if a[k] != v {
+							return fmt.Errorf("%s = %q, want %q", k, a[k], v)
+						}
+					}
+					for _, k := range []string{"token", "token_id", "token_name"} {
+						if a[k] != "" {
+							return fmt.Errorf("%s = %q after import, want null", k, a[k])
+						}
+					}
+					return nil
+				},
+			},
+			{
+				Config:           cfg(""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(ingestKeyAddr, plancheck.ResourceActionUpdate)}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(ingestKeyAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "token_name", "terraform"),
+					resource.TestCheckNoResourceAttr(ingestKeyAddr, "token"),
+					resource.TestCheckNoResourceAttr(ingestKeyAddr, "token_id"),
+					checkIngestKey(ums, func(k *fakeIngestKey, f *fakeIngestKeys, _ map[string]string) error {
+						if f.creates != 0 || f.tokenWrites != 0 || len(k.tokens) != 2 {
+							return fmt.Errorf("creates %d, token writes %d, tokens %d", f.creates, f.tokenWrites, len(k.tokens))
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				// Terraform didn't create the key's tokens: a token change is only recorded.
+				Config:           cfg(`  token_name = "ci"`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(ingestKeyAddr, plancheck.ResourceActionUpdate)}},
+				Check: checkIngestKey(ums, func(_ *fakeIngestKey, f *fakeIngestKeys, _ map[string]string) error {
+					if f.creates != 0 {
+						return fmt.Errorf("replaced")
+					}
+					return nil
+				}),
+			},
+			{Config: cfg(`  token_name = "ci"`), PlanOnly: true},
+		},
+	})
+}
+
+func TestIngestKey_YAMLRefused(t *testing.T) {
+	ums := newFakeUMS(t)
+	// A yaml key, and (to reach Read's check) one served under a UUID.
+	const uuidYAML = "0d4b8c1a-6f7e-4a2b-8c9d-1e2f3a4b5c6d"
+	ums.withIngestKeys(func(f *fakeIngestKeys) {
+		f.yaml["yaml:legacy"] = &client.IngestKey{ID: "yaml:legacy", DisplayName: "legacy", Enabled: true, Source: "yaml", Labels: []client.IngestKeyLabel{}}
+		f.yaml[uuidYAML] = &client.IngestKey{ID: uuidYAML, DisplayName: "legacy2", Enabled: true, Source: "yaml", Labels: []client.IngestKeyLabel{}}
+	})
+	for _, id := range []string{"yaml:legacy", uuidYAML} {
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{{
+				Config: ingestKeyConfig(ums.URL(), `display_name = "legacy"`), ResourceName: ingestKeyAddr,
+				ImportState: true, ImportStateId: id,
+				ExpectError: regexp.MustCompile(`(?s)defined in the\s+operator's\s+YAML\s+configuration.*read-only`),
+			}},
+		})
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: ingestKeyConfig(ums.URL(), `display_name = "legacy"`), ResourceName: ingestKeyAddr,
+			ImportState: true, ImportStateId: "legacy",
+			ExpectError: regexp.MustCompile(`Expected an ingest key id \(a UUID\)`),
+		}},
+	})
+	// A key named like a yaml key is allowed (the plan warns): it takes precedence.
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: ingestKeyConfig(ums.URL(), `display_name = "legacy"`),
+			Check:  resource.TestCheckResourceAttr(ingestKeyAddr, "display_name", "legacy"),
+		}},
+	})
+}
+
+func TestIngestKey_DeletedOutsideTerraform(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := ingestKeyConfig(ums.URL(), `display_name = "gone"`)
+	var id string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: func(s *terraform.State) (err error) { id, err = ingestKeyAttr(s, "id"); return err }},
+			{
+				// Its token deleted (after a detach): the token in state is cleared,
+				// and nothing is planned (rotate by replacing).
+				PreConfig:    func() { ums.withIngestKeys(func(f *fakeIngestKeys) { f.keys[id].tokens = nil }) },
+				RefreshState: true,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(ingestKeyAddr, "token"),
+					resource.TestCheckNoResourceAttr(ingestKeyAddr, "token_id"),
+				),
+			},
+			{Config: cfg, PlanOnly: true},
+			{PreConfig: func() { ums.withIngestKeys(func(f *fakeIngestKeys) { delete(f.keys, id) }) }, Config: cfg, PlanOnly: true, ExpectNonEmptyPlan: true},
+		},
+	})
+}
+
+// The lock: writes without the managed-by header (the UI's) are refused,
+// adding and deleting tokens included; a detach lets them through, shows as
+// drift, and the next apply locks the key again.
+func TestIngestKey_Lock(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := ingestKeyConfig(ums.URL(), `
+  display_name = "vector"
+  labels       = { team = "obs" }
+`)
+	var id, tokenID string
+	update := func() map[string]any {
+		return map[string]any{"id": id, "input": map[string]any{"displayName": "vector", "labels": []any{}, "enabled": false}}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: func(s *terraform.State) error {
+					var err error
+					if id, err = ingestKeyAttr(s, "id"); err != nil {
+						return err
+					}
+					tokenID, _ = ingestKeyAttr(s, "token_id")
+					for name, resp := range map[string]string{
+						"update":       rawConfigGraph(t, ums, rawUpdateIngestKey, update()),
+						"add token":    rawConfigGraph(t, ums, rawAddIngestToken, map[string]any{"authKeyId": id, "input": map[string]any{"name": "ui", "token": "kf_0123456789abcdef"}}),
+						"delete token": rawConfigGraph(t, ums, rawDelIngestToken, map[string]any{"authKeyId": id, "tokenId": tokenID}),
+						"delete":       rawConfigGraph(t, ums, rawDelIngestKey, map[string]any{"id": id}),
+					} {
+						if !strings.Contains(resp, "Managed by Terraform") || !strings.Contains(resp, client.ConfigGraphQLCodeManagedByTerraform) {
+							return fmt.Errorf("%s without the managed-by header: %s, want the lock's refusal", name, resp)
+						}
+					}
+					var err2 error
+					ums.withIngestKeys(func(f *fakeIngestKeys) {
+						k := f.keys[id]
+						if k == nil || !k.key.Enabled || len(k.tokens) != 1 || f.tokenWrites != 0 {
+							err2 = fmt.Errorf("a refused write changed the key")
+						}
+					})
+					return err2
+				},
+			},
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					delete(ums.markers, client.ManagedTypeIngestKey+"/"+id)
+					ums.mu.Unlock()
+					if resp := rawConfigGraph(t, ums, rawUpdateIngestKey, update()); strings.Contains(resp, "errors") {
+						t.Fatalf("update after the detach: %s", resp)
+					}
+				},
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(ingestKeyAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "enabled", "true"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "labels.team", "obs"),
+				),
+			},
+		},
+	})
+}
+
+func TestIngestKey_Unavailable(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.capsUnavailable = map[string]string{"kloudfuse_ingest_key": "auth keys are disabled"}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      ingestKeyConfig(ums.URL(), `display_name = "x"`),
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`auth keys are\s+disabled`),
+		}},
+	})
+}
+
+// TestAccIngestKey runs against a real install: a disabled key (so its token
+// authenticates nothing), the lock against writes without the Terraform
+// header (adding a token included), an admin detach and an edit from outside
+// Terraform (drift), an update, and import (without the token). Needs
+// TF_ACC=1, an Admin token, and an install with config-mgmt-service's lock
+// and the ingest_key marker type.
+func TestAccIngestKey(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test: set TF_ACC=1")
+	}
+	testAccPreCheck(t)
+	c, err := client.New(client.Config{URL: strings.TrimSpace(testAccURL()), Token: os.Getenv(envToken)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps, err := c.GetCapabilities(t.Context())
+	if err != nil {
+		t.Fatalf("reading capabilities: %v", err)
+	}
+	if rc := caps.Lookup("kloudfuse_ingest_key", "resource"); rc == nil || !rc.Available {
+		reason := "not listed (config-mgmt-service predates it)"
+		if rc != nil && rc.Reason != nil {
+			reason = *rc.Reason
+		}
+		t.Skipf("kloudfuse_ingest_key is unavailable on this install: %s", reason)
+	}
+	name := fmt.Sprintf("tf-acc-ingest-key-%d", time.Now().UnixNano())
+	cfg := func(team string) string {
+		return `
+resource "kloudfuse_ingest_key" "test" {
+  display_name = "` + name + `"
+  enabled      = false
+  labels       = { team = "` + team + `" }
+  token_name   = "tf-acc"
+}
+`
+	}
+	var id string
+	// rawGraphQL sends a mutation as the UI would: without the managed-by header.
+	rawGraphQL := func(query string, vars map[string]any) string {
+		body, _ := json.Marshal(map[string]any{"query": query, "variables": vars})
+		code, resp := rawRequest(t, "POST", "/config/graph/api", body)
+		if code != 200 {
+			t.Fatalf("%s: %d %s", query, code, resp)
+		}
+		return resp
+	}
+	rawEdit := func(team string) string {
+		return rawGraphQL(rawUpdateIngestKey, map[string]any{"id": id, "input": map[string]any{
+			"displayName": name, "enabled": false, "labels": []any{map[string]any{"name": "team", "value": team}}}})
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("tf-acc"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(ingestKeyAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "enabled", "false"),
+					resource.TestCheckResourceAttrSet(ingestKeyAddr, "token"),
+					resource.TestCheckResourceAttrSet(ingestKeyAddr, "token_id"),
+					func(s *terraform.State) (err error) {
+						if id, err = ingestKeyAttr(s, "id"); err != nil {
+							return err
+						}
+						if resp := rawEdit("ui"); !strings.Contains(resp, "Managed by Terraform") {
+							return fmt.Errorf("an edit without the managed-by header: %s, want the lock's refusal", resp)
+						}
+						if resp := rawGraphQL(rawAddIngestToken, map[string]any{"authKeyId": id, "input": map[string]any{
+							"name": "ui", "token": "kf_tf_acc_" + fmt.Sprint(time.Now().UnixNano())}}); !strings.Contains(resp, "Managed by Terraform") {
+							return fmt.Errorf("adding a token without the managed-by header: %s, want the lock's refusal", resp)
+						}
+						if resp := rawGraphQL(rawDelIngestKey, map[string]any{"id": id}); !strings.Contains(resp, "Managed by Terraform") {
+							return fmt.Errorf("a delete without the managed-by header: %s, want the lock's refusal", resp)
+						}
+						return nil
+					},
+				),
+			},
+			{Config: cfg("tf-acc"), PlanOnly: true},
+			{
+				PreConfig: func() {
+					if code, body := rawRequest(t, "DELETE", "/rbac/managed-objects/ingest_key/"+id, nil); code != 204 {
+						t.Fatalf("detaching: %d %s", code, body)
+					}
+					if resp := rawEdit("ui"); strings.Contains(resp, "errors") {
+						t.Fatalf("editing after the detach: %s", resp)
+					}
+				},
+				Config:             cfg("tf-acc"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg("tf-acc"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(ingestKeyAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(ingestKeyAddr, "labels.team", "tf-acc"),
+				),
+			},
+			{Config: cfg("tf-acc-2"), Check: resource.TestCheckResourceAttr(ingestKeyAddr, "labels.team", "tf-acc-2")},
+			{
+				ResourceName: ingestKeyAddr, ImportState: true, ImportStateVerify: true,
+				// The token can't be read back; token_name and token_expires_at describe it.
+				ImportStateVerifyIgnore: []string{"token", "token_id", "token_name", "token_expires_at"},
+			},
+		},
+	})
+}

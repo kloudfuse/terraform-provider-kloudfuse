@@ -34,7 +34,7 @@ func registerConfigOp(field string, op configOp) {
 
 // configLocked is config-mgmt-service's lock: a marked object written
 // without the managed-by header is refused, as checkManaged does.
-func (f *fakeUMS) configLocked(typ, name string, terraform bool) *configErr {
+func (f *fakeUMS) configLocked(typ, name string, terraform bool) *configErr { //nolint:unparam // each resource's fake passes its own type
 	if f.markers[typ+"/"+name] && !terraform {
 		return &configErr{msg: "Managed by Terraform. Change it in Terraform, or ask an admin to detach it.", code: client.ConfigGraphQLCodeManagedByTerraform}
 	}
@@ -48,7 +48,7 @@ func configState[T any](f *fakeUMS, key string, mk func() *T) *T {
 		f.configStates = map[string]any{}
 	}
 	if s, ok := f.configStates[key]; ok {
-		return s.(*T)
+		return s.(*T) //nolint:forcetypeassert // one type per key
 	}
 	s := mk()
 	f.configStates[key] = s
@@ -102,12 +102,11 @@ func (f *fakeUMS) serveConfigGraph(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": `Cannot query field "` + root + `"`}}})
 		return
 	}
-	f.mu.Lock()
+	// serve holds f.mu.
 	if strings.HasPrefix(strings.TrimSpace(body.Query), "mutation") {
 		f.configWrites++
 	}
 	res, gerr := op(f, body.Variables, r.Header.Get(client.HeaderManagedBy) == "terraform")
-	f.mu.Unlock()
 	if gerr != nil {
 		e := map[string]any{"message": gerr.msg}
 		if gerr.code != "" {
