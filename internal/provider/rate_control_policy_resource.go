@@ -487,16 +487,21 @@ func applyRateControl(ctx context.Context, m *RateControlPolicyResourceModel, p 
 	byClass := map[string][]attr.Value{}
 	order := make([]attr.Value, 0, len(rules))
 	for _, rule := range rules {
-		order = append(order, types.StringValue(rule.ClassName))
+		entry := rule.ClassName
 		labels := map[string]attr.Value{}
 		for _, l := range rule.Labels {
 			if _, dup := labels[l.Key]; dup {
 				diags.AddWarning("Rate control label rule matches a label twice",
-					fmt.Sprintf("A %s label rule for class %q has two matchers on %q; Terraform keeps the last (%q). The next apply writes the rule with that one only.",
+					fmt.Sprintf("A %s label rule for class %q has two matchers on %q; Terraform keeps the last (%q). The plan shows a change to evaluation_order, and the apply writes the rule with that one only.",
 						p.StreamType, rule.ClassName, l.Key, l.Value))
+				// labels can't hold both matchers, so the entry carries the
+				// difference: it never equals the plan's, and the apply
+				// rewrites the rule.
+				entry = fmt.Sprintf("%s (matches %s twice)", rule.ClassName, l.Key)
 			}
 			labels[l.Key] = types.StringValue(l.Value)
 		}
+		order = append(order, types.StringValue(entry))
 		byClass[rule.ClassName] = append(byClass[rule.ClassName], types.ObjectValueMust(rcRuleAttrTypes, map[string]attr.Value{
 			"labels": types.MapValueMust(types.StringType, labels),
 		}))
@@ -612,8 +617,11 @@ func (r *RateControlPolicyResource) Update(ctx context.Context, req resource.Upd
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// Delete deletes the policy, then its label rules, as the rate-control
-// editor does (both idempotent), then the lock marker.
+// Delete deletes the label rules, then the policy (both idempotent), then
+// the lock marker. Rules first, unlike the rate-control editor: if a step
+// fails the policy is still there, so the resource stays in state and the
+// next destroy retries everything, instead of Read dropping it with its
+// rules and marker left behind.
 func (r *RateControlPolicyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state RateControlPolicyResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -621,13 +629,13 @@ func (r *RateControlPolicyResource) Delete(ctx context.Context, req resource.Del
 		return
 	}
 	stream := state.ID.ValueString()
-	if err := r.client.DeleteRateControlPolicy(ctx, stream); err != nil {
-		resp.Diagnostics.AddError("Failed to delete the rate control policy", err.Error())
+	if err := r.client.DeleteRateControlLabelRules(ctx, stream); err != nil {
+		resp.Diagnostics.AddError("Failed to delete the rate control class label rules", err.Error())
 		return
 	}
-	if err := r.client.DeleteRateControlLabelRules(ctx, stream); err != nil {
-		resp.Diagnostics.AddError("Failed to delete the rate control class label rules",
-			fmt.Sprintf("The %s policy was deleted, but its class label rules weren't: %s", stream, err))
+	if err := r.client.DeleteRateControlPolicy(ctx, stream); err != nil {
+		resp.Diagnostics.AddError("Failed to delete the rate control policy",
+			fmt.Sprintf("The %s class label rules were deleted, but the policy wasn't: %s. The next destroy retries.", stream, err))
 		return
 	}
 	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeRateControlPolicy, stream); err != nil {

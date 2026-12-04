@@ -440,6 +440,20 @@ func (r *MetricShapingRuleResource) Create(ctx context.Context, req resource.Cre
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// New rules are created enabled, so a paused one must first agree on
+	// keep_original with the source's enabled rules: it's created with
+	// theirs, paused, then given its own.
+	wantKeep := in.KeepOriginal
+	if !plan.Enabled.ValueBool() {
+		other, err := r.client.EnabledMetricShapingRuleOnSource(ctx, in.SourceMetricName)
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to list metric shaping rules", err.Error())
+			return
+		}
+		if other != nil {
+			in.KeepOriginal = other.KeepOriginal
+		}
+	}
 	rule, err := r.client.CreateMetricShapingRule(ctx, in)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to create metric shaping rule", shapingWriteError(err))
@@ -447,12 +461,26 @@ func (r *MetricShapingRuleResource) Create(ctx context.Context, req resource.Cre
 	}
 	plan.ID = types.StringValue(rule.ID)
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeMetricShapingRule, rule.ID, &resp.Diagnostics)
-	// New rules are enabled; pause this one if the configuration says so.
+	// The follow-ups are warnings, as lockAfterCreate's: an error would
+	// taint the rule just created, and the next apply would replace it
+	// instead of retrying them in place. State records what the server has,
+	// so the next plan shows the difference.
 	if !plan.Enabled.ValueBool() && rule.Enabled {
 		if _, err := r.client.SetMetricShapingRuleEnabled(ctx, rule.ID, false); err != nil {
-			resp.Diagnostics.AddError("Failed to pause metric shaping rule",
-				fmt.Sprintf("Rule %s was created, but couldn't be paused: %s", rule.ID, shapingWriteError(err)))
+			resp.Diagnostics.AddWarning("Metric shaping rule created, but not paused",
+				fmt.Sprintf("Rule %s was created, but couldn't be paused: %s. The next apply pauses it.", rule.ID, shapingWriteError(err)))
 			plan.Enabled = types.BoolValue(true)
+			plan.KeepOriginal = types.BoolValue(rule.KeepOriginal)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+			return
+		}
+	}
+	if rule.KeepOriginal != wantKeep {
+		in.KeepOriginal = wantKeep
+		if _, err := r.client.UpdateMetricShapingRule(ctx, rule.ID, in); err != nil {
+			resp.Diagnostics.AddWarning("Metric shaping rule created, but keep_original not set",
+				fmt.Sprintf("Rule %s was created and paused, but keep_original couldn't be set: %s. The next apply sets it.", rule.ID, shapingWriteError(err)))
+			plan.KeepOriginal = types.BoolValue(rule.KeepOriginal)
 		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"regexp"
 	"sort"
@@ -228,8 +229,8 @@ func (r *RemapConfigResource) ValidateConfig(ctx context.Context, req resource.V
 		key := remapConditionSetKey(conds)
 		if first, dup := seen[key]; dup {
 			resp.Diagnostics.AddAttributeError(path.Root("rules").AtListIndex(i), "Duplicate rule conditions",
-				fmt.Sprintf("Rule %d has the same conditions as rule %d, so it could never match (the first matching rule "+
-					"wins). Change its conditions, or disable one of them.", i, first))
+				fmt.Sprintf("Rule %d has the same conditions as rule %d. Kloudfuse refuses two enabled remap rules with "+
+					"the same conditions: merge their args into one rule, change its conditions, or disable one of them.", i, first))
 			continue
 		}
 		seen[key] = i
@@ -322,9 +323,16 @@ func (m *RemapConfigResourceModel) input(ctx context.Context, diags *diag.Diagno
 	for _, rule := range rules {
 		var conds []remapConditionModel
 		diags.Append(rule.Conditions.ElementsAs(ctx, &conds, false)...)
+		// Normalized, so every spelling the validator accepts as no args
+		// ("", "null", whitespace) is sent as {}.
+		args, err := normalizeRemapArgs(rule.Args.ValueString())
+		if err != nil {
+			diags.AddError("Invalid remap args", err.Error())
+			return nil
+		}
 		in := client.RemapRuleInput{
 			Enabled:    rule.Enabled.IsNull() || rule.Enabled.ValueBool(),
-			Args:       json.RawMessage(rule.Args.ValueString()),
+			Args:       json.RawMessage(args),
 			Conditions: make([]client.RemapCondition, 0, len(conds)),
 		}
 		for _, c := range conds {
@@ -536,28 +544,34 @@ func remapArgsEquivalent(a, b string) bool {
 	if errA != nil || errB != nil {
 		return a == b
 	}
-	return reflect.DeepEqual(remapNumbersToFloat(va), remapNumbersToFloat(vb))
+	return reflect.DeepEqual(remapNumbersExact(va), remapNumbersExact(vb))
 }
 
-func remapNumbersToFloat(v any) any {
+// remapExactNumber is a JSON number in canonical exact form; its own type, so
+// it never equals the string with the same text.
+type remapExactNumber string
+
+func remapNumbersExact(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, e := range t {
-			out[k] = remapNumbersToFloat(e)
+			out[k] = remapNumbersExact(e)
 		}
 		return out
 	case []any:
 		out := make([]any, len(t))
 		for i, e := range t {
-			out[i] = remapNumbersToFloat(e)
+			out[i] = remapNumbersExact(e)
 		}
 		return out
 	case json.Number:
-		if f, err := t.Float64(); err == nil {
-			return f
+		// Exact, not float64: 9007199254740992 and 9007199254740993 differ,
+		// while 1 and 1.0 (or 1e0) are the same number.
+		if r, ok := new(big.Rat).SetString(t.String()); ok {
+			return remapExactNumber(r.RatString())
 		}
-		return t.String()
+		return remapExactNumber(t.String())
 	default:
 		return v
 	}

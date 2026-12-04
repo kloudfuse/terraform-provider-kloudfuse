@@ -671,3 +671,41 @@ resource "kloudfuse_rate_control_policy" "test" {
 		},
 	})
 }
+
+// A rule written elsewhere with two matchers on one label (env=prod and
+// env=staging) can't be held by labels, so it shows as a change to
+// evaluation_order, and the apply rewrites it from the configuration.
+func TestRateControlPolicy_DuplicateLabelMatcher(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := rcConfig(ums.URL(), `
+  stream_type    = "TRACES"
+  ingestion_rate = 1000
+  burst          = 0
+  default_class  = { rate = 500 }
+  custom_class   = [{ name = "a", rate = 100, label_rule = [{ labels = { env = "staging" } }] }]
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() {
+					ums.withConfig(func() {
+						ums.rateControl().rules["TRACES"] = []client.RateControlLabelRule{{ClassName: "a",
+							Labels: []client.RateControlLabelSel{{Key: "env", Value: "prod"}, {Key: "env", Value: "staging"}}}}
+					})
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rcAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: checkRC(ums, "TRACES", func(_ *client.RateControlPolicy, rules []client.RateControlLabelRule, _ bool) error {
+					if got := rcRuleSummary(rules); got != "a{env=staging}" {
+						return fmt.Errorf("rules = %s", got)
+					}
+					return nil
+				}),
+			},
+		},
+	})
+}

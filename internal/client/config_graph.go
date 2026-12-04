@@ -77,6 +77,11 @@ func (c *Client) ConfigGraphQL(ctx context.Context, query string, vars map[strin
 		err = c.DoReadPost(ctx, capabilitiesPath, body, &resp)
 	}
 	if err != nil {
+		// gqlgen answers some GraphQL errors with a non-2xx status (an
+		// unknown field is a 422): keep the GraphQL error, not the HTTP one.
+		if gerr := configGraphQLErrorFromBody(err); gerr != nil {
+			return gerr
+		}
 		return err
 	}
 	if len(resp.Errors) > 0 {
@@ -87,4 +92,26 @@ func (c *Client) ConfigGraphQL(ctx context.Context, query string, vars map[strin
 		return nil
 	}
 	return json.Unmarshal(raw, out)
+}
+
+// configGraphQLErrorFromBody returns the first GraphQL error in a non-2xx
+// response's body, or nil when err isn't one carrying a GraphQL envelope.
+func configGraphQLErrorFromBody(err error) *ConfigGraphQLError {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return nil
+	}
+	var env struct {
+		Errors []struct {
+			Message    string `json:"message"`
+			Extensions struct {
+				Code string `json:"code"`
+			} `json:"extensions"`
+		} `json:"errors"`
+	}
+	// A body that isn't a GraphQL envelope isn't one: the caller keeps the HTTP error.
+	if err := json.Unmarshal([]byte(apiErr.RawBody), &env); err == nil && len(env.Errors) > 0 {
+		return &ConfigGraphQLError{Message: env.Errors[0].Message, Code: env.Errors[0].Extensions.Code}
+	}
+	return nil
 }

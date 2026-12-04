@@ -97,6 +97,19 @@ func (c *Client) GetMetricShapingRule(ctx context.Context, destinationMetricName
 // FindMetricShapingRule finds a rule by id, paging through the list (there
 // is no lookup by id). A missing one is (nil, nil).
 func (c *Client) FindMetricShapingRule(ctx context.Context, id string) (*MetricShapingRule, error) {
+	return c.findMetricShapingRule(ctx, func(r *MetricShapingRule) bool { return r.ID == id })
+}
+
+// EnabledMetricShapingRuleOnSource returns an enabled rule on the source
+// metric, or nil. config-mgmt-service requires every enabled rule on one
+// source to agree on keepOriginal.
+func (c *Client) EnabledMetricShapingRuleOnSource(ctx context.Context, source string) (*MetricShapingRule, error) {
+	return c.findMetricShapingRule(ctx, func(r *MetricShapingRule) bool { return r.Enabled && r.SourceMetricName == source })
+}
+
+// findMetricShapingRule pages through the list for the first rule match
+// accepts. None is (nil, nil).
+func (c *Client) findMetricShapingRule(ctx context.Context, match func(*MetricShapingRule) bool) (*MetricShapingRule, error) {
 	q := `query($limit: Int, $offset: Int) { listMetricShapingRules(limit: $limit, offset: $offset) { items { ` + metricShapingRuleFields + ` } total } }`
 	for offset := 0; ; offset += metricShapingRulePageSize {
 		var page struct {
@@ -108,7 +121,7 @@ func (c *Client) FindMetricShapingRule(ctx context.Context, id string) (*MetricS
 			return nil, err
 		}
 		for i := range page.Items {
-			if page.Items[i].ID == id {
+			if match(&page.Items[i]) {
 				return &page.Items[i], nil
 			}
 		}

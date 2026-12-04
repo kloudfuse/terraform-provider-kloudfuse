@@ -606,3 +606,36 @@ resource "kloudfuse_ingest_key" "test" {
 		},
 	})
 }
+
+// A replacement creates a new token: one that would already be expired is
+// refused at plan, before the replacement destroys the working key.
+func TestIngestKey_ReplacementWithPastExpiry(t *testing.T) {
+	ums := newFakeUMS(t)
+	expires := time.Now().Add(30 * 24 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: ingestKeyConfig(ums.URL(), "display_name = \"otel\"\n token_expires_at = \""+expires+"\"")},
+			{
+				Config:      ingestKeyConfig(ums.URL(), "display_name = \"otel\"\n token_expires_at = \"2020-01-01T00:00:00Z\""),
+				ExpectError: regexp.MustCompile(`token_expires_at is in the past`),
+			},
+			{
+				// The key wasn't destroyed: the original configuration plans no change.
+				Config:   ingestKeyConfig(ums.URL(), "display_name = \"otel\"\n token_expires_at = \""+expires+"\""),
+				PlanOnly: true,
+			},
+			{
+				Config: ingestKeyConfig(ums.URL(), "display_name = \"otel\"\n token_expires_at = \""+expires+"\""),
+				Check: func(*terraform.State) error {
+					var n int
+					ums.withIngestKeys(func(f *fakeIngestKeys) { n = len(f.keys) })
+					if n != 1 {
+						return fmt.Errorf("%d keys, want the original one", n)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}

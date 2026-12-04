@@ -663,3 +663,35 @@ resource "kloudfuse_metric_shaping_rule" "test" {
 		},
 	})
 }
+
+// A paused rule whose keep_original differs from the source's enabled rule
+// is created with theirs (the server creates rules enabled), paused, then
+// given its own.
+func TestMetricShapingRule_CreatePausedWithOtherKeepOriginal(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() {
+		shapingState(ums).add(client.MetricShapingRule{DestinationMetricName: "other", SourceMetricName: "jobs_total",
+			SourceMetricType: "COUNTER", Aggregations: []string{"SUM"}, LabelOperation: "BY", Interval: "1m", Enabled: true, FolderID: "f1"})
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: shapingConfig(ums.URL(), `
+  destination_metric_name = "jobs"
+  source_metric_name      = "jobs_total"
+  source_metric_type      = "COUNTER"
+  aggregations            = ["SUM"]
+  label_operation         = "BY"
+  folder                  = "f1"
+  keep_original           = true
+  enabled                 = false
+`),
+			Check: checkShaping(ums, func(r *client.MetricShapingRule, _ map[string]any) error {
+				if r.Enabled || !r.KeepOriginal {
+					return fmt.Errorf("rule = %+v", r)
+				}
+				return nil
+			}),
+		}},
+	})
+}

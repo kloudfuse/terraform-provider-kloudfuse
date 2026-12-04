@@ -250,8 +250,13 @@ func (r *IngestKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		state = &IngestKeyResourceModel{}
 		resp.Diagnostics.Append(req.State.Get(ctx, state)...)
 	}
-	// The token is sent only on create (a replacement is planned as one).
-	if state == nil && ingestKnown(plan.TokenExpiresAt) {
+	// The token is sent only on create, and a replacement is one: check it
+	// before a replacement destroys the working key, not only on first
+	// create. (An imported key, without a Terraform-created token, isn't
+	// replaced, so its token arguments aren't sent.)
+	replacing := state != nil && !state.TokenID.IsNull() && !state.TokenID.IsUnknown() &&
+		(!state.TokenExpiresAt.Equal(plan.TokenExpiresAt) || !state.TokenName.Equal(plan.TokenName))
+	if (state == nil || replacing) && ingestKnown(plan.TokenExpiresAt) {
 		if t, err := time.Parse(time.RFC3339, plan.TokenExpiresAt.ValueString()); err == nil && !t.After(time.Now()) {
 			resp.Diagnostics.AddAttributeError(path.Root("token_expires_at"), "token_expires_at is in the past",
 				fmt.Sprintf("Kloudfuse refuses a token that has already expired (%s). Set a time in the future, or leave it unset.",

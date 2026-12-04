@@ -585,3 +585,36 @@ resource "kloudfuse_remap_config" "test" {
 		},
 	})
 }
+
+// Numbers compare exactly: two integers float64 can't tell apart differ,
+// while two spellings of one number don't.
+func TestRemapArgsEquivalent_ExactNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{`{"n":9007199254740992}`, `{"n":9007199254740993}`, false},
+		{`{"n":1}`, `{"n":1.0}`, true},
+		{`{"n":1}`, `{"n":1e0}`, true},
+		{`{"n":1}`, `{"n":"1"}`, false},
+		{`{"a":[1,2]}`, `{ "a" : [1, 2] }`, true},
+	} {
+		if got := remapArgsEquivalent(tc.a, tc.b); got != tc.want {
+			t.Errorf("remapArgsEquivalent(%s, %s) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+// args = "null" (accepted as no args) is sent as {}, which the server takes.
+func TestRemapConfig_NullArgsSentAsEmptyObject(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: remapConfig(ums.URL(), `{
+      args       = "null"
+      conditions = [{ matcher = "__kf_agent", op = "==", value = "fluent-bit" }]
+    }`),
+		}},
+	})
+}
