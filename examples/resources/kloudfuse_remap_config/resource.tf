@@ -1,5 +1,8 @@
 # Declare once per install. Creating it replaces the rules already there,
-# and destroying it clears them.
+# and destroying it clears them. Needs the remap config database
+# (Helm value global.logs.remap.configDb.enabled = true); without it the
+# ingester uses the chart's YAML rules and Kloudfuse reports this resource
+# as unavailable.
 resource "kloudfuse_remap_config" "this" {
   rules = [
     {

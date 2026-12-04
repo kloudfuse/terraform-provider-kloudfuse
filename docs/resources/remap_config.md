@@ -4,17 +4,23 @@ page_title: "kloudfuse_remap_config Resource - kloudfuse"
 subcategory: ""
 description: |-
   The remap config: the install's single, ordered list of rules the ingester uses to normalize raw agent payloads, as the Remap screen edits it. A rule says, for the agents its conditions select, which payload paths become the log message, source, timestamp and labels. There is one per install, so declare this resource once. It owns every rule: creating it replaces the rules already there (the plan can't show them; the apply warns how many it replaced), and destroying it clears the remap config, so the ingester falls back to its built-in defaults. Needs the logs stream.
+  Also needs the remap config database: the Helm value global.logs.remap.configDb.enabled set to true. Without it the ingester uses the remap rules in the chart's values, rules stored here would have no effect, and Kloudfuse reports this resource as unavailable.
 ---
 
 # kloudfuse_remap_config (Resource)
 
 The remap config: the install's single, ordered list of rules the ingester uses to normalize raw agent payloads, as the Remap screen edits it. A rule says, for the agents its conditions select, which payload paths become the log message, source, timestamp and labels. There is one per install, so declare this resource once. It owns every rule: creating it replaces the rules already there (the plan can't show them; the apply warns how many it replaced), and destroying it clears the remap config, so the ingester falls back to its built-in defaults. Needs the logs stream.
 
+Also needs the remap config database: the Helm value `global.logs.remap.configDb.enabled` set to `true`. Without it the ingester uses the remap rules in the chart's values, rules stored here would have no effect, and Kloudfuse reports this resource as unavailable.
+
 ## Example Usage
 
 ```terraform
 # Declare once per install. Creating it replaces the rules already there,
-# and destroying it clears them.
+# and destroying it clears them. Needs the remap config database
+# (Helm value global.logs.remap.configDb.enabled = true); without it the
+# ingester uses the chart's YAML rules and Kloudfuse reports this resource
+# as unavailable.
 resource "kloudfuse_remap_config" "this" {
   rules = [
     {

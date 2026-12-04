@@ -118,7 +118,10 @@ func (r *RemapConfigResource) Schema(ctx context.Context, req resource.SchemaReq
 			"select, which payload paths become the log message, source, timestamp and labels. There is one per " +
 			"install, so declare this resource once. It owns every rule: creating it replaces the rules already " +
 			"there (the plan can't show them; the apply warns how many it replaced), and destroying it clears the " +
-			"remap config, so the ingester falls back to its built-in defaults. Needs the logs stream.",
+			"remap config, so the ingester falls back to its built-in defaults. Needs the logs stream.\n\n" +
+			"Also needs the remap config database: the Helm value `global.logs.remap.configDb.enabled` set to " +
+			"`true`. Without it the ingester uses the remap rules in the chart's values, rules stored here would " +
+			"have no effect, and Kloudfuse reports this resource as unavailable.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Always `" + remapConfigID + "`, and the import ID.",
