@@ -45,9 +45,9 @@ resource "kloudfuse_favorite_facet" "status" {
 ### Required
 
 - `datatype` (String) The facet's data type, as the logs explorer reports it (for example `string`). Changing it replaces the favorite facet.
-- `display_name` (String) The name the facet is shown under, unique within its group. Changing it replaces the favorite facet.
+- `display_name` (String) The name the facet is shown under, unique within its group. Must not contain `/`. Changing it replaces the favorite facet.
 - `facet` (String) The facet, as the logs explorer names it, for example `@kube.pod_name`. Changing it replaces the favorite facet.
-- `group` (String) The side bar group the facet is shown in; a group exists while it has facets. `Recents` is refused: Kloudfuse fills that group itself with recently used facets, and prunes it. Changing it replaces the favorite facet.
+- `group` (String) The side bar group the facet is shown in; a group exists while it has facets. `Recents` is refused: Kloudfuse fills that group itself with recently used facets, and prunes it. Must not contain `/` or `::`. Changing it replaces the favorite facet.
 
 ### Optional
 

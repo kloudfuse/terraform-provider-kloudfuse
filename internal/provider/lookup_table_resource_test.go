@@ -345,10 +345,34 @@ func TestLookupTable_Validation(t *testing.T) {
 		{body("regions", csv, `["code"]`, `[{ name = "code", type = "STRING" }, { name = "code", type = "INT" }]`), `Duplicate column`},
 		{body("regions", csv, `["region"]`, okDims), `Unknown primary key column`},
 		{body("regions", csv, `[]`, okDims), `at least 1`},
+		{body("regions", csv, `["code"]`, okDims) + "\n  folder = \" f1\"", `Invalid folder`},
 	} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 			Steps:                    []resource.TestStep{{Config: lookupTableConfig(ums.URL(), tc.body), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)}},
+		})
+	}
+	// Columns known only at apply (from another resource) plan; the
+	// primary key is checked once they're known.
+	unknown := `
+resource "terraform_data" "cols" {
+  input = {
+    pks  = ["code"]
+    dims = [{ name = "code", type = "STRING" }]
+  }
+}
+`
+	for _, b := range []string{
+		body("regions", csv, `terraform_data.cols.output.pks`, okDims),
+		body("regions", csv, `["code"]`, `terraform_data.cols.output.dims`),
+	} {
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{{
+				Config:             lookupTableConfig(ums.URL(), b) + unknown,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			}},
 		})
 	}
 	ums.withLookupTables(func(s *fakeLookupTables) {

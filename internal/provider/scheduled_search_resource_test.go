@@ -273,6 +273,10 @@ func TestScheduledSearch_Validation(t *testing.T) {
 		{ok + "\n contact_point = { lookup_table = { table_name = \" \", mode = \"MERGE\" } }", `Missing contact_point.lookup_table.table_name`},
 		{ok + cp + "\n threshold = { operator = \"NE\", value = 1 }", `value must be one of`},
 		{`name = "s1"` + "\n query = \"*\"\n schedule = \"@daily\"\n time_range_offset = \"1h\"" + cp, `The argument "folder" is required`},
+		{base("s1", "* | count", " @daily", "1h") + cp, `starts or ends with whitespace`},
+		{base("s1", "* | count", "@daily ", "1h") + cp, `starts or ends with whitespace`},
+		{base("s1", "* | count", " 0 0 * * * *", "1h") + cp, `starts or ends with whitespace`},
+		{`name = "s1"` + "\n query = \"*\"\n schedule = \"@daily\"\n time_range_offset = \"1h\"\n folder = \" f1 \"" + cp, `Invalid folder`},
 	} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,

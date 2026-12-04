@@ -281,6 +281,7 @@ func TestScheduledView_Validation(t *testing.T) {
 		{`view_name = "v"` + "\n query = \" \"\n folder = \"\"", `Missing query`},
 		{`view_name = "v"` + "\n query = \"* | count\"\n folder = \"\"\n start_time = \"2026-11-01\"", `isn't an RFC 3339 time`},
 		{`view_name = "v"` + "\n query = \"* | count\"", `The argument "folder" is required`},
+		{`view_name = "v"` + "\n query = \"* | count\"\n folder = \"f1 \"", `Invalid folder`},
 	} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,

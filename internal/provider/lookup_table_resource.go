@@ -162,22 +162,38 @@ func (r *LookupTableResource) Schema(ctx context.Context, req resource.SchemaReq
 					"`kloudfuse_folder.logs.uid`. `\"\"` (the default) is the root folder. Changed in place. Needs " +
 					"folder mapping on the install: without it, Kloudfuse doesn't keep the folder, and only `\"\"` is " +
 					"stable.",
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:   true,
+				Computed:   true,
+				Default:    stringdefault.StaticString(""),
+				Validators: []validator.String{logsFolderUID{}},
 			},
 		},
 	}
 }
 
 func (r *LookupTableResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var cfg LookupTableResourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	// Lists, not slices: either may be unknown (from another resource)
+	// until apply, and is then checked at apply's validation.
+	var dimsList, pksList types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("dimensions"), &dimsList)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("primary_key_columns"), &pksList)...)
+	if resp.Diagnostics.HasError() || dimsList.IsNull() || dimsList.IsUnknown() || pksList.IsNull() || pksList.IsUnknown() {
+		return
+	}
+	for _, e := range dimsList.Elements() {
+		if e.IsUnknown() {
+			return
+		}
+	}
+	var dims []LookupTableDimension
+	var pks []types.String
+	resp.Diagnostics.Append(dimsList.ElementsAs(ctx, &dims, false)...)
+	resp.Diagnostics.Append(pksList.ElementsAs(ctx, &pks, false)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	names := map[string]bool{}
-	for i, d := range cfg.Dimensions {
+	for i, d := range dims {
 		if d.Name.IsUnknown() || d.Name.IsNull() {
 			return // can't check the primary key yet
 		}
@@ -188,7 +204,7 @@ func (r *LookupTableResource) ValidateConfig(ctx context.Context, req resource.V
 		}
 		names[n] = true
 	}
-	for i, pk := range cfg.PrimaryKeyColumns {
+	for i, pk := range pks {
 		if pk.IsUnknown() || pk.IsNull() {
 			continue
 		}

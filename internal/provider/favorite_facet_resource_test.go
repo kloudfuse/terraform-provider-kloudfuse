@@ -210,6 +210,8 @@ func TestFavoriteFacet_Validation(t *testing.T) {
 		{`display_name = ""` + "\n group = \"g\"\n facet = \"a\"\n datatype = \"string\"", `length must be at least 1`},
 		{`display_name = "x"` + "\n group = \"\"\n facet = \"a\"\n datatype = \"string\"", `length must be at least 1`},
 		{`display_name = "x"` + "\n group = \"g\"\n facet = \"a\"", `The argument "datatype" is required`},
+		{`display_name = "Pods/Prod"` + "\n group = \"g\"\n facet = \"a\"\n datatype = \"string\"", `must not contain "/"`},
+		{`display_name = "x"` + "\n group = \"Kube/Prod\"\n facet = \"a\"\n datatype = \"string\"", `must not contain "/"`},
 	} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
@@ -277,7 +279,7 @@ func TestFavoriteFacet_Import(t *testing.T) {
 
 func TestFavoriteFacet_ImportInvalidID(t *testing.T) {
 	ums := newFakeUMS(t)
-	for _, id := range []string{"Pod", "::Kubernetes", "Pod::"} {
+	for _, id := range []string{"Pod", "::Kubernetes", "Pod::", "Pods/Prod::Kubernetes", "Pod::Kube/Prod"} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 			Steps: []resource.TestStep{{

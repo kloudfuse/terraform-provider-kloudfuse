@@ -81,7 +81,8 @@ func (r *ScheduledViewResource) Schema(ctx context.Context, req resource.SchemaR
 			"folder": schema.StringAttribute{
 				MarkdownDescription: "Uid of the folder the view is filed in, for example `kloudfuse_folder.logs.uid`. " +
 					"`\"\"` is the root (General) folder, as in the UI. Changing it moves the view.",
-				Required: true,
+				Required:   true,
+				Validators: []validator.String{logsFolderUID{}},
 			},
 			"start_time": schema.StringAttribute{
 				MarkdownDescription: "Time the view starts processing logs from, in RFC 3339 (for example " +

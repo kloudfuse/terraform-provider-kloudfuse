@@ -200,7 +200,8 @@ func (r *ScheduledSearchResource) Schema(ctx context.Context, req resource.Schem
 			"folder": schema.StringAttribute{
 				MarkdownDescription: "Uid of the folder the scheduled search is filed in, for example " +
 					"`kloudfuse_folder.logs.uid`. `\"\"` is the root (General) folder, as in the UI.",
-				Required: true,
+				Required:   true,
+				Validators: []validator.String{logsFolderUID{}},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether the search runs on its schedule. `false` pauses it, as Pause in the UI " +
@@ -231,6 +232,27 @@ func (v scheduledNotBlank) ValidateString(_ context.Context, req validator.Strin
 	}
 }
 
+// logsFolderUID refuses a folder uid with leading or trailing whitespace:
+// logs-query-service trims it, so the stored uid wouldn't match the
+// configuration.
+type logsFolderUID struct{}
+
+func (logsFolderUID) Description(context.Context) string {
+	return "must not start or end with whitespace"
+}
+
+func (v logsFolderUID) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (logsFolderUID) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if s := req.ConfigValue.ValueString(); s != strings.TrimSpace(s) {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid folder",
+			fmt.Sprintf("%q starts or ends with whitespace, which Kloudfuse removes; use %q.", s, strings.TrimSpace(s)))
+	}
+}
+
 // scheduledSearchCron checks the schedule's shape: six fields (seconds
 // first), or a descriptor. logs-query-service parses it fully.
 type scheduledSearchCron struct{}
@@ -247,7 +269,14 @@ func (scheduledSearchCron) ValidateString(_ context.Context, req validator.Strin
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	s := strings.TrimSpace(req.ConfigValue.ValueString())
+	s := req.ConfigValue.ValueString()
+	// The cron parser only takes a descriptor at the very start, and
+	// fails one with trailing whitespace.
+	if s != strings.TrimSpace(s) {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid schedule",
+			fmt.Sprintf("%q starts or ends with whitespace; use %q.", s, strings.TrimSpace(s)))
+		return
+	}
 	if strings.HasPrefix(s, "@") {
 		return
 	}

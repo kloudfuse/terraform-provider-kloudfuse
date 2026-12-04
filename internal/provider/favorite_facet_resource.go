@@ -74,18 +74,18 @@ func (r *FavoriteFacetResource) Schema(ctx context.Context, req resource.SchemaR
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"display_name": schema.StringAttribute{
-				MarkdownDescription: "The name the facet is shown under, unique within its group. Changing it replaces " +
-					"the favorite facet.",
+				MarkdownDescription: "The name the facet is shown under, unique within its group. Must not contain `/`. " +
+					"Changing it replaces the favorite facet.",
 				Required:      true,
-				Validators:    []validator.String{notBlank},
+				Validators:    []validator.String{notBlank, noSlash()},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"group": schema.StringAttribute{
 				MarkdownDescription: "The side bar group the facet is shown in; a group exists while it has facets. " +
 					"`Recents` is refused: Kloudfuse fills that group itself with recently used facets, and prunes it. " +
-					"Changing it replaces the favorite facet.",
+					"Must not contain `/` or `::`. Changing it replaces the favorite facet.",
 				Required: true,
-				Validators: []validator.String{notBlank, stringvalidator.NoneOf(client.FavoriteFacetRecentsGroup),
+				Validators: []validator.String{notBlank, noSlash(), stringvalidator.NoneOf(client.FavoriteFacetRecentsGroup),
 					stringvalidator.RegexMatches(noFacetKeySepRE, "must not contain \"::\"")},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
@@ -276,9 +276,11 @@ func (r *FavoriteFacetResource) Delete(ctx context.Context, req resource.DeleteR
 // display name may contain "::", the group may not.
 func (r *FavoriteFacetResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	i := strings.LastIndex(req.ID, favoriteFacetKeySep)
-	if i <= 0 || i+len(favoriteFacetKeySep) == len(req.ID) {
+	// No "/": the id is the marker key, a path segment that UMS routes
+	// after decoding (bugzilla#1855).
+	if i <= 0 || i+len(favoriteFacetKeySep) == len(req.ID) || strings.Contains(req.ID, "/") {
 		resp.Diagnostics.AddError("Invalid import ID",
-			fmt.Sprintf("Expected \"<display_name>::<group>\", got %q.", req.ID))
+			fmt.Sprintf("Expected \"<display_name>::<group>\", with no \"/\" in either, got %q.", req.ID))
 		return
 	}
 	dn, group := req.ID[:i], req.ID[i+len(favoriteFacetKeySep):]
