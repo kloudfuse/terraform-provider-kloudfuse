@@ -133,6 +133,16 @@ resource "kloudfuse_alert" "test" {
 				),
 			},
 			importStep,
+			// The stored default written out, as terraform plan -generate-config-out
+			// does: accepted, and no change.
+			{
+				Config: cfg(`    kpi = "requests-per-second"`, `  anomaly {
+    algorithm   = "robust"
+    seasonality = "daily"
+  }`, `    reducer   = "last"
+    threshold = 10`),
+				PlanOnly: true,
+			},
 			{
 				// errors/s: written without extraData, as the editor does, with a plan-time warning.
 				Config: cfg(`    kpi = "errors-per-second"`, "", `    threshold = 1`),

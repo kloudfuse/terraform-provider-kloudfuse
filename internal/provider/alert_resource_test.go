@@ -333,6 +333,15 @@ func TestAlert_DetectionTypes(t *testing.T) {
     bound     = "2"
   }`, ` threshold = 20 `, "prophet(sum(rate(a[5m])) / sum(rate(b[5m])), 0, 2, 6)"),
 			importStep,
+			// reducer = "last" is the default that state holds for every alert, so
+			// `terraform plan -generate-config-out` writes it for anomaly alerts too.
+			step(`anomaly {
+    algorithm = "agile-robust"
+    bound     = "2"
+  }`, `
+    reducer   = "last"
+    threshold = 20 `, "prophet(sum(rate(a[5m])) / sum(rate(b[5m])), 0, 2, 6)"),
+			importStep,
 		},
 	})
 }
