@@ -1,0 +1,490 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+var (
+	_ resource.Resource                   = &IngestKeyResource{}
+	_ resource.ResourceWithConfigure      = &IngestKeyResource{}
+	_ resource.ResourceWithImportState    = &IngestKeyResource{}
+	_ resource.ResourceWithModifyPlan     = &IngestKeyResource{}
+	_ resource.ResourceWithValidateConfig = &IngestKeyResource{}
+)
+
+// config-mgmt-service's limits (internal/resolver/validation.go), which
+// firebird's auth key form (authKeyValidation.ts) repeats.
+const (
+	ingestKeyDisplayNameMax = 128
+	ingestKeyTokenNameMax   = 64
+	ingestKeyLabelsMax      = 64
+	ingestKeyLabelValueMax  = 1024
+	ingestKeyDefaultToken   = "terraform"
+)
+
+var (
+	// ingestKeyLabelNameRE is config-mgmt-service's labelNameRegex.
+	ingestKeyLabelNameRE = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	// ingestKeyIDRE is an auth key id: a UUID (the auth_key_labels id column).
+	ingestKeyIDRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+)
+
+// NewIngestKeyResource returns the kloudfuse_ingest_key resource.
+func NewIngestKeyResource() resource.Resource { return &IngestKeyResource{} }
+
+// IngestKeyResource manages an ingest key (config-mgmt-service's auth key
+// label) and the token it's created with.
+type IngestKeyResource struct {
+	client *client.Client
+}
+
+// IngestKeyResourceModel is the resource's state.
+type IngestKeyResourceModel struct {
+	ID             types.String `tfsdk:"id"`
+	DisplayName    types.String `tfsdk:"display_name"`
+	Labels         types.Map    `tfsdk:"labels"`
+	Enabled        types.Bool   `tfsdk:"enabled"`
+	TokenName      types.String `tfsdk:"token_name"`
+	TokenExpiresAt types.String `tfsdk:"token_expires_at"`
+	Token          types.String `tfsdk:"token"`
+	TokenID        types.String `tfsdk:"token_id"`
+	Managed        types.Bool   `tfsdk:"managed"`
+}
+
+func (r *IngestKeyResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_ingest_key"
+}
+
+func (r *IngestKeyResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
+	tokenReplace := []planmodifier.String{stringplanmodifier.RequiresReplaceIf(ingestKeyTokenRequiresReplace,
+		"Changing it replaces the key, unless Terraform didn't create the key's token.",
+		"Changing it replaces the key, unless Terraform didn't create the key's token.")}
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "An ingest key (Admin > Ingest Auth/API Keys): a key that authenticates data ingestion, whose " +
+			"labels are stamped onto every data point ingested with it. Terraform creates the key with one token and " +
+			"keeps the token's secret in state as `token` (sensitive: use an encrypted remote state backend), since " +
+			"Kloudfuse keeps only its hash and never returns it. The lock also blocks adding or deleting tokens in the " +
+			"UI (an admin can detach the key first), and tokens other than Terraform's aren't modelled. To rotate, " +
+			"replace the resource (`terraform apply -replace=...`): that deletes the key with all its tokens, so data " +
+			"sent with an old token is refused from then on. Keys " +
+			"defined in the operator's YAML configuration are read-only and can't be imported.",
+		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
+			"id": schema.StringAttribute{
+				MarkdownDescription: "The key's id (a UUID), and its import ID.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"display_name": schema.StringAttribute{
+				MarkdownDescription: "Name, unique among ingest keys (ignoring case). Kloudfuse saves it in lowercase, " +
+					"so write it in lowercase, without surrounding spaces; at most 128 characters. A name that a key in the " +
+					"YAML configuration also has takes precedence over it at ingestion, making the YAML key's labels " +
+					"ineffective (the plan warns).",
+				Required: true,
+			},
+			"labels": schema.MapAttribute{
+				MarkdownDescription: "Labels stamped onto every data point ingested with the key. Names are letters, digits " +
+					"and underscores, not starting with a digit or `__`; at most 64 labels, values at most 1024 characters.",
+				Optional:    true,
+				ElementType: types.StringType,
+			},
+			"enabled": schema.BoolAttribute{
+				MarkdownDescription: "Whether data may be ingested with the key. `false` refuses every token of the key " +
+					"at the ingester. Defaults to `true`. A new key is created enabled and then disabled.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(true),
+			},
+			"token_name": schema.StringAttribute{
+				MarkdownDescription: "Name of the token Terraform creates with the key. Defaults to `terraform`. At most 64 " +
+					"characters, without surrounding spaces. Changing it replaces the key (and its token); after an import " +
+					"it's only recorded, since Terraform didn't create the key's tokens.",
+				Optional:      true,
+				Computed:      true,
+				Default:       stringdefault.StaticString(ingestKeyDefaultToken),
+				PlanModifiers: tokenReplace,
+			},
+			"token_expires_at": schema.StringAttribute{
+				MarkdownDescription: "When the token expires (RFC 3339, for example `2027-06-30T00:00:00Z`), in the future " +
+					"when the key is created. Unset, the token doesn't expire. Terraform doesn't replace an expired token " +
+					"on its own. Changing it replaces the key (and its token), except after an import.",
+				Optional:      true,
+				PlanModifiers: tokenReplace,
+			},
+			"token": schema.StringAttribute{
+				MarkdownDescription: "The token's secret (`kf_` and 64 hex digits), generated by Kloudfuse when the key " +
+					"is created. Use it to send data with the key. Null after an import, since Kloudfuse never returns it, " +
+					"and cleared if the token is deleted outside Terraform.",
+				Computed:      true,
+				Sensitive:     true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"token_id": schema.StringAttribute{
+				MarkdownDescription: "Id of the token Terraform created with the key. Null after an import.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+		},
+	}
+}
+
+// ingestKeyTokenRequiresReplace replaces the key when the token Terraform
+// created with it changes. After an import (or once that token is gone)
+// there's no token of Terraform's to replace: the change is only recorded.
+func ingestKeyTokenRequiresReplace(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+	var tokenID types.String
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("token_id"), &tokenID)...)
+	resp.RequiresReplace = !tokenID.IsNull() && !tokenID.IsUnknown() && tokenID.ValueString() != ""
+}
+
+func (r *IngestKeyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m IngestKeyResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if ingestKnown(m.DisplayName) {
+		v := m.DisplayName.ValueString()
+		norm := strings.ToLower(strings.TrimSpace(v))
+		switch {
+		case norm == "":
+			resp.Diagnostics.AddAttributeError(path.Root("display_name"), "Missing display_name", "An ingest key needs a display name.")
+		case len(norm) > ingestKeyDisplayNameMax:
+			resp.Diagnostics.AddAttributeError(path.Root("display_name"), "display_name too long",
+				fmt.Sprintf("At most %d characters (bytes), got %d.", ingestKeyDisplayNameMax, len(norm)))
+		case ingestHasControl(norm):
+			resp.Diagnostics.AddAttributeError(path.Root("display_name"), "Invalid display_name", "Control characters aren't allowed.")
+		case norm != v:
+			resp.Diagnostics.AddAttributeError(path.Root("display_name"), "display_name isn't lowercase",
+				fmt.Sprintf("Kloudfuse saves display names in lowercase, without surrounding spaces, so %q would be saved as %q "+
+					"and show as a change on every plan. Write %q.", v, norm, norm))
+		}
+	}
+	if ingestKnown(m.TokenName) {
+		v := m.TokenName.ValueString()
+		switch {
+		case strings.TrimSpace(v) == "":
+			resp.Diagnostics.AddAttributeError(path.Root("token_name"), "Missing token_name", "The token needs a name.")
+		case strings.TrimSpace(v) != v:
+			resp.Diagnostics.AddAttributeError(path.Root("token_name"), "Invalid token_name",
+				"Kloudfuse trims token names: remove the surrounding spaces.")
+		case len(v) > ingestKeyTokenNameMax:
+			resp.Diagnostics.AddAttributeError(path.Root("token_name"), "token_name too long",
+				fmt.Sprintf("At most %d characters (bytes), got %d.", ingestKeyTokenNameMax, len(v)))
+		case ingestHasControl(v):
+			resp.Diagnostics.AddAttributeError(path.Root("token_name"), "Invalid token_name", "Control characters aren't allowed.")
+		}
+	}
+	if ingestKnown(m.TokenExpiresAt) {
+		if _, err := time.Parse(time.RFC3339, m.TokenExpiresAt.ValueString()); err != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("token_expires_at"), "Invalid token_expires_at",
+				fmt.Sprintf("%q isn't an RFC 3339 time, such as 2027-06-30T00:00:00Z.", m.TokenExpiresAt.ValueString()))
+		}
+	}
+	if !m.Labels.IsNull() && !m.Labels.IsUnknown() {
+		if n := len(m.Labels.Elements()); n > ingestKeyLabelsMax {
+			resp.Diagnostics.AddAttributeError(path.Root("labels"), "Too many labels",
+				fmt.Sprintf("At most %d labels, got %d.", ingestKeyLabelsMax, n))
+		}
+		for k, v := range m.Labels.Elements() {
+			p := path.Root("labels").AtMapKey(k)
+			switch {
+			case !ingestKeyLabelNameRE.MatchString(k):
+				resp.Diagnostics.AddAttributeError(p, "Invalid label name",
+					fmt.Sprintf("%q: label names are letters, digits and underscores, not starting with a digit.", k))
+			case strings.HasPrefix(k, "__"):
+				resp.Diagnostics.AddAttributeError(p, "Reserved label name", fmt.Sprintf("%q: names starting with __ are reserved.", k))
+			}
+			if s, ok := v.(types.String); ok && ingestKnown(s) && len(s.ValueString()) > ingestKeyLabelValueMax {
+				resp.Diagnostics.AddAttributeError(p, "Label value too long",
+					fmt.Sprintf("At most %d characters (bytes), got %d.", ingestKeyLabelValueMax, len(s.ValueString())))
+			}
+		}
+	}
+}
+
+func ingestKnown(v types.String) bool { return !v.IsNull() && !v.IsUnknown() }
+
+func ingestHasControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *IngestKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requireAvailable(ctx, r.client, "kloudfuse_ingest_key", kindResource, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var plan IngestKeyResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var state *IngestKeyResourceModel
+	if !req.State.Raw.IsNull() {
+		state = &IngestKeyResourceModel{}
+		resp.Diagnostics.Append(req.State.Get(ctx, state)...)
+	}
+	// The token is sent only on create (a replacement is planned as one).
+	if state == nil && ingestKnown(plan.TokenExpiresAt) {
+		if t, err := time.Parse(time.RFC3339, plan.TokenExpiresAt.ValueString()); err == nil && !t.After(time.Now()) {
+			resp.Diagnostics.AddAttributeError(path.Root("token_expires_at"), "token_expires_at is in the past",
+				fmt.Sprintf("Kloudfuse refuses a token that has already expired (%s). Set a time in the future, or leave it unset.",
+					plan.TokenExpiresAt.ValueString()))
+		}
+	}
+	if r.client != nil && ingestKnown(plan.DisplayName) && (state == nil || !state.DisplayName.Equal(plan.DisplayName)) {
+		r.warnShadowsYAML(ctx, plan.DisplayName.ValueString(), &resp.Diagnostics)
+	}
+}
+
+// warnShadowsYAML warns, as the UI does, when a YAML-configured key has the
+// same display name: the user key takes precedence at ingestion.
+func (r *IngestKeyResource) warnShadowsYAML(ctx context.Context, name string, diags *diag.Diagnostics) {
+	names, err := r.client.ListYAMLIngestKeyNames(ctx)
+	if err != nil {
+		return // only a warning: the write reports real problems
+	}
+	for _, n := range names {
+		if strings.EqualFold(strings.TrimSpace(n), strings.TrimSpace(name)) {
+			diags.AddAttributeWarning(path.Root("display_name"), "An ingest key in the YAML configuration has this name",
+				fmt.Sprintf("The YAML-configured ingest key %q has the same display name. This key takes precedence at ingestion "+
+					"while it's enabled, and the YAML key's labels stop being applied.", n))
+			return
+		}
+	}
+}
+
+func (r *IngestKeyResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	c, ok := req.ProviderData.(*client.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected provider data",
+			fmt.Sprintf("Expected *client.Client, got %T. Please report this issue.", req.ProviderData))
+		return
+	}
+	r.client = c
+}
+
+// ingestKeyLabels is the labels map as config-mgmt-service's entry list,
+// sorted by name.
+func ingestKeyLabels(ctx context.Context, m types.Map) []client.IngestKeyLabel {
+	out := []client.IngestKeyLabel{}
+	for k, v := range stringMap(ctx, m) {
+		out = append(out, client.IngestKeyLabel{Name: k, Value: v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// applyIngestKey copies a read key into m. An empty label list keeps m's form
+// (null or empty).
+func applyIngestKey(m *IngestKeyResourceModel, k *client.IngestKey) {
+	m.ID = types.StringValue(k.ID)
+	m.DisplayName = types.StringValue(k.DisplayName)
+	m.Enabled = types.BoolValue(k.Enabled)
+	labels := make(map[string]any, len(k.Labels))
+	for _, l := range k.Labels {
+		labels[l.Name] = l.Value
+	}
+	m.Labels = stringMapValue(m.Labels, labels, "")
+}
+
+func (r *IngestKeyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan IngestKeyResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	secret, err := r.client.GenerateIngestKeyToken(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to generate the ingest key's token", err.Error())
+		return
+	}
+	in := client.CreateIngestKeyInput{
+		DisplayName: plan.DisplayName.ValueString(),
+		TokenName:   plan.TokenName.ValueString(),
+		Token:       secret,
+		Labels:      ingestKeyLabels(ctx, plan.Labels),
+	}
+	if ingestKnown(plan.TokenExpiresAt) {
+		v := plan.TokenExpiresAt.ValueString()
+		in.ExpiresAt = &v
+	}
+	k, err := r.client.CreateIngestKey(ctx, in)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to create ingest key", err.Error())
+		return
+	}
+	wantEnabled := plan.Enabled.ValueBool()
+
+	// The secret can't be read back: save it before anything else can fail.
+	plan.Token = types.StringValue(secret)
+	plan.TokenID = types.StringNull()
+	for _, t := range k.Tokens {
+		if t.Name == in.TokenName {
+			plan.TokenID = types.StringValue(t.ID)
+		}
+	}
+	plan.Managed = types.BoolValue(false)
+	applyIngestKey(&plan, k)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// createAuthKeyLabel always makes an enabled key.
+	if !wantEnabled {
+		k, err = r.client.UpdateIngestKey(ctx, k.ID, client.UpdateIngestKeyInput{
+			DisplayName: k.DisplayName, Labels: in.Labels, Enabled: false,
+		})
+		if err == nil && k == nil {
+			err = fmt.Errorf("ingest key %s was deleted", plan.ID.ValueString())
+		}
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to disable the new ingest key",
+				fmt.Sprintf("Ingest key %s was created enabled, but couldn't be disabled, so data can be ingested with its "+
+					"token: %s", plan.ID.ValueString(), err))
+			return
+		}
+		applyIngestKey(&plan, k)
+	}
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeIngestKey, plan.ID.ValueString(), &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *IngestKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state IngestKeyResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	id := state.ID.ValueString()
+	k, err := r.client.GetIngestKey(ctx, id)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read ingest key", err.Error())
+		return
+	}
+	if k == nil || k.ID == "" {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if k.Source == client.IngestKeySourceYAML {
+		resp.Diagnostics.AddError("Ingest key is defined in YAML", yamlIngestKeyDetail(k.ID, k.DisplayName))
+		return
+	}
+	applyIngestKey(&state, k)
+	// The token Terraform created is gone (deleted in the UI after a detach):
+	// its secret no longer works.
+	if ingestKnown(state.TokenID) {
+		found := false
+		for _, t := range k.Tokens {
+			found = found || t.ID == state.TokenID.ValueString()
+		}
+		if !found {
+			resp.Diagnostics.AddWarning("Ingest key token deleted outside Terraform",
+				fmt.Sprintf("Token %q of ingest key %q was deleted outside Terraform, so the token in state no longer works and "+
+					"has been cleared. To get a new token from Terraform, replace the key: terraform apply -replace=<address>",
+					state.TokenName.ValueString(), k.DisplayName))
+			state.Token = types.StringNull()
+			state.TokenID = types.StringNull()
+		}
+	}
+	state.Managed = readLocked(ctx, r.client, client.ManagedTypeIngestKey, k.ID, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func yamlIngestKeyDetail(id, name string) string {
+	return fmt.Sprintf("Ingest key %q (%s) is defined in the operator's YAML configuration, which makes it read-only: "+
+		"Terraform can't manage it. Change it in the YAML configuration instead. To manage a key with Terraform, create a "+
+		"new kloudfuse_ingest_key (a key with the same display name takes precedence over the YAML one).", name, id)
+}
+
+func (r *IngestKeyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state IngestKeyResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	id := state.ID.ValueString()
+	// Never the token: updateAuthKeyLabel has none, and token changes either
+	// replace the key or (after an import) are only recorded.
+	k, err := r.client.UpdateIngestKey(ctx, id, client.UpdateIngestKeyInput{
+		DisplayName: plan.DisplayName.ValueString(),
+		Labels:      ingestKeyLabels(ctx, plan.Labels),
+		Enabled:     plan.Enabled.ValueBool(),
+	})
+	if err == nil && k == nil {
+		err = fmt.Errorf("ingest key %s no longer exists; it was deleted outside Terraform", id)
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to update ingest key", err.Error())
+		return
+	}
+	applyIngestKey(&plan, k)
+	plan.Token, plan.TokenID = state.Token, state.TokenID
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeIngestKey, id, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *IngestKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state IngestKeyResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	id := state.ID.ValueString()
+	if err := r.client.DeleteIngestKey(ctx, id); err != nil {
+		resp.Diagnostics.AddError("Failed to delete ingest key", err.Error())
+		return
+	}
+	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeIngestKey, id); err != nil {
+		resp.Diagnostics.AddWarning("Failed to remove the ingest key's Managed by Terraform marker",
+			fmt.Sprintf("Ingest key %s was deleted, but its marker in user-mgmt-service wasn't removed: %s", id, err))
+	}
+}
+
+// ImportState takes the key's id. The token's secret can't be read back, so
+// token and token_id stay null.
+func (r *IngestKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if strings.HasPrefix(req.ID, client.IngestKeyYAMLIDPrefix) {
+		resp.Diagnostics.AddError("Ingest key is defined in YAML", yamlIngestKeyDetail(req.ID, strings.TrimPrefix(req.ID, client.IngestKeyYAMLIDPrefix)))
+		return
+	}
+	if !ingestKeyIDRE.MatchString(req.ID) {
+		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("Expected an ingest key id (a UUID), got %q.", req.ID))
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("token"), types.StringNull())...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("token_id"), types.StringNull())...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("labels"), types.MapNull(types.StringType))...)
+}

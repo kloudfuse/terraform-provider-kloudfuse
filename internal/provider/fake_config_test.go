@@ -35,7 +35,7 @@ func registerConfigOp(field string, op configOp) {
 
 // configLocked is config-mgmt-service's lock: a marked object written
 // without the managed-by header is refused, as checkManaged does.
-func (f *fakeUMS) configLocked(typ, name string, terraform bool) *configErr {
+func (f *fakeUMS) configLocked(typ, name string, terraform bool) *configErr { //nolint:unparam // each resource's fake passes its own type
 	if f.markers[typ+"/"+name] && !terraform {
 		return &configErr{msg: "Managed by Terraform. Change it in Terraform, or ask an admin to detach it.", code: client.ConfigGraphQLCodeManagedByTerraform}
 	}
