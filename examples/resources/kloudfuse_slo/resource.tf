@@ -4,7 +4,7 @@ data "kloudfuse_apm_service" "checkout" {
 
 # 99.9% of checkout requests succeed, over 30 days.
 resource "kloudfuse_slo" "checkout_availability" {
-  name           = "Checkout availability"
+  name           = "checkout_availability"
   type           = "Availability"
   service        = data.kloudfuse_apm_service.checkout
   objective      = 99.9
@@ -15,7 +15,7 @@ resource "kloudfuse_slo" "checkout_availability" {
 
 # 99% of checkout POSTs complete within 250 ms.
 resource "kloudfuse_slo" "checkout_latency" {
-  name              = "Checkout latency"
+  name              = "checkout_latency"
   type              = "Latency"
   service           = data.kloudfuse_apm_service.checkout
   matchers          = "span_name=\"POST /api/checkout\""
@@ -26,10 +26,10 @@ resource "kloudfuse_slo" "checkout_latency" {
 
 # A custom SLO from two PromQL queries.
 resource "kloudfuse_slo" "ingest_success" {
-  name               = "Ingest success"
+  name               = "ingest_success"
   type               = "Custom"
-  good_events_query  = "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{ .slo_window }}]))"
-  total_events_query = "sum(rate(kf_ingester_requests_total[{{ .slo_window }}]))"
+  good_events_query  = "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{.time_window}}]))"
+  total_events_query = "sum(rate(kf_ingester_requests_total[{{.time_window}}]))"
   objective          = 99.95
   labels             = { team = "sre" }
 }

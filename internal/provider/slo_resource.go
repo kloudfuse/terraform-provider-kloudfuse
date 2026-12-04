@@ -53,6 +53,10 @@ var (
 	// sloAnnotationKeyRE is an annotation key as firebird saves it (sanitizeAnnotationKey).
 	sloAnnotationKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	sloNonBlankRE      = regexp.MustCompile(`\S`)
+	// sloNameRE is the SLO editor's name rule (validateName).
+	sloNameRE = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	// sloTemplateRE finds Go-template placeholders in an SLI query.
+	sloTemplateRE = regexp.MustCompile(`\{\{.*?\}\}`)
 	// sloReservedLabels are stamped by trace-query-service on every alert
 	// rule an SLO generates (firebird's SLO_RESERVED_LABEL_KEYS).
 	sloReservedLabels = map[string]bool{"category": true, "slo_id": true, "slo_name": true, "slo_service": true, "slo_window": true}
@@ -107,9 +111,9 @@ func (r *SLOResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Name. Changing it replaces the SLO.",
+				MarkdownDescription: "Name: letters, digits and underscores, as the SLO editor requires. Changing it replaces the SLO.",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.RegexMatches(sloNonBlankRE, "must not be blank")},
+				Validators:          []validator.String{stringvalidator.RegexMatches(sloNameRE, "must be letters, digits and underscores only, as in the SLO editor")},
 				PlanModifiers:       replace,
 			},
 			"type": schema.StringAttribute{
@@ -139,12 +143,12 @@ func (r *SLOResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 				Validators:          []validator.Float64{float64validator.AtLeast(0)},
 			},
 			"good_events_query": schema.StringAttribute{
-				MarkdownDescription: "For `Custom`: the PromQL query for good events. Write the lookback as " +
-					"`{{ .slo_window }}`, which Kloudfuse replaces for each window it evaluates.",
+				MarkdownDescription: "For `Custom`: the PromQL query for good events. Write each range as " +
+					"`[{{.time_window}}]`, exactly, which Kloudfuse replaces with the window it evaluates (as the SLO editor does with a range you type).",
 				Optional: true,
 			},
 			"total_events_query": schema.StringAttribute{
-				MarkdownDescription: "For `Custom`: the PromQL query for total events, with the lookback as `{{ .slo_window }}`.",
+				MarkdownDescription: "For `Custom`: the PromQL query for total events, with each range as `[{{.time_window}}]`.",
 				Optional:            true,
 			},
 			"objective": schema.Float64Attribute{
@@ -283,6 +287,12 @@ func (r *SLOResource) ValidateConfig(ctx context.Context, req resource.ValidateC
 		refuse("service", m.Service, "Custom SLOs are defined by their SLI queries, not an APM service.")
 		refuse("matchers", m.Matchers, "matchers filter an APM service's spans; Custom SLOs have none.")
 		refuse("latency_threshold", m.LatencyThreshold, "latency_threshold is for Latency SLOs.")
+		for p, v := range map[string]types.String{"good_events_query": m.GoodEventsQuery, "total_events_query": m.TotalEventsQuery} {
+			if bad := sloUnknownPlaceholder(v); bad != "" {
+				resp.Diagnostics.AddAttributeError(path.Root(p), "Unknown placeholder",
+					fmt.Sprintf("%s: Kloudfuse fills only {{.time_window}}, written exactly so, and would leave this in the query.", bad))
+			}
+		}
 	}
 	if !m.Labels.IsNull() && !m.Labels.IsUnknown() {
 		for k := range m.Labels.Elements() {
@@ -570,4 +580,19 @@ func (r *SLOResource) ImportState(ctx context.Context, req resource.ImportStateR
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("contact_points"), types.SetValueMust(types.StringType, []attr.Value{}))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("time_window"), types.Int64Value(7))...)
+}
+
+// sloUnknownPlaceholder returns the first placeholder in q other than
+// {{.time_window}}, which trace-query-service replaces literally (so a
+// spaced or different one stays in the query and breaks it), or "".
+func sloUnknownPlaceholder(q types.String) string {
+	if q.IsNull() || q.IsUnknown() {
+		return ""
+	}
+	for _, m := range sloTemplateRE.FindAllString(q.ValueString(), -1) {
+		if m != "{{.time_window}}" {
+			return m
+		}
+	}
+	return ""
 }

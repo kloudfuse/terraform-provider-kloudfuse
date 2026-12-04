@@ -53,7 +53,7 @@ func checkSLO(ums *fakeUMS, fn func(slo *client.SLO, last map[string]any) error)
 }
 
 const sloAvailability = `
-  name           = "Checkout availability"
+  name           = "checkout_availability"
   type           = "Availability"
   service        = { name = "checkout", labels = { namespace = "prod" }, hash = "h-checkout" }
   objective      = 99.9
@@ -128,7 +128,7 @@ func TestSLO_Lifecycle(t *testing.T) {
 			{
 				// In place: objective, labels, contact points.
 				Config: sloConfig(ums.URL(), `
-  name           = "Checkout availability"
+  name           = "checkout_availability"
   type           = "Availability"
   service        = { name = "checkout", labels = { namespace = "prod" }, hash = "h-checkout" }
   objective      = 99.5
@@ -147,7 +147,7 @@ func TestSLO_Lifecycle(t *testing.T) {
 				// Changed in the UI: the plan shows it.
 				PreConfig: func() { ums.withSLO(func(f *fakeSLO) { f.slos["slo-1"].Objective = 95 }) },
 				Config: sloConfig(ums.URL(), `
-  name           = "Checkout availability"
+  name           = "checkout_availability"
   type           = "Availability"
   service        = { name = "checkout", labels = { namespace = "prod" }, hash = "h-checkout" }
   objective      = 99.5
@@ -161,7 +161,7 @@ func TestSLO_Lifecycle(t *testing.T) {
 			{
 				// A new name replaces the SLO.
 				Config: sloConfig(ums.URL(), `
-  name      = "Checkout availability v2"
+  name      = "checkout_availability_v2"
   type      = "Availability"
   service   = { name = "checkout", labels = {}, hash = "h-checkout" }
   objective = 99.5
@@ -183,7 +183,7 @@ func TestSLO_LatencyAndCustom(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: sloConfig(ums.URL(), `
-  name              = "Checkout latency"
+  name              = "checkout_latency"
   type              = "Latency"
   service           = { name = "checkout", labels = {}, hash = "h-checkout" }
   matchers          = "span_name=\"POST /checkout\""
@@ -200,24 +200,24 @@ func TestSLO_LatencyAndCustom(t *testing.T) {
 			},
 			{
 				Config: sloConfig(ums.URL(), `
-  name               = "Ingest success"
+  name               = "ingest_success"
   type               = "Custom"
-  good_events_query  = "sum(rate(kf_ingest_ok[{{ .slo_window }}]))"
-  total_events_query = "sum(rate(kf_ingest_total[{{ .slo_window }}]))"
+  good_events_query  = "sum(rate(kf_ingest_ok[{{.time_window}}]))"
+  total_events_query = "sum(rate(kf_ingest_total[{{.time_window}}]))"
   objective          = 99.95
 `),
 				Check: checkSLO(ums, func(slo *client.SLO, last map[string]any) error {
-					if _, has := last["service"]; has || last["goodEventsSLIQuery"] != "sum(rate(kf_ingest_ok[{{ .slo_window }}]))" {
+					if _, has := last["service"]; has || last["goodEventsSLIQuery"] != "sum(rate(kf_ingest_ok[{{.time_window}}]))" {
 						return fmt.Errorf("sloParams = %v", last)
 					}
 					return nil
 				}),
 			},
 			{Config: sloConfig(ums.URL(), `
-  name               = "Ingest success"
+  name               = "ingest_success"
   type               = "Custom"
-  good_events_query  = "sum(rate(kf_ingest_ok[{{ .slo_window }}]))"
-  total_events_query = "sum(rate(kf_ingest_total[{{ .slo_window }}]))"
+  good_events_query  = "sum(rate(kf_ingest_ok[{{.time_window}}]))"
+  total_events_query = "sum(rate(kf_ingest_total[{{.time_window}}]))"
   objective          = 99.95
 `), PlanOnly: true},
 		},
@@ -242,6 +242,9 @@ func TestSLO_Validation(t *testing.T) {
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n annotations = { Kloudfuse_Source = \"a\" }", `Reserved annotation key`},
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n time_window = 14", `value must be one of`},
 		{"name = \"x\"\n type = \"Metrics\"\n objective = 99", `value must be one of`},
+		{"name = \"Checkout latency\"\n type = \"Availability\"\n " + svc + "\n objective = 99", `letters, digits and underscores`},
+		{"name = \"x\"\n type = \"Custom\"\n good_events_query = \"sum(rate(m[{{ .time_window }}]))\"\n total_events_query = \"sum(rate(m[{{.time_window}}]))\"\n objective = 99", `{{ .time_window }}: Kloudfuse fills only`},
+		{"name = \"x\"\n type = \"Custom\"\n good_events_query = \"sum(rate(m[{{.time_window}}]))\"\n total_events_query = \"sum(rate(m[{{.slo_window}}]))\"\n objective = 99", `Unknown placeholder`},
 	} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
@@ -357,10 +360,10 @@ resource "kloudfuse_folder" "a" {
 }
 
 resource "kloudfuse_slo" "test" {
-  name               = "tf-acc slo ` + suffix + `"
+  name               = "tf_acc_slo_` + suffix + `"
   type               = "Custom"
-  good_events_query  = "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{ .slo_window }}]))"
-  total_events_query = "sum(rate(kf_ingester_requests_total[{{ .slo_window }}]))"
+  good_events_query  = "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{.time_window}}]))"
+  total_events_query = "sum(rate(kf_ingester_requests_total[{{.time_window}}]))"
   objective          = ` + objective + `
   folder             = kloudfuse_folder.a.uid
   labels             = { team = "tf-acc" }
@@ -378,9 +381,9 @@ resource "kloudfuse_slo" "test" {
 		return resp
 	}
 	rawEdit := func(objective string) string {
-		return rawGraphQL(`mutation { editSLO(sloId: "` + id + `", sloParams: {name: "tf-acc slo ` + suffix + `", objective: ` + objective +
-			`, contactPoints: [], type: Custom, goodEventsSLIQuery: "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{ .slo_window }}]))", ` +
-			`totalEventsSLIQuery: "sum(rate(kf_ingester_requests_total[{{ .slo_window }}]))"}) { id objective } }`)
+		return rawGraphQL(`mutation { editSLO(sloId: "` + id + `", sloParams: {name: "tf_acc_slo_` + suffix + `", objective: ` + objective +
+			`, contactPoints: [], type: Custom, goodEventsSLIQuery: "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{.time_window}}]))", ` +
+			`totalEventsSLIQuery: "sum(rate(kf_ingester_requests_total[{{.time_window}}]))"}) { id objective } }`)
 	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
