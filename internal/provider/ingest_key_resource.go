@@ -263,6 +263,17 @@ func (r *IngestKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 					plan.TokenExpiresAt.ValueString()))
 		}
 	}
+	// A forced replacement (terraform apply -replace) leaves the token
+	// arguments as they are, so the plan can't tell it from any other: warn
+	// whenever the Terraform-created token has expired, before anyone runs it.
+	if state != nil && !replacing && !state.TokenID.IsNull() && ingestKnown(plan.TokenExpiresAt) {
+		if t, err := time.Parse(time.RFC3339, plan.TokenExpiresAt.ValueString()); err == nil && !t.After(time.Now()) {
+			resp.Diagnostics.AddAttributeWarning(path.Root("token_expires_at"), "The ingest key's token has expired",
+				fmt.Sprintf("token_expires_at (%s) has passed. Replacing the key (terraform apply -replace) would destroy it and then "+
+					"fail to create a token that has already expired. Set a future token_expires_at instead: that replaces the key "+
+					"with a new token.", plan.TokenExpiresAt.ValueString()))
+		}
+	}
 	if r.client != nil && ingestKnown(plan.DisplayName) && (state == nil || !state.DisplayName.Equal(plan.DisplayName)) {
 		r.warnShadowsYAML(ctx, plan.DisplayName.ValueString(), &resp.Diagnostics)
 	}

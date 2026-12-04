@@ -567,11 +567,9 @@ func remapNumbersExact(v any) any {
 		return out
 	case json.Number:
 		// Exact, not float64: 9007199254740992 and 9007199254740993 differ,
-		// while 1 and 1.0 (or 1e0) are the same number.
-		if r, ok := new(big.Rat).SetString(t.String()); ok {
-			return remapExactNumber(r.RatString())
-		}
-		return remapExactNumber(t.String())
+		// while 1 and 1.0 (or 1e0) are the same number. Canonical digits and
+		// exponent, never expanded: 1e1000000 stays short.
+		return remapExactNumber(canonicalJSONNumber(t.String()))
 	default:
 		return v
 	}
@@ -639,3 +637,31 @@ func (v RemapArgsValue) StringSemanticEquals(_ context.Context, newValuable base
 func NewRemapArgsValue(s string) RemapArgsValue {
 	return RemapArgsValue{StringValue: basetypes.NewStringValue(s)}
 }
+
+// canonicalJSONNumber writes a JSON number as sign, significant digits and
+// exponent ("-123e-2" for -1.230), so equal numbers have equal forms without
+// expanding the exponent. Text that isn't a JSON number is returned as is.
+func canonicalJSONNumber(s string) string {
+	m := jsonNumberRE.FindStringSubmatch(s)
+	if m == nil {
+		return s
+	}
+	sign, intPart, frac, expText := m[1], m[2], m[3], m[4]
+	exp := new(big.Int)
+	if expText != "" {
+		if _, ok := exp.SetString(expText, 10); !ok {
+			return s
+		}
+	}
+	digits := intPart + frac
+	exp.Sub(exp, big.NewInt(int64(len(frac))))
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return "0"
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	exp.Add(exp, big.NewInt(int64(len(digits)-len(trimmed))))
+	return sign + trimmed + "e" + exp.String()
+}
+
+var jsonNumberRE = regexp.MustCompile(`^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$`)

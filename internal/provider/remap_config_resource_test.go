@@ -598,6 +598,10 @@ func TestRemapArgsEquivalent_ExactNumbers(t *testing.T) {
 		{`{"n":1}`, `{"n":1e0}`, true},
 		{`{"n":1}`, `{"n":"1"}`, false},
 		{`{"a":[1,2]}`, `{ "a" : [1, 2] }`, true},
+		{`{"n":1e1000000}`, `{"n":10e999999}`, true},
+		{`{"n":1e1000000}`, `{"n":1e1000001}`, false},
+		{`{"n":-0.0}`, `{"n":0}`, true},
+		{`{"n":120}`, `{"n":1.2e2}`, true},
 	} {
 		if got := remapArgsEquivalent(tc.a, tc.b); got != tc.want {
 			t.Errorf("remapArgsEquivalent(%s, %s) = %v, want %v", tc.a, tc.b, got, tc.want)
@@ -617,4 +621,10 @@ func TestRemapConfig_NullArgsSentAsEmptyObject(t *testing.T) {
     }`),
 		}},
 	})
+}
+
+func TestCanonicalJSONNumber_Bounded(t *testing.T) {
+	if got := canonicalJSONNumber("1e1000000"); got != "1e1000000" {
+		t.Fatalf("canonicalJSONNumber(1e1000000) = %.40q, want it unexpanded", got)
+	}
 }
