@@ -57,6 +57,11 @@ func IsConfigManagedByTerraform(err error) bool {
 // other is a read, retried like a GET. The first GraphQL error is returned
 // as a *ConfigGraphQLError.
 func (c *Client) ConfigGraphQL(ctx context.Context, query string, vars map[string]any, field string, out any) error {
+	return c.graphQLAt(ctx, capabilitiesPath, query, vars, field, out)
+}
+
+// graphQLAt is ConfigGraphQL against the GraphQL endpoint at path.
+func (c *Client) graphQLAt(ctx context.Context, path, query string, vars map[string]any, field string, out any) error {
 	var resp struct {
 		Data   map[string]json.RawMessage `json:"data"`
 		Errors []struct {
@@ -72,9 +77,9 @@ func (c *Client) ConfigGraphQL(ctx context.Context, query string, vars map[strin
 	}
 	var err error
 	if strings.HasPrefix(strings.TrimSpace(query), "mutation") {
-		err = c.Post(ctx, capabilitiesPath, body, &resp)
+		err = c.Post(ctx, path, body, &resp)
 	} else {
-		err = c.DoReadPost(ctx, capabilitiesPath, body, &resp)
+		err = c.DoReadPost(ctx, path, body, &resp)
 	}
 	if err != nil {
 		// gqlgen answers some GraphQL errors with a non-2xx status (an

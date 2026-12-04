@@ -92,6 +92,8 @@ type fakeUMS struct {
 	// counts its mutations.
 	configStates map[string]any
 	configWrites int
+	// logsWrites counts logs-query-service mutations (fake_logs_test.go).
+	logsWrites int
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
@@ -193,6 +195,10 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(seg) == 3 && seg[0] == "config" && seg[1] == "graph" && seg[2] == "api" && r.Method == http.MethodPost {
 		f.serveConfigGraph(w, r)
+		return
+	}
+	if len(seg) == 1 && seg[0] == "query" && r.Method == http.MethodPost {
+		f.serveLogsGraph(w, r)
 		return
 	}
 	if len(seg) == 2 && seg[0] == "rbac" && seg[1] == "managed-objects" && r.Method == http.MethodGet {
