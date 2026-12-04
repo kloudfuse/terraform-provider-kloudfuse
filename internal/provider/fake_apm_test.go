@@ -42,7 +42,15 @@ func (f *fakeUMS) serveTraceQuery(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Query string `json:"query"`
 	}
-	if !decodeBody(r, &body) || !strings.Contains(body.Query, "services(") || !strings.Contains(body.Query, `kfSource: "apm"`) ||
+	if !decodeBody(r, &body) {
+		writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "bad body"}}})
+		return
+	}
+	if strings.Contains(body.Query, "SLO(") {
+		f.serveSLOQuery(w, r, body.Query)
+		return
+	}
+	if !strings.Contains(body.Query, "services(") || !strings.Contains(body.Query, `kfSource: "apm"`) ||
 		!strings.Contains(body.Query, "durationSecs: 3600") {
 		writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "unexpected query: " + body.Query}}})
 		return

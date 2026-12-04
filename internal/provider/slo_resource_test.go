@@ -1,0 +1,434 @@
+package provider
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/alerts"
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+const sloAddr = "kloudfuse_slo.test"
+
+func sloConfig(url, body string) string {
+	return providerConfig(url) + `
+resource "kloudfuse_slo" "test" {
+` + body + `
+}
+`
+}
+
+func sloID(s *terraform.State) (string, error) {
+	rs, ok := s.RootModule().Resources[sloAddr]
+	if !ok {
+		return "", fmt.Errorf("%s not in state", sloAddr)
+	}
+	return rs.Primary.ID, nil
+}
+
+// checkSLO checks the stored SLO, and the sloParams of the last write.
+func checkSLO(ums *fakeUMS, fn func(slo *client.SLO, last map[string]any) error) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		id, err := sloID(s)
+		if err != nil {
+			return err
+		}
+		var slo *client.SLO
+		var last map[string]any
+		ums.withSLO(func(f *fakeSLO) { slo, last = f.slos[id], f.lastInput })
+		if slo == nil {
+			return fmt.Errorf("SLO %s not stored", id)
+		}
+		return fn(slo, last)
+	}
+}
+
+const sloAvailability = `
+  name           = "Checkout availability"
+  type           = "Availability"
+  service        = { name = "checkout", labels = { namespace = "prod" }, hash = "h-checkout" }
+  objective      = 99.9
+  folder         = "f1"
+  contact_points = ["oncall"]
+  labels         = { team = "payments" }
+  annotations    = { Runbook = "https://runbooks.example.com/checkout" }
+`
+
+func TestSLO_Lifecycle(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "SRE")
+	var firstID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			var n int
+			ums.withSLO(func(f *fakeSLO) { n = len(f.slos) })
+			if n != 0 {
+				return fmt.Errorf("%d SLOs left", n)
+			}
+			ums.mu.Lock()
+			defer ums.mu.Unlock()
+			for k, v := range ums.markers {
+				if v && regexp.MustCompile(`^slo/`).MatchString(k) {
+					return fmt.Errorf("marker %s left", k)
+				}
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: sloConfig(ums.URL(), sloAvailability),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sloAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(sloAddr, "time_window", "7"),
+					resource.TestCheckResourceAttr(sloAddr, "folder", "f1"),
+					resource.TestCheckResourceAttrSet(sloAddr, "alert_folder_uid"),
+					resource.TestCheckNoResourceAttr(sloAddr, "annotations.Kloudfuse_Source"),
+					func(s *terraform.State) (err error) {
+						firstID, err = sloID(s)
+						ums.mu.Lock()
+						defer ums.mu.Unlock()
+						if err == nil && !ums.markers["slo/"+firstID] {
+							err = fmt.Errorf("SLO %s not locked", firstID)
+						}
+						return err
+					},
+					checkSLO(ums, func(slo *client.SLO, last map[string]any) error {
+						ann, _ := last["annotations"].(map[string]any)
+						if ann["Kloudfuse_Source"] != alerts.KfSourceTemplate || ann["Runbook"] != "https://runbooks.example.com/checkout" {
+							return fmt.Errorf("annotations = %v", ann)
+						}
+						svc, _ := last["service"].(map[string]any)
+						if svc["name"] != "checkout" || svc["hash"] != "h-checkout" || last["type"] != "Availability" || last["folderUid"] != "f1" {
+							return fmt.Errorf("sloParams = %v", last)
+						}
+						if _, sent := last["labels"].(map[string]any)["team"]; !sent {
+							return fmt.Errorf("labels = %v", last["labels"])
+						}
+						return nil
+					}),
+				),
+			},
+			// The alert folder is a child of f1: no drift.
+			{Config: sloConfig(ums.URL(), sloAvailability), PlanOnly: true},
+			{
+				ResourceName: sloAddr, ImportState: true, ImportStateVerify: true,
+				// The data source's labels aren't stored by the SLO.
+				ImportStateVerifyIgnore: []string{"service.labels", "service.labels.%", "service.labels.namespace"},
+			},
+			{
+				// In place: objective, labels, contact points.
+				Config: sloConfig(ums.URL(), `
+  name           = "Checkout availability"
+  type           = "Availability"
+  service        = { name = "checkout", labels = { namespace = "prod" }, hash = "h-checkout" }
+  objective      = 99.5
+  folder         = "f1"
+  contact_points = []
+  labels         = { team = "payments", tier = "1" }
+`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(sloAddr, plancheck.ResourceActionUpdate)}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sloAddr, "objective", "99.5"),
+					resource.TestCheckResourceAttr(sloAddr, "labels.tier", "1"),
+					resource.TestCheckResourceAttr(sloAddr, "id", "slo-1"),
+				),
+			},
+			{
+				// Changed in the UI: the plan shows it.
+				PreConfig: func() { ums.withSLO(func(f *fakeSLO) { f.slos["slo-1"].Objective = 95 }) },
+				Config: sloConfig(ums.URL(), `
+  name           = "Checkout availability"
+  type           = "Availability"
+  service        = { name = "checkout", labels = { namespace = "prod" }, hash = "h-checkout" }
+  objective      = 99.5
+  folder         = "f1"
+  contact_points = []
+  labels         = { team = "payments", tier = "1" }
+`),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				// A new name replaces the SLO.
+				Config: sloConfig(ums.URL(), `
+  name      = "Checkout availability v2"
+  type      = "Availability"
+  service   = { name = "checkout", labels = {}, hash = "h-checkout" }
+  objective = 99.5
+`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(sloAddr, plancheck.ResourceActionDestroyBeforeCreate)}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sloAddr, "id", "slo-2"),
+					resource.TestCheckNoResourceAttr(sloAddr, "folder"),
+				),
+			},
+		},
+	})
+}
+
+func TestSLO_LatencyAndCustom(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: sloConfig(ums.URL(), `
+  name              = "Checkout latency"
+  type              = "Latency"
+  service           = { name = "checkout", labels = {}, hash = "h-checkout" }
+  matchers          = "span_name=\"POST /checkout\""
+  latency_threshold = 250
+  objective         = 99
+  time_window       = 30
+`),
+				Check: checkSLO(ums, func(slo *client.SLO, last map[string]any) error {
+					if last["latencyThreshold"] != float64(250) || last["timeWindow"] != float64(30) || last["matchers"] != `span_name="POST /checkout"` {
+						return fmt.Errorf("sloParams = %v", last)
+					}
+					return nil
+				}),
+			},
+			{
+				Config: sloConfig(ums.URL(), `
+  name               = "Ingest success"
+  type               = "Custom"
+  good_events_query  = "sum(rate(kf_ingest_ok[{{ .slo_window }}]))"
+  total_events_query = "sum(rate(kf_ingest_total[{{ .slo_window }}]))"
+  objective          = 99.95
+`),
+				Check: checkSLO(ums, func(slo *client.SLO, last map[string]any) error {
+					if _, has := last["service"]; has || last["goodEventsSLIQuery"] != "sum(rate(kf_ingest_ok[{{ .slo_window }}]))" {
+						return fmt.Errorf("sloParams = %v", last)
+					}
+					return nil
+				}),
+			},
+			{Config: sloConfig(ums.URL(), `
+  name               = "Ingest success"
+  type               = "Custom"
+  good_events_query  = "sum(rate(kf_ingest_ok[{{ .slo_window }}]))"
+  total_events_query = "sum(rate(kf_ingest_total[{{ .slo_window }}]))"
+  objective          = 99.95
+`), PlanOnly: true},
+		},
+	})
+}
+
+func TestSLO_Validation(t *testing.T) {
+	ums := newFakeUMS(t)
+	svc := `service = { name = "checkout", labels = {}, hash = "h" }`
+	for _, tc := range []struct{ body, want string }{
+		{"name = \"x\"\n type = \"Availability\"\n objective = 99", `Missing service`},
+		{"name = \"x\"\n type = \"Latency\"\n " + svc + "\n objective = 99", `Missing latency_threshold`},
+		{"name = \"x\"\n type = \"Custom\"\n objective = 99", `Missing good_events_query`},
+		{"name = \"x\"\n type = \"Custom\"\n " + svc + "\n good_events_query = \"a\"\n total_events_query = \"b\"\n objective = 99", `Unexpected service`},
+		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n latency_threshold = 5\n objective = 99", `Unexpected latency_threshold`},
+		{"name = \"x\"\n type = \"Availability\"\n service = { name = \"checkout\", labels = {}, hash = \"\" }\n objective = 99", `Missing service hash`},
+		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n labels = { Team = \"a\" }", `Invalid label key`},
+		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n labels = { slo_id = \"a\" }", `Reserved label key`},
+		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n labels = { kf_x = \"a\" }", `Reserved label key`},
+		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n annotations = { \"run-book\" = \"a\" }", `Invalid annotation key`},
+		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n annotations = { Kloudfuse_Source = \"a\" }", `Reserved annotation key`},
+		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n time_window = 14", `value must be one of`},
+		{"name = \"x\"\n type = \"Metrics\"\n objective = 99", `value must be one of`},
+	} {
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps:                    []resource.TestStep{{Config: sloConfig(ums.URL(), tc.body), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)}},
+		})
+	}
+	ums.withSLO(func(f *fakeSLO) {
+		if f.writes != 0 {
+			t.Errorf("%d writes from refused configurations", f.writes)
+		}
+	})
+}
+
+func TestSLO_ImportUISLO(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "SRE")
+	// As the editor saves one: in a service folder inside f1, with its source annotation.
+	ums.withSLO(func(f *fakeSLO) {
+		ums.folders["svc-folder"] = &client.Folder{UID: "svc-folder", Title: "checkout-h", ParentUID: "f1"}
+		desc := "Checkout requests"
+		uid := "svc-folder"
+		f.slos["ui-1"] = &client.SLO{ID: "ui-1", Name: "Checkout", Type: "Availability", Objective: 99.9, TimeWindow: 30,
+			Service: &client.SLOService{Name: "checkout", Hash: "h"}, Description: &desc, FolderUID: &uid, AlertFolder: uid,
+			Labels: map[string]any{"team": "payments"}, Annotations: map[string]any{"Kloudfuse_Source": alerts.KfSourceTemplate},
+			ContactPoints: []string{"oncall"}}
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:        sloConfig(ums.URL(), `name = "Checkout"`+"\n type = \"Availability\"\n objective = 99.9"),
+			ResourceName:  sloAddr,
+			ImportState:   true,
+			ImportStateId: "ui-1",
+			ImportStateCheck: func(s []*terraform.InstanceState) error {
+				a := s[0].Attributes
+				want := map[string]string{"folder": "f1", "alert_folder_uid": "svc-folder", "time_window": "30", "service.hash": "h",
+					"labels.team": "payments", "description": "Checkout requests", "managed": "false", "contact_points.#": "1"}
+				for k, v := range want {
+					if a[k] != v {
+						return fmt.Errorf("%s = %q, want %q", k, a[k], v)
+					}
+				}
+				if _, has := a["annotations.Kloudfuse_Source"]; has {
+					return fmt.Errorf("the source annotation is in state")
+				}
+				return nil
+			},
+		}},
+	})
+}
+
+func TestSLO_DeletedOutsideTerraform(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := sloConfig(ums.URL(), `
+  name               = "Gone"
+  type               = "Custom"
+  good_events_query  = "a"
+  total_events_query = "b"
+  objective          = 99
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{PreConfig: func() { ums.withSLO(func(f *fakeSLO) { f.slos = map[string]*client.SLO{} }) }, Config: cfg, PlanOnly: true, ExpectNonEmptyPlan: true},
+		},
+	})
+}
+
+func TestSLO_Unavailable(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.capsUnavailable = map[string]string{"kloudfuse_slo": "traces (APM) stream disabled"}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      sloConfig(ums.URL(), "name = \"x\"\n type = \"Custom\"\n good_events_query = \"a\"\n total_events_query = \"b\"\n objective = 99"),
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`traces \(APM\) stream disabled`),
+		}},
+	})
+}
+
+// TestAccSLO runs against a real install: a Custom SLO in a folder, the lock
+// against writes without the Terraform header, an admin detach and an edit
+// from outside Terraform (drift), and import. Needs TF_ACC=1, an Admin token,
+// and an install with trace-query-service's lock (trace-query-service#590) and
+// the slo marker type (user-mgmt-service#403).
+func TestAccSLO(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test: set TF_ACC=1")
+	}
+	testAccPreCheck(t)
+	c, err := client.New(client.Config{URL: strings.TrimSpace(testAccURL()), Token: os.Getenv(envToken)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps, err := c.GetCapabilities(t.Context())
+	if err != nil {
+		t.Fatalf("reading capabilities: %v", err)
+	}
+	if rc := caps.Lookup("kloudfuse_slo", "resource"); rc == nil || !rc.Available {
+		reason := "not listed (config-mgmt-service predates it)"
+		if rc != nil && rc.Reason != nil {
+			reason = *rc.Reason
+		}
+		t.Skipf("kloudfuse_slo is unavailable on this install: %s", reason)
+	}
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	cfg := func(objective string) string {
+		return `
+resource "kloudfuse_folder" "a" {
+  title = "tf-acc-slos-` + suffix + `"
+}
+
+resource "kloudfuse_slo" "test" {
+  name               = "tf-acc slo ` + suffix + `"
+  type               = "Custom"
+  good_events_query  = "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{ .slo_window }}]))"
+  total_events_query = "sum(rate(kf_ingester_requests_total[{{ .slo_window }}]))"
+  objective          = ` + objective + `
+  folder             = kloudfuse_folder.a.uid
+  labels             = { team = "tf-acc" }
+}
+`
+	}
+	var id string
+	// rawGraphQL sends an SLO mutation as the UI would: without the managed-by header.
+	rawGraphQL := func(query string) string {
+		body, _ := json.Marshal(map[string]string{"query": query})
+		code, resp := rawRequest(t, "POST", "/v1/trace/query", body)
+		if code != 200 {
+			t.Fatalf("%s: %d %s", query, code, resp)
+		}
+		return resp
+	}
+	rawEdit := func(objective string) string {
+		return rawGraphQL(`mutation { editSLO(sloId: "` + id + `", sloParams: {name: "tf-acc slo ` + suffix + `", objective: ` + objective +
+			`, contactPoints: [], type: Custom, goodEventsSLIQuery: "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{ .slo_window }}]))", ` +
+			`totalEventsSLIQuery: "sum(rate(kf_ingester_requests_total[{{ .slo_window }}]))"}) { id objective } }`)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("99.5"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sloAddr, "managed", "true"),
+					resource.TestCheckResourceAttrPair(sloAddr, "folder", "kloudfuse_folder.a", "uid"),
+					func(s *terraform.State) (err error) {
+						id, err = sloID(s)
+						if err != nil {
+							return err
+						}
+						if resp := rawEdit("90"); !strings.Contains(resp, "Managed by Terraform") {
+							return fmt.Errorf("an edit without the managed-by header: %s, want the lock's refusal", resp)
+						}
+						if resp := rawGraphQL(`mutation { deleteSLO(sloId: "` + id + `") }`); !strings.Contains(resp, "Managed by Terraform") {
+							return fmt.Errorf("a delete without the managed-by header: %s, want the lock's refusal", resp)
+						}
+						return nil
+					},
+				),
+			},
+			// The SLO's alert folder sits inside the configured folder: no drift.
+			{Config: cfg("99.5"), PlanOnly: true},
+			{
+				PreConfig: func() {
+					if code, body := rawRequest(t, "DELETE", "/rbac/managed-objects/slo/"+id, nil); code != 204 {
+						t.Fatalf("detaching: %d %s", code, body)
+					}
+					if resp := rawEdit("90"); strings.Contains(resp, "errors") {
+						t.Fatalf("editing after the detach: %s", resp)
+					}
+				},
+				Config:             cfg("99.5"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg("99.5"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(sloAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(sloAddr, "objective", "99.5"),
+				),
+			},
+			{Config: cfg("99.9"), Check: resource.TestCheckResourceAttr(sloAddr, "objective", "99.9")},
+			{ResourceName: sloAddr, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
