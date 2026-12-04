@@ -85,6 +85,10 @@ type fakeUMS struct {
 	apmState *fakeAPM
 	// rumState is the RUM side (fake_rum_test.go).
 	rumState *fakeRum
+	// archiveState is archive-writer (fake_archives_test.go).
+	archiveState *fakeArchives
+	// priceState is agent-query-service's model prices (fake_llm_price_test.go).
+	priceState *fakePrices
 	// sloFake is trace-query-service's SLOs (fake_slo_test.go).
 	sloFake *fakeSLO
 	// configStates is config-mgmt-service's objects, one entry per
@@ -215,6 +219,14 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(seg) == 3 && seg[0] == "v1" && seg[1] == "trace" && seg[2] == "query" && r.Method == http.MethodPost {
 		f.serveTraceQuery(w, r)
+		return
+	}
+	if len(seg) >= 2 && seg[0] == "archive-writer" && seg[1] == "archives" {
+		f.serveArchives(w, r, seg[2:])
+		return
+	}
+	if len(seg) == 3 && seg[0] == "v1" && seg[1] == "agent" && seg[2] == "query" && r.Method == http.MethodPost {
+		f.serveAgentQuery(w, r)
 		return
 	}
 	if len(seg) == 3 && seg[0] == "rum" && seg[1] == "graph" && seg[2] == "api" && r.Method == http.MethodPost {
@@ -1259,6 +1271,8 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_lookup_table", "resource"},
 	{"kloudfuse_rum_application", "resource"},
 	{"kloudfuse_rum_custom_facet", "resource"},
+	{"kloudfuse_archives", "resource"},
+	{"kloudfuse_llm_model_price", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1578,6 +1592,7 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypeScheduledSearch: true, client.ManagedTypeScheduledView: true,
 	client.ManagedTypeFavoriteFacet: true, client.ManagedTypeLookupTable: true,
 	client.ManagedTypeRumApplication: true, client.ManagedTypeRumCustomFacet: true,
+	client.ManagedTypeArchiveConfig: true, client.ManagedTypeLlmModelPrice: true,
 }
 
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
