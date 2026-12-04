@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -482,7 +483,7 @@ func TestAccRemapConfig(t *testing.T) {
 		t.Fatalf("reading the remap config: %v", err)
 	}
 	original := orig.Rules()
-	restore := func() error {
+	restore := func(ctx context.Context) error {
 		rules := make([]map[string]any, 0, len(original))
 		for _, r := range original {
 			args := r.Args
@@ -495,15 +496,17 @@ func TestAccRemapConfig(t *testing.T) {
 			}
 			rules = append(rules, map[string]any{"id": r.ID, "enabled": r.Enabled, "args": args, "conditions": conds})
 		}
-		return c.ConfigGraphQL(t.Context(),
+		return c.ConfigGraphQL(ctx,
 			`mutation($config: RemapDocumentInput!) { updateRemapConfig(config: $config) { updatedAt } }`,
 			map[string]any{"config": map[string]any{"rules": rules}}, "updateRemapConfig", nil)
 	}
 	t.Cleanup(func() {
-		if err := restore(); err != nil {
+		// t.Context() is canceled before cleanups run.
+		ctx := context.WithoutCancel(t.Context())
+		if err := restore(ctx); err != nil {
 			t.Errorf("RESTORING THE ORIGINAL REMAP RULES FAILED; restore them by hand: %v", err)
 		}
-		_ = c.DetachManagedObject(t.Context(), client.ManagedTypeRemapConfig, client.RemapConfigMarkerName)
+		_ = c.DetachManagedObject(ctx, client.ManagedTypeRemapConfig, client.RemapConfigMarkerName)
 	})
 
 	var existing strings.Builder
@@ -542,7 +545,7 @@ resource "kloudfuse_remap_config" "test" {
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		CheckDestroy: func(*terraform.State) error {
 			got, err := c.GetRemapConfig(t.Context())
-			restoreErr := restore()
+			restoreErr := restore(t.Context())
 			switch {
 			case err != nil:
 				return err
