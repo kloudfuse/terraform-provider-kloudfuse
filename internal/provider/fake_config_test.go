@@ -2,6 +2,7 @@ package provider
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -48,7 +49,11 @@ func configState[T any](f *fakeUMS, key string, mk func() *T) *T {
 		f.configStates = map[string]any{}
 	}
 	if s, ok := f.configStates[key]; ok {
-		return s.(*T) //nolint:forcetypeassert // one type per key
+		t, ok := s.(*T)
+		if !ok {
+			panic(fmt.Sprintf("config state %q is a %T, not a %T", key, s, t))
+		}
+		return t
 	}
 	s := mk()
 	f.configStates[key] = s
@@ -102,7 +107,7 @@ func (f *fakeUMS) serveConfigGraph(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": `Cannot query field "` + root + `"`}}})
 		return
 	}
-	// serve holds f.mu.
+	// serve already holds f.mu.
 	if strings.HasPrefix(strings.TrimSpace(body.Query), "mutation") {
 		f.configWrites++
 	}
