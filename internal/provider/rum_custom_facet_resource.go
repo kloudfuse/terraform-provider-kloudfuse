@@ -115,7 +115,7 @@ func (r *RumCustomFacetResource) Schema(ctx context.Context, req resource.Schema
 			"friendly_name": schema.StringAttribute{
 				MarkdownDescription: "The name the facet is shown under, at most 255 bytes.",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.LengthBetween(1, rumCustomFacetMaxLen)},
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1), maxBytes(rumCustomFacetMaxLen)},
 			},
 		},
 	}
@@ -272,4 +272,24 @@ func (r *RumCustomFacetResource) ImportState(ctx context.Context, req resource.I
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("application"), app)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("path"), p)...)
+}
+
+// maxBytes caps a string's UTF-8 length in bytes: rum-query-service checks
+// len(), not characters (stringvalidator.LengthAtMost counts characters).
+type maxBytes int
+
+func (m maxBytes) Description(context.Context) string {
+	return fmt.Sprintf("at most %d bytes (UTF-8)", int(m))
+}
+
+func (m maxBytes) MarkdownDescription(ctx context.Context) string { return m.Description(ctx) }
+
+func (m maxBytes) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if n := len(req.ConfigValue.ValueString()); n > int(m) {
+		resp.Diagnostics.AddAttributeError(req.Path, "Value too long",
+			fmt.Sprintf("Must be at most %d bytes (UTF-8); this is %d bytes.", int(m), n))
+	}
 }

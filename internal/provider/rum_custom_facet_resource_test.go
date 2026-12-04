@@ -171,8 +171,10 @@ func TestRumCustomFacet_Validation(t *testing.T) {
 		{body("", "usr.plan", "Plan"), `must not be blank`},
 		{body("my:app", "usr.plan", "Plan"), `must not be blank or contain ":"`},
 		{body("web/prod", "usr.plan", "Plan"), `must not be blank or contain ":" or "/"`},
-		{body("web", "usr.plan", ""), `string length must be between 1 and 255`},
-		{body("web", "usr.plan", strings.Repeat("x", 256)), `string length must be between 1 and 255`},
+		{body("web", "usr.plan", ""), `string length must be at least 1`},
+		{body("web", "usr.plan", strings.Repeat("x", 256)), `at most 255 bytes`},
+		// 200 characters, 400 bytes: the server counts bytes.
+		{body("web", "usr.plan", strings.Repeat("é", 200)), `at most 255 bytes`},
 		{body("web", "usr."+long, "Plan"), `is 258 bytes; Kloudfuse accepts at most 255`},
 	} {
 		resource.UnitTest(t, resource.TestCase{

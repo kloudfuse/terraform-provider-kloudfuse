@@ -268,37 +268,43 @@ func (r *RumApplicationResource) Delete(ctx context.Context, req resource.Delete
 	}
 }
 
-// ImportState takes the application id, or its name: an ID that isn't a
-// UUID is looked up among the applications by name.
+// ImportState takes the application id, or its name. The applications are
+// listed once: an exact id match wins (any name, even a UUID-shaped one, is
+// valid, so an id-looking import ID may still be a name), then an exact name
+// match.
 func (r *RumApplicationResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	id := req.ID
-	if !uuidRE.MatchString(id) {
-		if strings.TrimSpace(id) == "" {
-			resp.Diagnostics.AddError("Invalid import ID", "Expected a RUM application's id or name, got \"\".")
+	if strings.TrimSpace(id) == "" {
+		resp.Diagnostics.AddError("Invalid import ID", "Expected a RUM application's id or name, got \"\".")
+		return
+	}
+	if r.client == nil {
+		resp.Diagnostics.AddError("Provider not configured", "Importing a RUM application needs the provider configured.")
+		return
+	}
+	apps, err := r.client.ListRumApplications(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to list RUM applications", err.Error())
+		return
+	}
+	for _, a := range apps {
+		if a.ID == id {
+			resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
 			return
 		}
-		if r.client == nil {
-			resp.Diagnostics.AddError("Provider not configured", "Importing a RUM application by name needs the provider configured.")
-			return
-		}
-		apps, err := r.client.ListRumApplications(ctx)
-		if err != nil {
-			resp.Diagnostics.AddError("Failed to list RUM applications", err.Error())
-			return
-		}
-		same := rumApplicationsNamed(apps, id)
-		switch len(same) {
-		case 0:
-			resp.Diagnostics.AddError("RUM application not found",
-				fmt.Sprintf("No RUM application is named %q (an import ID that isn't a UUID is taken as a name).", id))
-			return
-		case 1:
-			id = same[0].ID
-		default:
-			resp.Diagnostics.AddError("RUM application name is ambiguous",
-				fmt.Sprintf("%d RUM applications are named %q (ids %s): import one by its id.", len(same), id, rumApplicationIDs(same)))
-			return
-		}
+	}
+	same := rumApplicationsNamed(apps, id)
+	switch len(same) {
+	case 0:
+		resp.Diagnostics.AddError("RUM application not found",
+			fmt.Sprintf("No RUM application has the id or name %q.", id))
+		return
+	case 1:
+		id = same[0].ID
+	default:
+		resp.Diagnostics.AddError("RUM application name is ambiguous",
+			fmt.Sprintf("%d RUM applications are named %q (ids %s): import one by its id.", len(same), id, rumApplicationIDs(same)))
+		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
 }

@@ -237,9 +237,9 @@ func TestRumApplication_Validation(t *testing.T) {
 func TestRumApplication_ImportErrors(t *testing.T) {
 	ums := newFakeUMS(t)
 	for _, tc := range []struct{ id, want string }{
-		{"nope", `No RUM application is named "nope"`},
+		{"nope", `No RUM application has the id or name "nope"`},
 		{"mobile", `(?s)2 RUM applications are named "mobile".*app-android-1, app-ios-1`},
-		{"00000000-0000-4000-8000-000000000999", `Cannot import non-existent remote object`},
+		{"00000000-0000-4000-8000-000000000999", `No RUM application has the id or name`},
 	} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
@@ -252,6 +252,31 @@ func TestRumApplication_ImportErrors(t *testing.T) {
 			}},
 		})
 	}
+}
+
+// A UUID-shaped import ID that isn't an id is a name: any name is valid,
+// even one that looks like an id. An id match wins over a name match.
+func TestRumApplication_ImportUUIDShapedName(t *testing.T) {
+	ums := newFakeUMS(t)
+	const idApp, nameUUID = "00000000-0000-4000-8000-000000000071", "123e4567-e89b-12d3-a456-426614174000"
+	ums.withRum(func(r *fakeRum) {
+		r.apps = append(r.apps, client.RumApplication{ID: idApp, Name: nameUUID, Type: "web", CollectClientIP: true, ClientToken: "pubuuid"})
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:        rumAppConfig(ums.URL(), "  name = \""+nameUUID+"\"\n  type = \"web\"\n"),
+			ResourceName:  rumAppAddr,
+			ImportState:   true,
+			ImportStateId: nameUUID,
+			ImportStateCheck: func(s []*terraform.InstanceState) error {
+				if got := s[0].Attributes["id"]; got != idApp {
+					return fmt.Errorf("id = %q, want %q (the app named %q)", got, idApp, nameUUID)
+				}
+				return nil
+			},
+		}},
+	})
 }
 
 // An imported application isn't locked until the next apply, which only
