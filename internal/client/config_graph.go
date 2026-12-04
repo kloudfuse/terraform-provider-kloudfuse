@@ -62,15 +62,7 @@ func (c *Client) ConfigGraphQL(ctx context.Context, query string, vars map[strin
 
 // graphQLAt is ConfigGraphQL against the GraphQL endpoint at path.
 func (c *Client) graphQLAt(ctx context.Context, path, query string, vars map[string]any, field string, out any) error {
-	var resp struct {
-		Data   map[string]json.RawMessage `json:"data"`
-		Errors []struct {
-			Message    string `json:"message"`
-			Extensions struct {
-				Code string `json:"code"`
-			} `json:"extensions"`
-		} `json:"errors"`
-	}
+	var resp graphQLResponse
 	body := map[string]any{"query": query}
 	if len(vars) > 0 {
 		body["variables"] = vars
@@ -81,6 +73,24 @@ func (c *Client) graphQLAt(ctx context.Context, path, query string, vars map[str
 	} else {
 		err = c.DoReadPost(ctx, path, body, &resp)
 	}
+	return resp.result(err, field, out)
+}
+
+// graphQLResponse is a GraphQL response envelope.
+type graphQLResponse struct {
+	Data   map[string]json.RawMessage `json:"data"`
+	Errors []struct {
+		Message    string `json:"message"`
+		Extensions struct {
+			Code string `json:"code"`
+		} `json:"extensions"`
+	} `json:"errors"`
+}
+
+// result turns the request's error and the decoded response into the
+// call's result: the first GraphQL error as a *ConfigGraphQLError, else
+// data.<field> decoded into out (when out isn't nil).
+func (resp *graphQLResponse) result(err error, field string, out any) error {
 	if err != nil {
 		// gqlgen answers some GraphQL errors with a non-2xx status (an
 		// unknown field is a 422): keep the GraphQL error, not the HTTP one.

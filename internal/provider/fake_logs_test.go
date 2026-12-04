@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -33,12 +34,21 @@ func (f *fakeUMS) logsLocked(typ, name string, terraform bool) *configErr {
 	return f.configLocked(typ, name, terraform)
 }
 
-// serveLogsGraph serves a JSON GraphQL request. (A multipart upload, as
-// lookup tables send, can be decoded here too: operations + map + files.)
+// serveLogsGraph serves a JSON GraphQL request, or a multipart upload (as
+// lookup tables send: operations + map + files), whose files reach the
+// handler as fakeUpload variables.
 func (f *fakeUMS) serveLogsGraph(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Query     string         `json:"query"`
 		Variables map[string]any `json:"variables"`
+	}
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		if err := decodeLogsUpload(r, &body.Query, &body.Variables); err != nil {
+			http.Error(w, "bad multipart body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.serveLogsOp(w, r, body.Query, body.Variables)
+		return
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "bad body", http.StatusBadRequest)
@@ -94,4 +104,71 @@ func rawLogsGraph(t *testing.T, ums *fakeUMS, query string, vars map[string]any)
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return string(b)
+}
+
+// fakeUpload is an uploaded file, as a multipart request's handler sees it
+// in its variables (decodeVar decodes it).
+type fakeUpload struct {
+	Filename string `json:"filename"`
+	Content  []byte `json:"content"`
+}
+
+// decodeLogsUpload decodes a GraphQL multipart request: the operations
+// part's query and variables, with each file put at the variable the map
+// part points it at.
+func decodeLogsUpload(r *http.Request, query *string, vars *map[string]any) error {
+	if err := r.ParseMultipartForm(64 << 20); err != nil {
+		return err
+	}
+	var ops struct {
+		Query     string         `json:"query"`
+		Variables map[string]any `json:"variables"`
+	}
+	if err := json.Unmarshal([]byte(r.FormValue("operations")), &ops); err != nil {
+		return fmt.Errorf("operations: %w", err)
+	}
+	var fileMap map[string][]string
+	if err := json.Unmarshal([]byte(r.FormValue("map")), &fileMap); err != nil {
+		return fmt.Errorf("map: %w", err)
+	}
+	for part, paths := range fileMap {
+		fhs := r.MultipartForm.File[part]
+		if len(fhs) != 1 {
+			return fmt.Errorf("file part %q missing", part)
+		}
+		fh, err := fhs[0].Open()
+		if err != nil {
+			return err
+		}
+		content, err := io.ReadAll(fh)
+		_ = fh.Close()
+		if err != nil {
+			return err
+		}
+		// The upload, as JSON would carry it, so decodeVar can decode it.
+		var up map[string]any
+		raw, _ := json.Marshal(fakeUpload{Filename: fhs[0].Filename, Content: content})
+		_ = json.Unmarshal(raw, &up)
+		for _, p := range paths {
+			keys := strings.Split(p, ".")
+			if len(keys) < 2 || keys[0] != "variables" {
+				return fmt.Errorf("map path %q", p)
+			}
+			m := ops.Variables
+			for _, k := range keys[1 : len(keys)-1] {
+				next, ok := m[k].(map[string]any)
+				if !ok {
+					return fmt.Errorf("map path %q: %s isn't an object", p, k)
+				}
+				m = next
+			}
+			last := keys[len(keys)-1]
+			if v, set := m[last]; !set || v != nil {
+				return fmt.Errorf("map path %q: the variable isn't a null placeholder", p)
+			}
+			m[last] = up
+		}
+	}
+	*query, *vars = ops.Query, ops.Variables
+	return nil
 }
