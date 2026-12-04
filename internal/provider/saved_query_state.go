@@ -3,7 +3,6 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 )
 
@@ -30,10 +29,6 @@ var savedQueryAnalyticsViews = map[string]bool{
 // savedQueryViews are the views a saved query reopens on: the logs list,
 // fingerprints, and the analytics views.
 var savedQueryViews = []string{savedQueryViewLogs, "fingerprints", "piechart", "stat", "table", "timeseries", "toplist"}
-
-// timesliceAutoRE matches firebird's `timeslice auto`, which it replaces with
-// a bucket for the time range before saving: the logs query service can't run it.
-var timesliceAutoRE = regexp.MustCompile(`(?i)\btimeslice\s+auto\b`)
 
 // serializedLogsState is firebird's SerializedLogsV2State, fields in the
 // order firebird writes them.

@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/alerts"
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
 
@@ -116,7 +117,7 @@ func (r *SavedQueryResource) ValidateConfig(ctx context.Context, req resource.Va
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !m.Query.IsUnknown() && !m.Query.IsNull() && timesliceAutoRE.MatchString(m.Query.ValueString()) {
+	if !m.Query.IsUnknown() && !m.Query.IsNull() && alerts.HasAutoRollup(m.Query.ValueString()) {
 		resp.Diagnostics.AddAttributeError(path.Root("query"), "timeslice auto isn't allowed",
 			"The explorer replaces `timeslice auto` with a bucket for its time range before saving a query; the logs "+
 				"query service can't run it. Give the bucket, for example `timeslice 1m`.")

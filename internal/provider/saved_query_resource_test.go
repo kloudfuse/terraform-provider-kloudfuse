@@ -202,6 +202,9 @@ func TestSavedQuery_Validation(t *testing.T) {
   query = "level=\"error\" | timeslice auto | count by (_timeslice)"
   view  = "timeseries"`, `timeslice auto isn't allowed`},
 		{`  name  = "x"
+  query = "level=\"error\" | timeslice(@ts) auto | count by (_timeslice)"
+  view  = "timeseries"`, `timeslice auto isn't allowed`},
+		{`  name  = "x"
   query = "* | count"
   view  = "table"
   mode  = "builder"`, `Analytics views open in the code editor`},
@@ -227,6 +230,25 @@ func TestSavedQuery_Validation(t *testing.T) {
 		if b.writes != 0 {
 			t.Errorf("%d writes from refused configurations", b.writes)
 		}
+	})
+}
+
+// `timeslice auto` inside a quoted string or a comment is text, not a bucket.
+func TestSavedQuery_TimesliceAutoInText(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: savedQueryConfig(ums.URL(), `
+  name  = "Quoted"
+  query = <<-EOT
+    message="timeslice auto" // not a timeslice auto bucket
+    | timeslice 1m | count by (_timeslice)
+  EOT
+  view  = "timeseries"
+`),
+			Check: resource.TestCheckResourceAttr(savedQueryAddr, "view", "timeseries"),
+		}},
 	})
 }
 
