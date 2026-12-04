@@ -1257,6 +1257,8 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_scheduled_search", "resource"}, {"kloudfuse_scheduled_view", "resource"},
 	{"kloudfuse_favorite_facet", "resource"},
 	{"kloudfuse_lookup_table", "resource"},
+	{"kloudfuse_rum_application", "resource"},
+	{"kloudfuse_rum_custom_facet", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1575,6 +1577,7 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypeRemapConfig: true, client.ManagedTypeIngestKey: true,
 	client.ManagedTypeScheduledSearch: true, client.ManagedTypeScheduledView: true,
 	client.ManagedTypeFavoriteFacet: true, client.ManagedTypeLookupTable: true,
+	client.ManagedTypeRumApplication: true, client.ManagedTypeRumCustomFacet: true,
 }
 
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
