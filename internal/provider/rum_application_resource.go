@@ -87,10 +87,11 @@ func (r *RumApplicationResource) Schema(ctx context.Context, req resource.Schema
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"type": schema.StringAttribute{
-				MarkdownDescription: "The platform: one of `" + strings.Join(rumApplicationTypes, "`, `") + "`, as in " +
-					"the UI. Changing it replaces the application.",
+				MarkdownDescription: "The platform. RUM > Applications offers `" + strings.Join(rumApplicationTypes, "`, `") +
+					"`; Kloudfuse accepts any value, so an application created with another type (by an older release) " +
+					"can still be imported. Changing it replaces the application.",
 				Required:      true,
-				Validators:    []validator.String{stringvalidator.OneOf(rumApplicationTypes...)},
+				Validators:    []validator.String{stringvalidator.LengthAtLeast(1)},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"collect_client_ip": schema.BoolAttribute{

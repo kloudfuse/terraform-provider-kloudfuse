@@ -224,7 +224,7 @@ func TestRumApplication_Validation(t *testing.T) {
 		{`name = "  "` + "\ntype = \"web\"", `must not be blank`},
 		{`name = "a:b"` + "\ntype = \"web\"", `contain ":"`},
 		{`name = "*"` + "\ntype = \"web\"", `value must be none of`},
-		{`name = "x"` + "\ntype = \"browser\"", `value must be one of`},
+		{`name = "x"` + "\ntype = \"\"", `at least 1`},
 		{`name = "x"`, `The argument "type" is required`},
 	} {
 		resource.UnitTest(t, resource.TestCase{

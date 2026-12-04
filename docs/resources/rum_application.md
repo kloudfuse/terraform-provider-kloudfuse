@@ -43,7 +43,7 @@ output "shop_rum_sdk" {
 ### Required
 
 - `name` (String) Name of the application, unique among RUM applications; the SDKs report it as the service. Must not be blank, contain `:`, or be `*` (which names the global custom facets). Changing it replaces the application.
-- `type` (String) The platform: one of `web`, `flutter`, `ios`, `android`, `react-native`, as in the UI. Changing it replaces the application.
+- `type` (String) The platform. RUM > Applications offers `web`, `flutter`, `ios`, `android`, `react-native`; Kloudfuse accepts any value, so an application created with another type (by an older release) can still be imported. Changing it replaces the application.
 
 ### Optional
 
