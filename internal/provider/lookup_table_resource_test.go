@@ -375,6 +375,20 @@ resource "terraform_data" "cols" {
 			}},
 		})
 	}
+	// A primary key that resolves at apply to a column that isn't a
+	// dimension is refused before anything is created.
+	badUnknown := `
+resource "terraform_data" "cols" {
+  input = { pks = ["region"] }
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      lookupTableConfig(ums.URL(), body("regions", csv, `terraform_data.cols.output.pks`, okDims)) + badUnknown,
+			ExpectError: regexp.MustCompile(`Unknown primary key column`),
+		}},
+	})
 	ums.withLookupTables(func(s *fakeLookupTables) {
 		if s.writes != 0 {
 			t.Errorf("%d writes from refused configurations", s.writes)

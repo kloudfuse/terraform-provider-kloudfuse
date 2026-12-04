@@ -192,14 +192,23 @@ func (r *LookupTableResource) ValidateConfig(ctx context.Context, req resource.V
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(lookupColumnDiags(dims, pks)...)
+}
+
+// lookupColumnDiags checks the columns as a whole: no dimension listed
+// twice, and every primary key column a dimension. Values not known yet are
+// skipped, so ValidateConfig checks what planning knows and Create checks
+// the resolved values (a list from another resource is known only then).
+func lookupColumnDiags(dims []LookupTableDimension, pks []types.String) diag.Diagnostics {
+	var diags diag.Diagnostics
 	names := map[string]bool{}
 	for i, d := range dims {
 		if d.Name.IsUnknown() || d.Name.IsNull() {
-			return // can't check the primary key yet
+			return diags // can't check the primary key yet
 		}
 		n := d.Name.ValueString()
 		if names[n] {
-			resp.Diagnostics.AddAttributeError(path.Root("dimensions").AtListIndex(i).AtName("name"),
+			diags.AddAttributeError(path.Root("dimensions").AtListIndex(i).AtName("name"),
 				"Duplicate column", fmt.Sprintf("Column %q is listed twice.", n))
 		}
 		names[n] = true
@@ -209,10 +218,11 @@ func (r *LookupTableResource) ValidateConfig(ctx context.Context, req resource.V
 			continue
 		}
 		if !names[pk.ValueString()] {
-			resp.Diagnostics.AddAttributeError(path.Root("primary_key_columns").AtListIndex(i),
+			diags.AddAttributeError(path.Root("primary_key_columns").AtListIndex(i),
 				"Unknown primary key column", fmt.Sprintf("%q isn't one of the table's dimensions.", pk.ValueString()))
 		}
 	}
+	return diags
 }
 
 // ModifyPlan plans file_sha256 from the file's current content: a changed
@@ -322,6 +332,12 @@ func (r *LookupTableResource) Configure(ctx context.Context, req resource.Config
 func (r *LookupTableResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan LookupTableResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Columns from another resource were unknown when the config was
+	// validated: check them now, resolved, before anything is created.
+	resp.Diagnostics.Append(lookupColumnDiags(plan.Dimensions, plan.PrimaryKeyColumns)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
