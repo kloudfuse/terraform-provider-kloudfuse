@@ -165,6 +165,7 @@ func (p *KloudfuseProvider) Resources(ctx context.Context) []func() resource.Res
 		NewSLOResource,
 		NewDerivedMetricResource,
 		NewMetricShapingRuleResource,
+		NewRateControlPolicyResource,
 	}
 }
 
