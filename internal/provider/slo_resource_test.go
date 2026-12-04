@@ -231,6 +231,7 @@ func TestSLO_Validation(t *testing.T) {
 		{"name = \"x\"\n type = \"Availability\"\n objective = 99", `Missing service`},
 		{"name = \"x\"\n type = \"Latency\"\n " + svc + "\n objective = 99", `Missing latency_threshold`},
 		{"name = \"x\"\n type = \"Custom\"\n objective = 99", `Missing good_events_query`},
+		{"name = \"x\"\n type = \"Custom\"\n good_events_query = \" \"\n total_events_query = \"\"\n objective = 99", `Missing total_events_query`},
 		{"name = \"x\"\n type = \"Custom\"\n " + svc + "\n good_events_query = \"a\"\n total_events_query = \"b\"\n objective = 99", `Unexpected service`},
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n latency_threshold = 5\n objective = 99", `Unexpected latency_threshold`},
 		{"name = \"x\"\n type = \"Availability\"\n service = { name = \"checkout\", labels = {}, hash = \"\" }\n objective = 99", `Missing service hash`},

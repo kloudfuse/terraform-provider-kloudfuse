@@ -248,7 +248,12 @@ func (r *SLOResource) ValidateConfig(ctx context.Context, req resource.ValidateC
 	}
 	typ := m.Type.ValueString()
 	set := func(v attr.Value) bool { return !v.IsNull() }
+	// A blank string counts as missing: the input leaves empty fields out.
 	need := func(p string, v attr.Value, why string) {
+		if sv, ok := v.(types.String); ok && !sv.IsUnknown() && strings.TrimSpace(sv.ValueString()) == "" {
+			resp.Diagnostics.AddAttributeError(path.Root(p), "Missing "+p, why)
+			return
+		}
 		if v.IsNull() {
 			resp.Diagnostics.AddAttributeError(path.Root(p), "Missing "+p, why)
 		}
