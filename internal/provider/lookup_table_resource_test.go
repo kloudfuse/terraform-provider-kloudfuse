@@ -389,6 +389,22 @@ resource "terraform_data" "cols" {
 			ExpectError: regexp.MustCompile(`Unknown primary key column`),
 		}},
 	})
+	// Terraform validates the config again at apply, once a deferred list
+	// is known, so the schema's own checks still refuse it there: duplicate
+	// primary key columns, and a bad column name or type.
+	for _, tc := range []struct{ input, pks, dims, want string }{
+		{`{ pks = ["code", "code"] }`, `terraform_data.cols.output.pks`, okDims, `Duplicate List Value`},
+		{`{ dims = [{ name = "zone-count", type = "INT" }] }`, `["zone-count"]`, `terraform_data.cols.output.dims`, `only letters, digits`},
+		{`{ dims = [{ name = "code", type = "VARCHAR" }] }`, `["code"]`, `terraform_data.cols.output.dims`, `value must be one of`},
+	} {
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{{
+				Config:      lookupTableConfig(ums.URL(), body("regions", csv, tc.pks, tc.dims)) + "\nresource \"terraform_data\" \"cols\" {\n  input = " + tc.input + "\n}\n",
+				ExpectError: regexp.MustCompile(tc.want),
+			}},
+		})
+	}
 	ums.withLookupTables(func(s *fakeLookupTables) {
 		if s.writes != 0 {
 			t.Errorf("%d writes from refused configurations", s.writes)
