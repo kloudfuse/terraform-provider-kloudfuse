@@ -11,8 +11,8 @@ import (
 // The fake's lookup tables: logs-query-service's getLookUpTables,
 // createDimensionTable (multipart; a create over an existing name replaces
 // the table, as the server does), editLookupTable (folder, and a file with
-// overwrite) and deleteDimensionTable. The lock is on edit and delete, and
-// on a create that would replace a table.
+// overwrite) and deleteDimensionTable. The lock is on every write, create
+// included (checked on the name whether or not the table exists).
 
 type fakeLookupTable struct {
 	table client.LookupTable
@@ -80,10 +80,8 @@ func init() {
 		if !lookupTableNameRE.MatchString(n) {
 			return nil, &configErr{msg: "lookup Table names can only have (A-Z, a-z, 0-9), and _ after the first letter"}
 		}
-		if s.tables[n] != nil {
-			if e := f.logsLocked(client.ManagedTypeLookupTable, n, terraform); e != nil {
-				return nil, e
-			}
+		if e := f.logsLocked(client.ManagedTypeLookupTable, n, terraform); e != nil {
+			return nil, e
 		}
 		var file fakeUpload
 		if err := decodeVar(vars, "file", &file); err != nil || file.Filename == "" {

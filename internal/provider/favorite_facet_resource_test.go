@@ -332,6 +332,7 @@ func TestFavoriteFacet_LockRefusesRawWrites(t *testing.T) {
 	edit := `mutation($displayName: String!, $facetGroup: String!, $editInfo: EditFavoriteFacetInput!) { editFavoriteFacet(display_name: $displayName, facetGroup: $facetGroup, editInfo: $editInfo) }`
 	editVars := map[string]any{"displayName": "Pod", "facetGroup": "Kubernetes", "editInfo": map[string]any{"newSource": "ui"}}
 	remove := `mutation($displayName: String!, $facetGroup: String!) { removeFavoriteFacet(display_name: $displayName, facetGroup: $facetGroup) }`
+	add := `mutation($displayName: String!, $facet: String!, $datatype: String!, $facetGroup: String!) { addFavoriteFacet(displayName: $displayName, facet: $facet, datatype: $datatype, facetGroup: $facetGroup) }`
 	cfg := favoriteFacetConfig(ums.URL(), favoriteFacetBody)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
@@ -339,8 +340,9 @@ func TestFavoriteFacet_LockRefusesRawWrites(t *testing.T) {
 			{
 				Config: cfg,
 				Check: func(*terraform.State) error {
-					for _, q := range []string{edit, remove} {
-						resp := rawLogsGraph(t, ums, q, editVars)
+					for _, q := range []string{edit, remove, add} {
+						resp := rawLogsGraph(t, ums, q, map[string]any{"displayName": "Pod", "facetGroup": "Kubernetes",
+							"facet": "@x", "datatype": "string", "editInfo": map[string]any{"newSource": "ui"}})
 						if !strings.Contains(resp, "Managed by Terraform") || !strings.Contains(resp, client.ConfigGraphQLCodeManagedByTerraform) {
 							return fmt.Errorf("%s without the header: %s, want the lock's refusal", q, resp)
 						}

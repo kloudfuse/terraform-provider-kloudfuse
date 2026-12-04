@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"fmt"
+
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
 
@@ -8,7 +10,9 @@ import (
 // addFavoriteFacet, editFavoriteFacet and removeFavoriteFacet, with their
 // quirks: an add over an existing (display name, group) changes nothing and
 // answers true; a remove of a missing one answers true; an edit's
-// newFolderUid "" is "no change". The lock is on edit and remove.
+// newFolderUid "" is "no change"; an edit of a missing one answers true; a
+// rename onto an existing one is a conflict. The lock is on every write
+// (add: the new key; edit: the old key, and the new one on a rename).
 
 type fakeFavoriteFacets struct {
 	// facets by client.FavoriteFacetKey.
@@ -61,13 +65,16 @@ func init() {
 		}
 		return out, nil
 	})
-	registerLogsOp("addFavoriteFacet", func(f *fakeUMS, vars map[string]any, _ bool) (any, *configErr) {
+	registerLogsOp("addFavoriteFacet", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
 		s := favoriteFacetState(f)
 		dn, group := str(vars, "displayName"), str(vars, "facetGroup")
 		if dn == "" || group == "" {
 			return nil, &configErr{msg: "facet group and displayName cannot be empty"}
 		}
 		key := client.FavoriteFacetKey(dn, group)
+		if e := f.logsLocked(client.ManagedTypeFavoriteFacet, key, terraform); e != nil {
+			return nil, e
+		}
 		if s.facets[key] != nil {
 			return true, nil // ON CONFLICT DO NOTHING
 		}
@@ -84,14 +91,34 @@ func init() {
 			return nil, e
 		}
 		var edit struct {
-			NewSource    *string `json:"newSource"`
-			NewFolderUID *string `json:"newFolderUid"`
+			NewDisplayName string  `json:"newDisplayName"`
+			NewGroup       string  `json:"newGroup"`
+			NewSource      *string `json:"newSource"`
+			NewFolderUID   *string `json:"newFolderUid"`
 		}
 		_ = decodeVar(vars, "editInfo", &edit)
 		_ = decodeVar(vars, "editInfo", &s.lastEdit)
 		ff := s.facets[key]
 		if ff == nil {
-			return nil, &configErr{msg: "favorite facet not found"}
+			return true, nil // an update matching no rows answers true
+		}
+		newDN, newGroup := ff.DisplayName, ff.Group
+		if edit.NewDisplayName != "" {
+			newDN = edit.NewDisplayName
+		}
+		if edit.NewGroup != "" {
+			newGroup = edit.NewGroup
+		}
+		if newKey := client.FavoriteFacetKey(newDN, newGroup); newKey != key {
+			if e := f.logsLocked(client.ManagedTypeFavoriteFacet, newKey, terraform); e != nil {
+				return nil, e
+			}
+			if s.facets[newKey] != nil {
+				return nil, &configErr{msg: fmt.Sprintf("favorite facet %q already exists in group %q", newDN, newGroup), code: "CONFLICT"}
+			}
+			delete(s.facets, key)
+			ff.DisplayName, ff.Group = newDN, newGroup
+			s.facets[newKey] = ff
 		}
 		if edit.NewSource != nil {
 			ff.Source = *edit.NewSource

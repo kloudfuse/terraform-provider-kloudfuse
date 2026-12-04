@@ -526,7 +526,9 @@ func TestAccLookupTable(t *testing.T) {
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	name := "tf_acc_lookup_" + suffix
 	dir := t.TempDir()
-	csv := writeCSV(t, dir, "rows.csv", "code,label\na,Alpha\nb,Beta\n")
+	// Columns and primary key out of alphabetical order: the empty plan
+	// after the create shows Kloudfuse reports them in the order given.
+	csv := writeCSV(t, dir, "rows.csv", "zone,code,label\nz1,a,Alpha\nz1,b,Beta\n")
 	cfg := func(folder string) string {
 		return `
 resource "kloudfuse_folder" "a" {
@@ -536,8 +538,9 @@ resource "kloudfuse_folder" "a" {
 resource "kloudfuse_lookup_table" "test" {
   table_name          = "` + name + `"
   file                = "` + filepath.ToSlash(csv) + `"
-  primary_key_columns = ["code"]
+  primary_key_columns = ["zone", "code"]
   dimensions = [
+    { name = "zone", type = "STRING" },
     { name = "code", type = "STRING" },
     { name = "label", type = "STRING" },
   ]
@@ -557,6 +560,8 @@ resource "kloudfuse_lookup_table" "test" {
 					resource.TestCheckResourceAttr(lookupTableAddr, "managed", "true"),
 					resource.TestCheckResourceAttr(lookupTableAddr, "id", name),
 					resource.TestCheckResourceAttrPair(lookupTableAddr, "folder", "kloudfuse_folder.a", "uid"),
+					resource.TestCheckResourceAttr(lookupTableAddr, "dimensions.0.name", "zone"),
+					resource.TestCheckResourceAttr(lookupTableAddr, "primary_key_columns.0", "zone"),
 					func(*terraform.State) error {
 						for _, q := range []string{edit, del} {
 							resp := testAccLogsGraph(t, q, map[string]any{"tableName": name, "editInfo": map[string]any{"newFolderUid": ""}})
@@ -568,6 +573,8 @@ resource "kloudfuse_lookup_table" "test" {
 					},
 				),
 			},
+			// Read back from Kloudfuse, the columns and the primary key keep
+			// their order: no change planned.
 			{Config: cfg("kloudfuse_folder.a.uid"), PlanOnly: true},
 			{
 				PreConfig: func() {
@@ -590,7 +597,7 @@ resource "kloudfuse_lookup_table" "test" {
 				),
 			},
 			{
-				PreConfig:        func() { writeCSV(t, dir, "rows.csv", "code,label\na,Alpha\nb,Beta\nc,Gamma\n") },
+				PreConfig:        func() { writeCSV(t, dir, "rows.csv", "zone,code,label\nz1,a,Alpha\nz1,b,Beta\nz2,c,Gamma\n") },
 				Config:           cfg("kloudfuse_folder.a.uid"),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(lookupTableAddr, plancheck.ResourceActionUpdate)}},
 			},
