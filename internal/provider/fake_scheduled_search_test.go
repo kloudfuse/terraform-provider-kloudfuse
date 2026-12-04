@@ -12,7 +12,8 @@ import (
 // The fake's scheduled searches: logs-query-service's getScheduledSearch,
 // listScheduledSearches, createScheduledSearch, editScheduledSearch,
 // deleteScheduledSearch, pauseScheduledSearch and resumeScheduledSearch,
-// with its validation and messages, and the lock on every write but create.
+// with its validation and messages, and the lock on every write
+// (runScheduledSearchNow, which isn't locked, isn't served).
 
 type fakeScheduledSearches struct {
 	searches map[string]*client.ScheduledSearch
@@ -171,7 +172,7 @@ func init() {
 		}
 		return out, nil
 	})
-	registerLogsOp("createScheduledSearch", func(f *fakeUMS, vars map[string]any, _ bool) (any, *configErr) {
+	registerLogsOp("createScheduledSearch", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
 		st := scheduledSearchState(f)
 		var in struct {
 			Name            string                     `json:"name"`
@@ -208,6 +209,9 @@ func init() {
 			return nil, e
 		}
 		if e := fakeValidateThreshold(in.Threshold); e != nil {
+			return nil, e
+		}
+		if e := f.logsLocked(client.ManagedTypeScheduledSearch, in.Name, terraform); e != nil {
 			return nil, e
 		}
 		if st.searches[in.Name] != nil {

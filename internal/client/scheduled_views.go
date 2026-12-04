@@ -57,7 +57,8 @@ func (c *Client) GetScheduledView(ctx context.Context, name string) (*ScheduledV
 func (c *Client) CreateScheduledView(ctx context.Context, name, query, folderUID string, startTime *time.Time) error {
 	vars := map[string]any{"viewName": name, "fuseQlQuery": query, "folderUid": folderUID}
 	if startTime != nil {
-		vars["startTime"] = startTime.Format(time.RFC3339Nano)
+		// In UTC: the column is a timestamp without time zone.
+		vars["startTime"] = startTime.UTC().Format(time.RFC3339Nano)
 	}
 	var ok bool
 	q := `mutation($viewName: String!, $fuseQlQuery: String!, $folderUid: String, $startTime: Time) { createScheduledView(viewName: $viewName, fuseQlQuery: $fuseQlQuery, folderUid: $folderUid, startTime: $startTime) }`

@@ -434,6 +434,9 @@ func TestScheduledSearch_LockRefusesRawWrites(t *testing.T) {
 						{`mutation($name: String!) { pauseScheduledSearch(name: $name) { status } }`, vars},
 						{`mutation($name: String!) { resumeScheduledSearch(name: $name) { status } }`, vars},
 						{`mutation($name: String!) { deleteScheduledSearch(name: $name) }`, vars},
+						{`mutation($input: CreateScheduledSearchInput!) { createScheduledSearch(input: $input) { name } }`,
+							map[string]any{"input": map[string]any{"name": name, "query": "* | count", "timeRangeOffset": "1h", "schedule": "0 0 * * * *",
+								"folderUid": "", "contactPoint": map[string]any{"email": map[string]any{"recipients": []string{"a@example.com"}}}}}},
 					} {
 						resp := rawLogsGraph(t, ums, q.query, q.vars)
 						if !strings.Contains(resp, "Managed by Terraform") || !strings.Contains(resp, client.ConfigGraphQLCodeManagedByTerraform) {

@@ -220,6 +220,12 @@ func TestScheduledView_StartTime(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(scheduledViewAddr, "start_time", "2026-11-01T01:00:00+01:00"),
 					checkScheduledView(ums, name, func(v *fakeScheduledView) error {
+						var last map[string]any
+						ums.withScheduledViews(func(s *fakeScheduledViews) { last = s.lastCreate })
+						// Sent in UTC: the column has no time zone.
+						if last["startTime"] != "2026-11-01T00:00:00Z" {
+							return fmt.Errorf("sent startTime %v, want it in UTC", last["startTime"])
+						}
 						if !v.start.Equal(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)) {
 							return fmt.Errorf("stored start %s", v.start)
 						}
@@ -453,6 +459,9 @@ func TestScheduledView_LockRefusesRawWrites(t *testing.T) {
 						{`mutation($viewName: String!) { resumeScheduledView(viewName: $viewName) }`, vars},
 						{`mutation($viewName: String!) { stopScheduledView(viewName: $viewName) }`, vars},
 						{`mutation($viewName: String!) { deleteScheduledView(viewName: $viewName) }`, vars},
+						// Create too (it's checked after the definition is validated).
+						{`mutation($viewName: String!, $fuseQlQuery: String!) { createScheduledView(viewName: $viewName, fuseQlQuery: $fuseQlQuery) }`,
+							map[string]any{"viewName": name, "fuseQlQuery": "* | timeslice 1m | count by (_timeslice)"}},
 					} {
 						resp := rawLogsGraph(t, ums, q.query, q.vars)
 						if !strings.Contains(resp, "Managed by Terraform") || !strings.Contains(resp, client.ConfigGraphQLCodeManagedByTerraform) {
@@ -589,4 +598,14 @@ resource "kloudfuse_scheduled_view" "test" {
 			{ResourceName: scheduledViewAddr, ImportState: true, ImportStateVerify: true},
 		},
 	})
+}
+
+// As logs-query-service#1041: editing a missing view is refused.
+func TestScheduledView_FakeEditMissing(t *testing.T) {
+	ums := newFakeUMS(t)
+	resp := rawLogsGraph(t, ums, `mutation($viewName: String!, $editInfo: EditScheduledViewInput!) { editScheduledView(viewName: $viewName, editInfo: $editInfo) }`,
+		map[string]any{"viewName": "nope", "editInfo": map[string]any{"newFolderUid": "f1"}})
+	if !strings.Contains(resp, `Scheduled view \"nope\" does not exist`) {
+		t.Fatalf("edit of a missing view: %s", resp)
+	}
 }

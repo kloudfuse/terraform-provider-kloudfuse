@@ -300,8 +300,8 @@ func (r *ScheduledViewResource) Update(ctx context.Context, req resource.UpdateR
 			resp.Diagnostics.AddError("Failed to move scheduled view", scheduledWriteError(err))
 			return
 		}
-		// editScheduledView answers true even where it has nowhere to keep
-		// the folder: check it took.
+		// Releases before logs-query-service#1041 answer true without
+		// keeping the folder when folder mapping is off: check it took.
 		v, err := r.client.GetScheduledView(ctx, name)
 		switch {
 		case err != nil:
@@ -313,7 +313,7 @@ func (r *ScheduledViewResource) Update(ctx context.Context, req resource.UpdateR
 		case v.Folder() != folder:
 			resp.Diagnostics.AddError("Scheduled view not moved",
 				fmt.Sprintf("logs-query-service accepted the move of scheduled view %q to folder %q, but the view is "+
-					"still in folder %q. Folder moves need folder mapping (and RBAC) enabled in logs-query-service.",
+					"still in folder %q. This logs-query-service release may not keep a view's folder without folder mapping; upgrade Kloudfuse.",
 					name, folder, v.Folder()))
 			plan.Folder = types.StringValue(v.Folder())
 		}

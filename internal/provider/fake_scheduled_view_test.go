@@ -12,9 +12,9 @@ import (
 // The fake's scheduled views: logs-query-service's getScheduledView,
 // createScheduledView, editScheduledView, deleteScheduledView,
 // pauseScheduledView, resumeScheduledView and stopScheduledView, with its
-// validation and messages, and the lock on every write but create. As in
-// logs-query-service, delete, pause, stop and edit of a missing view answer
-// true; resume refuses.
+// validation and messages, and the lock on every write. As in
+// logs-query-service, delete, pause and stop of a missing view answer true;
+// edit and resume refuse.
 
 type fakeScheduledView struct {
 	name, query, folder string
@@ -27,8 +27,9 @@ type fakeScheduledViews struct {
 	views map[string]*fakeScheduledView
 	// lastCreate is the variables of the last create.
 	lastCreate map[string]any
-	// noFolderMapping makes editScheduledView the no-op it is when
-	// logs-query-service's folder mapping is off.
+	// noFolderMapping makes editScheduledView answer true without moving
+	// the view (as before logs-query-service#1041 with folder mapping off),
+	// to exercise the provider's check that a move took.
 	noFolderMapping bool
 	// writes counts the mutations that changed something.
 	writes int
@@ -70,7 +71,7 @@ func init() {
 		}
 		return fakeScheduledViewOut(v), nil
 	})
-	registerLogsOp("createScheduledView", func(f *fakeUMS, vars map[string]any, _ bool) (any, *configErr) {
+	registerLogsOp("createScheduledView", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
 		st := scheduledViewState(f)
 		var in struct {
 			ViewName    string  `json:"viewName"`
@@ -88,6 +89,10 @@ func init() {
 		}
 		if !fakeViewAggregationRE.MatchString(in.FuseQlQuery) {
 			return nil, &configErr{msg: "view expression needs to have an aggregation"}
+		}
+		// The lock is checked after ValidateViewDefinition.
+		if e := f.logsLocked(client.ManagedTypeScheduledView, in.ViewName, terraform); e != nil {
+			return nil, e
 		}
 		if st.views[in.ViewName] != nil {
 			return nil, &configErr{msg: fmt.Sprintf("scheduled view with name %q already exists", in.ViewName)}
@@ -119,7 +124,11 @@ func init() {
 			NewFolderUID *string `json:"newFolderUid"`
 		}
 		_ = decodeVar(vars, "editInfo", &info)
-		if v := st.views[n]; v != nil && info.NewFolderUID != nil && !st.noFolderMapping {
+		v := st.views[n]
+		if v == nil {
+			return nil, &configErr{msg: fmt.Sprintf("Scheduled view %q does not exist", n)}
+		}
+		if info.NewFolderUID != nil && !st.noFolderMapping {
 			v.folder = strings.TrimSpace(*info.NewFolderUID)
 			st.writes++
 		}
