@@ -1,11 +1,14 @@
 package provider
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
+	"testing"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -35,7 +38,7 @@ func registerConfigOp(field string, op configOp) {
 
 // configLocked is config-mgmt-service's lock: a marked object written
 // without the managed-by header is refused, as checkManaged does.
-func (f *fakeUMS) configLocked(typ, name string, terraform bool) *configErr { //nolint:unparam // each resource's fake passes its own type
+func (f *fakeUMS) configLocked(typ, name string, terraform bool) *configErr {
 	if f.markers[typ+"/"+name] && !terraform {
 		return &configErr{msg: "Managed by Terraform. Change it in Terraform, or ask an admin to detach it.", code: client.ConfigGraphQLCodeManagedByTerraform}
 	}
@@ -121,4 +124,24 @@ func (f *fakeUMS) serveConfigGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{root: res}})
+}
+
+// rawConfigGraph sends a GraphQL request to the fake as the UI would: without
+// the managed-by header.
+func rawConfigGraph(t *testing.T, ums *fakeUMS, query string, vars map[string]any) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"query": query, "variables": vars})
+	req, err := http.NewRequest(http.MethodPost, ums.URL()+"/config/graph/api", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b)
 }

@@ -21,11 +21,6 @@ type fakeRateControl struct {
 	ops []string
 }
 
-// rcMarkerType is the marker type the fake's writes check. (A variable, so
-// configLocked doesn't look single-purpose to unparam until the other wave 3
-// resources' fakes call it too.)
-var rcMarkerType = client.ManagedTypeRateControlPolicy
-
 func (f *fakeUMS) rateControl() *fakeRateControl {
 	return configState(f, "rate_control", func() *fakeRateControl {
 		return &fakeRateControl{policies: map[string]*client.RateControlPolicy{}, rules: map[string][]client.RateControlLabelRule{}}
@@ -78,7 +73,7 @@ func init() {
 		if !slices.Contains(client.RateControlStreamTypes, p.StreamType) {
 			return nil, &configErr{msg: fmt.Sprintf("Value %q does not exist in \"StreamType!\" enum.", p.StreamType)}
 		}
-		if gerr := f.configLocked(rcMarkerType, p.StreamType, terraform); gerr != nil {
+		if gerr := f.configLocked(client.ManagedTypeRateControlPolicy, p.StreamType, terraform); gerr != nil {
 			return nil, gerr
 		}
 		if p.DefaultClass == nil || p.DefaultClass.Name != client.RateControlDefaultClass {
@@ -113,7 +108,7 @@ func init() {
 		if in.LabelRules == nil {
 			return nil, &configErr{msg: "must be defined: labelRules"}
 		}
-		if gerr := f.configLocked(rcMarkerType, in.StreamType, terraform); gerr != nil {
+		if gerr := f.configLocked(client.ManagedTypeRateControlPolicy, in.StreamType, terraform); gerr != nil {
 			return nil, gerr
 		}
 		for _, r := range in.LabelRules {
@@ -139,7 +134,7 @@ func init() {
 	})
 	registerConfigOp("deleteRateControlPolicy", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
 		st, _ := vars["streamType"].(string)
-		if gerr := f.configLocked(rcMarkerType, st, terraform); gerr != nil {
+		if gerr := f.configLocked(client.ManagedTypeRateControlPolicy, st, terraform); gerr != nil {
 			return nil, gerr
 		}
 		s := f.rateControl()
@@ -150,7 +145,7 @@ func init() {
 	})
 	registerConfigOp("deleteRateControlClassLabelRules", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
 		st, _ := vars["streamType"].(string)
-		if gerr := f.configLocked(rcMarkerType, st, terraform); gerr != nil {
+		if gerr := f.configLocked(client.ManagedTypeRateControlPolicy, st, terraform); gerr != nil {
 			return nil, gerr
 		}
 		s := f.rateControl()

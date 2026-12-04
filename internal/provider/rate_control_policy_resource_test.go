@@ -1,11 +1,8 @@
 package provider
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -482,26 +479,6 @@ func TestRateControlPolicy_DeletedOutsideTerraform(t *testing.T) {
 	})
 }
 
-// rawConfigGraph posts to the fake's config-mgmt-service as the UI would:
-// without the managed-by header.
-func rawConfigGraph(t *testing.T, url, query string, vars map[string]any) string {
-	t.Helper()
-	body, _ := json.Marshal(map[string]any{"query": query, "variables": vars})
-	req, err := http.NewRequest("POST", url+"/config/graph/api", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer test-token")
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	return string(b)
-}
-
 func TestRateControlPolicy_Lock(t *testing.T) {
 	ums := newFakeUMS(t)
 	cfg := rcConfig(ums.URL(), `
@@ -530,7 +507,7 @@ func TestRateControlPolicy_Lock(t *testing.T) {
 						{`mutation($streamType: StreamType!) { deleteRateControlPolicy(streamType: $streamType) }`, map[string]any{"streamType": "EVENTS"}},
 						{`mutation($streamType: StreamType!) { deleteRateControlClassLabelRules(streamType: $streamType) }`, map[string]any{"streamType": "EVENTS"}},
 					} {
-						if resp := rawConfigGraph(t, ums.URL(), w.q, w.vars); !strings.Contains(resp, client.ConfigGraphQLCodeManagedByTerraform) {
+						if resp := rawConfigGraph(t, ums, w.q, w.vars); !strings.Contains(resp, client.ConfigGraphQLCodeManagedByTerraform) {
 							return fmt.Errorf("a write without the managed-by header: %s, want the lock's refusal", resp)
 						}
 					}
