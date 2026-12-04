@@ -576,12 +576,25 @@ func TestAccArchives(t *testing.T) {
 		}
 		return applyArchiveChanges(ctx, c, planArchiveChanges(have, want))
 	}
+	// The archive list's lock state before the test, put back afterwards.
+	wasManaged, err := c.IsManagedObject(t.Context(), client.ManagedTypeArchiveConfig, client.ArchiveConfigMarkerName)
+	if err != nil {
+		t.Fatalf("reading the archive list's Managed by Terraform marker: %v", err)
+	}
 	t.Cleanup(func() {
 		// t.Context() is canceled before cleanups run.
 		ctx := context.WithoutCancel(t.Context())
-		_ = c.DetachManagedObject(ctx, client.ManagedTypeArchiveConfig, client.ArchiveConfigMarkerName)
 		if err := restore(ctx); err != nil {
 			t.Errorf("RESTORING THE ORIGINAL ARCHIVES FAILED; restore them by hand: %v", err)
+		}
+		var markErr error
+		if wasManaged {
+			markErr = c.MarkManagedObject(ctx, client.ManagedTypeArchiveConfig, client.ArchiveConfigMarkerName)
+		} else {
+			markErr = c.DetachManagedObject(ctx, client.ManagedTypeArchiveConfig, client.ArchiveConfigMarkerName)
+		}
+		if markErr != nil {
+			t.Errorf("RESTORING THE ARCHIVE LIST'S MARKER FAILED (managed before the test: %t); fix it by hand: %v", wasManaged, markErr)
 		}
 	})
 

@@ -313,7 +313,18 @@ func (f *fakeUMS) createArchive(w http.ResponseWriter, r *http.Request, s *fakeA
 			archiveErr(w, http.StatusConflict, "archive already exists with a differing definition")
 			return
 		}
-		writeArchiveJSON(w, http.StatusOK, s.json(i))
+		// Like archive-writer, a re-create that differs only in priority
+		// moves the existing archive there.
+		if p != i {
+			if p > len(s.list)-1 {
+				archiveErr(w, http.StatusBadRequest, "priority out of range")
+				return
+			}
+			s.list = append(s.list[:i], s.list[i+1:]...)
+			s.list = append(s.list[:p], append([]*fakeArchive{e}, s.list[p:]...)...)
+			s.ops = append(s.ops, fmt.Sprintf("move %s@%d", name, p))
+		}
+		writeArchiveJSON(w, http.StatusOK, s.json(p))
 		return
 	}
 	if p > len(s.list) {
@@ -417,4 +428,37 @@ func rawArchiveRequest(t *testing.T, ums *fakeUMS, method, path string, body any
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b)
+}
+
+// A re-create of an identical archive at another priority moves it, as
+// archive-writer does (a create racing the provider's list lands there).
+func TestFakeArchives_IdenticalCreateMoves(t *testing.T) {
+	ums := newFakeUMS(t)
+	c, err := client.New(client.Config{URL: ums.URL(), Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, n := range []string{"a", "b", "c"} {
+		if _, err := c.CreateArchive(t.Context(), client.ArchiveCreate{Name: n, Prefix: n, Priority: i, IndexLogs: true, CompressionFormat: "zstd"}); err != nil {
+			t.Fatalf("create %s: %v", n, err)
+		}
+	}
+	got, err := c.CreateArchive(t.Context(), client.ArchiveCreate{Name: "c", Prefix: "c", Priority: 0, IndexLogs: true, CompressionFormat: "zstd"})
+	if err != nil {
+		t.Fatalf("re-create c at 0: %v", err)
+	}
+	if got.Priority != 0 {
+		t.Errorf("re-created archive priority = %d, want 0", got.Priority)
+	}
+	list, err := c.ListArchives(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for _, a := range list {
+		order = append(order, a.Name)
+	}
+	if strings.Join(order, ",") != "c,a,b" {
+		t.Errorf("order after the move = %v, want [c a b]", order)
+	}
 }
