@@ -35,7 +35,7 @@ var (
 var nameNoSlashTrimmed = []validator.String{
 	stringvalidator.LengthBetween(1, 190),
 	stringvalidator.RegexMatches(regexp.MustCompile(`^[^/]+$`), `must not contain "/"`),
-	stringvalidator.RegexMatches(regexp.MustCompile(`^\S(.*\S)?$`), "must not start or end with whitespace"),
+	trimmedName{},
 }
 
 // NewServiceAccountResource returns the kloudfuse_service_account resource.

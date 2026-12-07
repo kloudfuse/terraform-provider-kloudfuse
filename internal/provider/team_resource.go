@@ -108,8 +108,7 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 						`may contain only letters, digits, spaces and _ - ( ) . : @ & # , (not "/" or "\")`),
 					// UMS trims names, so " ops" would be stored as "ops" (permanent
 					// drift) and "   " rejected only at apply.
-					stringvalidator.RegexMatches(regexp.MustCompile(`^\S(.*\S)?$`),
-						"must not start or end with whitespace"),
+					trimmedName{},
 				},
 			},
 			"email": schema.StringAttribute{

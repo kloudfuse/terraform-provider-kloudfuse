@@ -99,7 +99,7 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 					// As the Kloudfuse UI's policy form: it trims names, and
 					// /admin/policies/new is its create page, so a policy
 					// called "new" could never be opened there.
-					stringvalidator.RegexMatches(regexp.MustCompile(`^\S(.*\S)?$`), "must not start or end with whitespace"),
+					trimmedName{},
 					stringvalidator.NoneOf("new"),
 				},
 			},

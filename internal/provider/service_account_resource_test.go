@@ -173,6 +173,7 @@ func TestServiceAccountResource_NameValidation(t *testing.T) {
 		"slash":    {"a/b", `must not contain "/"`},
 		"leading":  {" ci", `must not start or end with whitespace`},
 		"trailing": {"ci ", `must not start or end with whitespace`},
+		"nbsp":     {"\u00a0x", `must not start or end with whitespace`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{
