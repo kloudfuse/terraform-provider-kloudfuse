@@ -87,7 +87,7 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Unique policy name, without `/`. Policies can't be renamed: changing it replaces the policy " +
+				MarkdownDescription: "Unique policy name, without `/` or surrounding whitespace, and not `new`. Policies can't be renamed: changing it replaces the policy " +
 					"and drops its assignments, which Terraform re-adds where they are managed.",
 				Required:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
@@ -96,6 +96,11 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 					// UMS routes on the decoded path, so a name containing "/"
 					// can be created but never read, updated or deleted.
 					stringvalidator.RegexMatches(regexp.MustCompile(`^[^/]+$`), `must not contain "/"`),
+					// As the Kloudfuse UI's policy form: it trims names, and
+					// /admin/policies/new is its create page, so a policy
+					// called "new" could never be opened there.
+					stringvalidator.RegexMatches(regexp.MustCompile(`^\S(.*\S)?$`), "must not start or end with whitespace"),
+					stringvalidator.NoneOf("new"),
 				},
 			},
 			"type": schema.StringAttribute{

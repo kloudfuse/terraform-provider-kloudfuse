@@ -307,12 +307,13 @@ resource "kloudfuse_team" "test" {
 
 func TestTeamResource_NameValidation(t *testing.T) {
 	for name, tc := range map[string]struct{ name, want string }{
-		"slash":    {"a/b", `not "/"`},
-		"too long": {string(make([]byte, 129)), `length`},
-		"bad char": {"team!", `may contain only`},
-		"spaces":   {"   ", `must not start or end with whitespace`},
-		"leading":  {" ops", `must not start or end with whitespace`},
-		"trailing": {"ops ", `must not start or end with whitespace`},
+		"slash":     {"a/b", `not "/"`},
+		"too long":  {string(make([]byte, 129)), `length`},
+		"bad char":  {"team!", `may contain only`},
+		"backslash": {`a\\b`, `may contain only`},
+		"spaces":    {"   ", `must not start or end with whitespace`},
+		"leading":   {" ops", `must not start or end with whitespace`},
+		"trailing":  {"ops ", `must not start or end with whitespace`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := tc.name
