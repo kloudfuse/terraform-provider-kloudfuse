@@ -22,9 +22,54 @@ export KLOUDFUSE_URL=https://<your install>
 export KLOUDFUSE_TOKEN=<an admin service account's token>
 ```
 
-Install the provider from the release zip through a filesystem mirror (test
-P4), or point `dev_overrides` at a local build (`go install .` in the provider
-repo, and `TF_CLI_CONFIG_FILE` naming a CLI config with the override).
+Install the provider in one of two ways.
+
+**From the release zip** (what users do, and test P4). Download
+`terraform-provider-kloudfuse_<version>_<os>_<arch>.zip` from a release (or
+the GoReleaser snapshot artifact of the Release workflow) and put it, still
+zipped and not renamed, in a filesystem mirror:
+
+```sh
+mkdir -p ~/kf-mirror/registry.terraform.io/kloudfuse/kloudfuse
+cp terraform-provider-kloudfuse_*.zip ~/kf-mirror/registry.terraform.io/kloudfuse/kloudfuse/
+cat > ~/kf-mirror.tfrc <<EOF
+provider_installation {
+  filesystem_mirror {
+    path    = "$HOME/kf-mirror"
+    include = ["kloudfuse/kloudfuse"]
+  }
+  direct {
+    exclude = ["kloudfuse/kloudfuse"]
+  }
+}
+EOF
+export TF_CLI_CONFIG_FILE=~/kf-mirror.tfrc
+```
+
+Then `terraform init` as below. To test a new zip, replace it in the mirror and
+run `terraform init -upgrade` (delete `.terraform.lock.hcl` first if the
+version number didn't change: the lock file holds the old zip's checksum).
+
+**From a local build** (for testing a branch). Build and install the binary,
+and point `dev_overrides` at it:
+
+```sh
+cd <provider repo> && go install .
+cat > ~/kf-dev.tfrc <<EOF
+provider_installation {
+  dev_overrides {
+    "kloudfuse/kloudfuse" = "$(go env GOPATH)/bin"
+  }
+  direct {}
+}
+EOF
+export TF_CLI_CONFIG_FILE=~/kf-dev.tfrc
+```
+
+With `dev_overrides`, skip `terraform init` (it fails, since the provider isn't
+published) and run `plan` and `apply` directly; Terraform warns that the
+override is in use. Run `go install .` again after each change. `negative/run.sh`
+notices the override and skips init by itself.
 
 ## 1. Create
 
@@ -33,7 +78,7 @@ install. On the test cluster, set them all:
 
 ```sh
 cd main
-terraform init
+terraform init   # skip with dev_overrides
 terraform apply \
   -var member_email=<a non-admin user who has signed in> \
   -var ui_team=<a team created in the UI> \
@@ -120,7 +165,7 @@ Then:
 
 ```sh
 cd import
-terraform init
+terraform init   # skip with dev_overrides
 terraform plan -generate-config-out=generated.tf
 ```
 
