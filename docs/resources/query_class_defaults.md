@@ -3,12 +3,12 @@
 page_title: "kloudfuse_query_class_defaults Resource - kloudfuse"
 subcategory: ""
 description: |-
-  The cluster-wide query priority and timeout defaults: the floor of the resolution chain, used when no user, team or service account row applies. There is one per install, so declare this resource once. It owns all rows: rows not listed are removed, except the * row of each class, which can't be removed and so must be listed for interactive, machine and scheduled. Destroying the resource stops managing the defaults and leaves the current values in place.
+  The cluster-wide query priority and timeout defaults: the floor of the resolution chain, used when no user, team or service account row applies. There is one per install, so declare this resource once. It owns all rows: rows not listed are removed, except the * row of each class, which can't be removed and so must be listed for interactive, machine and scheduled. While Terraform manages them, the defaults are locked: the Global Query Priorities page can't change them. Destroying the resource stops managing the defaults, removes the lock and leaves the current values in place.
 ---
 
 # kloudfuse_query_class_defaults (Resource)
 
-The cluster-wide query priority and timeout defaults: the floor of the resolution chain, used when no user, team or service account row applies. There is one per install, so declare this resource once. It owns all rows: rows not listed are removed, except the `*` row of each class, which can't be removed and so must be listed for `interactive`, `machine` and `scheduled`. Destroying the resource stops managing the defaults and leaves the current values in place.
+The cluster-wide query priority and timeout defaults: the floor of the resolution chain, used when no user, team or service account row applies. There is one per install, so declare this resource once. It owns all rows: rows not listed are removed, except the `*` row of each class, which can't be removed and so must be listed for `interactive`, `machine` and `scheduled`. While Terraform manages them, the defaults are locked: the Global Query Priorities page can't change them. Destroying the resource stops managing the defaults, removes the lock and leaves the current values in place.
 
 ## Example Usage
 
@@ -34,6 +34,7 @@ resource "kloudfuse_query_class_defaults" "this" {
 ### Read-Only
 
 - `id` (String) Always `class-defaults`.
+- `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
 
 <a id="nestedatt--slots"></a>
 ### Nested Schema for `slots`

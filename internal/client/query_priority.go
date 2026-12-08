@@ -99,3 +99,19 @@ func (c *Client) GetClassDefaults(ctx context.Context) (QuerySlots, error) {
 func (c *Client) UpdateClassDefaults(ctx context.Context, update QuerySlotsUpdate) error {
 	return c.DoOnce(ctx, http.MethodPut, classDefaultsPath, nil, update, nil)
 }
+
+// Markers for query priority. user-mgmt-service locks the class defaults as
+// one object, and each owner's rows by their own key, so rows Terraform sets
+// on a user, team or service account it doesn't otherwise manage still lock.
+const (
+	ManagedTypeQueryClassDefaults = "query_class_defaults"
+	// QueryClassDefaultsMarkerName is the class defaults' singleton name.
+	QueryClassDefaultsMarkerName = "default"
+	// ManagedTypeQueryPriority is keyed QueryPriorityKey(entityType, name).
+	ManagedTypeQueryPriority = "query_priority"
+)
+
+// QueryPriorityKey is the query_priority marker name of one owner's rows:
+// "<entity type>:<name>", with user-mgmt-service's entity type ("group" for
+// a team).
+func QueryPriorityKey(entityType, name string) string { return entityType + ":" + name }

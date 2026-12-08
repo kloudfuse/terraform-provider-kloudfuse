@@ -1600,7 +1600,8 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypeFavoriteFacet: true, client.ManagedTypeLookupTable: true,
 	client.ManagedTypeRumApplication: true, client.ManagedTypeRumCustomFacet: true,
 	client.ManagedTypeArchiveConfig: true, client.ManagedTypeLlmModelPrice: true,
-	client.ManagedTypeSavedQuery: true,
+	client.ManagedTypeSavedQuery:         true,
+	client.ManagedTypeQueryClassDefaults: true, client.ManagedTypeQueryPriority: true,
 }
 
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {

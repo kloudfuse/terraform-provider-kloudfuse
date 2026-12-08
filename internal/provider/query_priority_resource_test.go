@@ -42,6 +42,9 @@ func TestQueryPriorityResource_Lifecycle(t *testing.T) {
 			if r := rows(); len(r) != 0 {
 				return fmt.Errorf("rows left after destroy: %v", r)
 			}
+			if ums.markers[client.ManagedTypeQueryPriority+"/group:payments"] {
+				return fmt.Errorf("query_priority marker left after destroy")
+			}
 			return nil
 		},
 		Steps: []resource.TestStep{
@@ -53,6 +56,14 @@ func TestQueryPriorityResource_Lifecycle(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(qpAddr, "id", "team/payments"),
 					resource.TestCheckResourceAttr(qpAddr, "slots.#", "3"),
+					// The rows lock by their own key.
+					resource.TestCheckResourceAttr(qpAddr, "managed", "true"),
+					func(*terraform.State) error {
+						if !ums.markers[client.ManagedTypeQueryPriority+"/group:payments"] {
+							return fmt.Errorf("query_priority marker not set: %v", ums.markers)
+						}
+						return nil
+					},
 					expectStrings("rows", rows,
 						"interactive/*=high,60000", "interactive/logs=medium,-", "machine/metrics=low,30000"),
 				),
@@ -194,9 +205,12 @@ func TestQueryClassDefaultsResource_Lifecycle(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		CheckDestroy: func(*terraform.State) error {
-			// Destroy leaves the defaults in place.
+			// Destroy leaves the defaults in place, and unlocks them.
 			if r := ums.defaultRows(); len(r) == 0 {
 				return fmt.Errorf("defaults removed on destroy")
+			}
+			if ums.markers[client.ManagedTypeQueryClassDefaults+"/default"] {
+				return fmt.Errorf("class defaults marker left after destroy")
 			}
 			return nil
 		},
@@ -207,6 +221,13 @@ func TestQueryClassDefaultsResource_Lifecycle(t *testing.T) {
     { class = "interactive", stream = "metrics", priority = "high", timeout_ms = 120000 },`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(cdAddr, "id", "class-defaults"),
+					resource.TestCheckResourceAttr(cdAddr, "managed", "true"),
+					func(*terraform.State) error {
+						if !ums.markers[client.ManagedTypeQueryClassDefaults+"/default"] {
+							return fmt.Errorf("class defaults marker not set: %v", ums.markers)
+						}
+						return nil
+					},
 					expectStrings("defaults", ums.defaultRows,
 						"interactive/*=medium,60000", "interactive/metrics=high,120000",
 						"machine/*=low,120000", "scheduled/*=low,300000"),

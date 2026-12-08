@@ -3,12 +3,12 @@
 page_title: "kloudfuse_query_priority Resource - kloudfuse"
 subcategory: ""
 description: |-
-  Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults).
+  Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock.
 ---
 
 # kloudfuse_query_priority (Resource)
 
-Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`).
+Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock.
 
 ## Example Usage
 
@@ -41,6 +41,7 @@ resource "kloudfuse_query_priority" "payments" {
 ### Read-Only
 
 - `id` (String) `<entity_type>/<entity_name>`.
+- `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
 
 <a id="nestedatt--slots"></a>
 ### Nested Schema for `slots`

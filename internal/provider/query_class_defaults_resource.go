@@ -43,8 +43,9 @@ type QueryClassDefaultsResource struct {
 
 // QueryClassDefaultsResourceModel is the resource's state.
 type QueryClassDefaultsResourceModel struct {
-	ID    types.String `tfsdk:"id"`
-	Slots types.Set    `tfsdk:"slots"`
+	ID      types.String `tfsdk:"id"`
+	Slots   types.Set    `tfsdk:"slots"`
+	Managed types.Bool   `tfsdk:"managed"`
 }
 
 func (r *QueryClassDefaultsResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -56,8 +57,9 @@ func (r *QueryClassDefaultsResource) Schema(ctx context.Context, req resource.Sc
 		MarkdownDescription: "The cluster-wide query priority and timeout defaults: the floor of the resolution chain, " +
 			"used when no user, team or service account row applies. There is one per install, so declare this resource " +
 			"once. It owns all rows: rows not listed are removed, except the `*` row of each class, which can't be removed " +
-			"and so must be listed for `interactive`, `machine` and `scheduled`. Destroying the resource stops managing " +
-			"the defaults and leaves the current values in place.",
+			"and so must be listed for `interactive`, `machine` and `scheduled`. While Terraform manages them, the " +
+			"defaults are locked: the Global Query Priorities page can't change them. Destroying the resource stops " +
+			"managing the defaults, removes the lock and leaves the current values in place.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Always `" + classDefaultsID + "`.",
@@ -66,6 +68,7 @@ func (r *QueryClassDefaultsResource) Schema(ctx context.Context, req resource.Sc
 			},
 			"slots": querySlotsAttribute("Rows by class and stream. Both `priority` and `timeout_ms` are required.",
 				defaultClasses, true),
+			"managed": managedAttribute(),
 		},
 	}
 }
@@ -143,6 +146,7 @@ func (r *QueryClassDefaultsResource) Create(ctx context.Context, req resource.Cr
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeQueryClassDefaults, client.QueryClassDefaultsMarkerName, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -159,6 +163,7 @@ func (r *QueryClassDefaultsResource) Read(ctx context.Context, req resource.Read
 	}
 	state.ID = types.StringValue(classDefaultsID)
 	state.Slots = slotsToSet(slotsFromAPI(have), &resp.Diagnostics)
+	state.Managed = readLocked(ctx, r.client, client.ManagedTypeQueryClassDefaults, client.QueryClassDefaultsMarkerName, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -176,12 +181,18 @@ func (r *QueryClassDefaultsResource) Update(ctx context.Context, req resource.Up
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeQueryClassDefaults, client.QueryClassDefaultsMarkerName, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// Delete stops managing the defaults; they always exist, so nothing changes
-// on the server.
+// Delete stops managing the defaults: they always exist, so only the lock
+// is removed.
 func (r *QueryClassDefaultsResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeQueryClassDefaults, client.QueryClassDefaultsMarkerName); err != nil {
+		resp.Diagnostics.AddWarning("Failed to remove the class defaults' Managed by Terraform marker",
+			fmt.Sprintf("Terraform no longer manages the class defaults, but their marker in user-mgmt-service wasn't "+
+				"removed, so the Global Query Priorities page still can't change them: %s", err))
+	}
 }
 
 func (r *QueryClassDefaultsResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {

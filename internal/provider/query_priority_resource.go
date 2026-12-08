@@ -52,6 +52,12 @@ type QueryPriorityResourceModel struct {
 	EntityType types.String `tfsdk:"entity_type"`
 	EntityName types.String `tfsdk:"entity_name"`
 	Slots      types.Set    `tfsdk:"slots"`
+	Managed    types.Bool   `tfsdk:"managed"`
+}
+
+// lockKey is the query_priority marker name of the rows the model names.
+func (m QueryPriorityResourceModel) lockKey() string {
+	return client.QueryPriorityKey(entityTypes[m.EntityType.ValueString()], m.EntityName.ValueString())
 }
 
 func (r *QueryPriorityResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -98,7 +104,9 @@ func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaR
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Query priority and timeout set directly on a user, team or service account. The resource " +
 			"owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's " +
-			"own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`).",
+			"own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages " +
+			"them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't " +
+			"manage the user, team or service account itself. Destroying the resource removes the rows and the lock.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "`<entity_type>/<entity_name>`.",
@@ -123,6 +131,7 @@ func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaR
 				a.Validators = []validator.Set{setvalidator.SizeAtLeast(1)}
 				return a
 			}(),
+			"managed": managedAttribute(),
 		},
 	}
 }
@@ -193,6 +202,7 @@ func (r *QueryPriorityResource) Create(ctx context.Context, req resource.CreateR
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeQueryPriority, plan.lockKey(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -220,6 +230,7 @@ func (r *QueryPriorityResource) Read(ctx context.Context, req resource.ReadReque
 	}
 	state.Slots = slotsToSet(slots, &resp.Diagnostics)
 	state.ID = types.StringValue(state.EntityType.ValueString() + "/" + state.EntityName.ValueString())
+	state.Managed = readLocked(ctx, r.client, client.ManagedTypeQueryPriority, state.lockKey(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -237,6 +248,7 @@ func (r *QueryPriorityResource) Update(ctx context.Context, req resource.UpdateR
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeQueryPriority, plan.lockKey(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -248,18 +260,23 @@ func (r *QueryPriorityResource) Delete(ctx context.Context, req resource.DeleteR
 	}
 	entityType, name := entityTypes[state.EntityType.ValueString()], state.EntityName.ValueString()
 	have, err := r.client.GetQueryPriority(ctx, entityType, name)
-	if err != nil {
-		if !client.IsNotFound(err) {
-			resp.Diagnostics.AddError("Failed to read query priority", err.Error())
+	if err != nil && !client.IsNotFound(err) {
+		resp.Diagnostics.AddError("Failed to read query priority", err.Error())
+		return
+	}
+	if err == nil {
+		if deletes, _ := slotUpdates(nil, slotsFromAPI(have), nil); len(deletes) > 0 {
+			if err := r.client.UpdateQueryPriority(ctx, entityType, name, deletes); err != nil && !client.IsNotFound(err) {
+				resp.Diagnostics.AddError("Failed to remove query priority", err.Error())
+				return
+			}
 		}
-		return
 	}
-	deletes, _ := slotUpdates(nil, slotsFromAPI(have), nil)
-	if len(deletes) == 0 {
-		return
-	}
-	if err := r.client.UpdateQueryPriority(ctx, entityType, name, deletes); err != nil && !client.IsNotFound(err) {
-		resp.Diagnostics.AddError("Failed to remove query priority", err.Error())
+	// The rows are gone (or their owner is); the lock goes with them.
+	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeQueryPriority, state.lockKey()); err != nil {
+		resp.Diagnostics.AddWarning("Failed to remove the query priority's Managed by Terraform marker",
+			fmt.Sprintf("The query priority rows were removed, but their marker in user-mgmt-service wasn't, so the "+
+				"UI still can't set query priority on %s %q: %s", state.EntityType.ValueString(), name, err))
 	}
 }
 
