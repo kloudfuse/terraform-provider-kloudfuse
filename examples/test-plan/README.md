@@ -50,15 +50,15 @@ Then `terraform init` as below. To test a new zip, replace it in the mirror and
 run `terraform init -upgrade` (delete `.terraform.lock.hcl` first if the
 version number didn't change: the lock file holds the old zip's checksum).
 
-**From a local build** (for testing a branch). Build and install the binary,
-and point `dev_overrides` at it:
+**From a local build** (for testing a branch). Build the binary into a
+directory of its own, and point `dev_overrides` at it:
 
 ```sh
-cd <provider repo> && go install .
+(cd <provider repo> && go build -o ~/kf-provider/terraform-provider-kloudfuse .)
 cat > ~/kf-dev.tfrc <<EOF
 provider_installation {
   dev_overrides {
-    "kloudfuse/kloudfuse" = "$(go env GOPATH)/bin"
+    "kloudfuse/kloudfuse" = "$HOME/kf-provider"
   }
   direct {}
 }
@@ -68,8 +68,8 @@ export TF_CLI_CONFIG_FILE=~/kf-dev.tfrc
 
 With `dev_overrides`, skip `terraform init` (it fails, since the provider isn't
 published) and run `plan` and `apply` directly; Terraform warns that the
-override is in use. Run `go install .` again after each change. `negative/run.sh`
-notices the override and skips init by itself.
+override is in use. Run the `go build` line again after each change.
+`negative/run.sh` notices the override and skips init by itself.
 
 ## 1. Create
 
