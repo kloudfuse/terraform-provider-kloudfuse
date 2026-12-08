@@ -1120,6 +1120,8 @@ resource "kloudfuse_message_template" "t" {
   template = "{{ define \"tfacc` + suffix + `\" }}{{ .Status }}{{ end }}"
 }
 
+# Integrations in type order (email, webhook): the order an import lists
+# them in, so the import step's state matches.
 resource "kloudfuse_contact_point" "c" {
   name         = "` + name + `"
   mute_timings = [kloudfuse_mute_timing.m.name]

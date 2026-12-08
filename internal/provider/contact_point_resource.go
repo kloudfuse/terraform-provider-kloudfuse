@@ -625,8 +625,12 @@ func buildIntegration(name string, m IntegrationModel, stored map[string]any) (c
 }
 
 // mergeIntegrations builds the read state: integrations in state order (by
-// uid), then any added outside Terraform. Secrets come from state; settings
-// keep the configured string when every configured key still has its value.
+// uid), then any added outside Terraform, sorted by type and then uid. On
+// import there is no state, so every integration is in that sorted order:
+// Grafana doesn't return a receiver's integrations in the order they were
+// written, so its order would make imports (and generated configuration)
+// differ from run to run. Secrets come from state; settings keep the
+// configured string when every configured key still has its value.
 func mergeIntegrations(prior []IntegrationModel, server []client.ContactPointIntegration, diags *diag.Diagnostics) []IntegrationModel {
 	byUID := map[string]client.ContactPointIntegration{}
 	for _, ci := range server {
@@ -661,10 +665,20 @@ func mergeIntegrations(prior []IntegrationModel, server []client.ContactPointInt
 			add(ci, &prior[i])
 		}
 	}
+	var rest []client.ContactPointIntegration
 	for _, ci := range server {
 		if !used[ci.UID] {
-			add(ci, nil)
+			rest = append(rest, ci)
 		}
+	}
+	sort.SliceStable(rest, func(i, j int) bool {
+		if rest[i].Type != rest[j].Type {
+			return rest[i].Type < rest[j].Type
+		}
+		return rest[i].UID < rest[j].UID
+	})
+	for _, ci := range rest {
+		add(ci, nil)
 	}
 	return out
 }
