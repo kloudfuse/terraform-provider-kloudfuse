@@ -144,8 +144,8 @@ KLOUDFUSE_GATED_TOKEN=<its token> ./run.sh g
 
 Each case under `cases/` must fail with the message in its `expect` file. The
 apply cases (an unknown team member, bad PromQL, a duplicate scheduled search
-name) then destroy what they made, and the script reports anything left
-behind. For the cases with no expected message, it prints the error for you
+name) then destroy what they made. A case whose destroy fails or leaves something
+behind fails too, and the script keeps its state so you can clean up. For the cases with no expected message, it prints the error for you
 to judge.
 
 ## 5. Destroy

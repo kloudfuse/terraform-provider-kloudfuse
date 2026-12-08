@@ -35,14 +35,14 @@ resource "kloudfuse_dashboard" "panels" {
         type    = "timeseries"
         title   = "PromQL"
         gridPos = { h = 8, w = 12, x = 0, y = 0 }
-        targets = [{ refId = "A", expr = "sum(rate(kf_ingester_requests_total[5m]))" }]
+        targets = [{ refId = "A", expr = "sum(rate(kf_ingester_requests_total[5m]))", datasource = { type = "prometheus" } }]
       },
       {
         id      = 2
         type    = "timeseries"
         title   = "Error logs"
         gridPos = { h = 8, w = 12, x = 12, y = 0 }
-        targets = [{ refId = "A", expr = "level=\"error\" | timeslice auto | count by (_timeslice)" }]
+        targets = [{ refId = "A", expr = "level=\"error\" | timeslice auto | count by (_timeslice)", datasource = { type = "kfuseql" } }]
       },
     ]
   })

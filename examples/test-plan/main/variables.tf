@@ -22,6 +22,11 @@ variable "prefix" {
   description = "Put in front of every object's name, so the objects are easy to find and clean up."
   type        = string
   default     = "tp"
+  validation {
+    # It goes into names that allow only letters, digits and underscores.
+    condition     = can(regex("^[a-z][a-z0-9]*$", var.prefix))
+    error_message = "prefix must be lowercase letters and digits, starting with a letter."
+  }
 }
 
 variable "member_email" {

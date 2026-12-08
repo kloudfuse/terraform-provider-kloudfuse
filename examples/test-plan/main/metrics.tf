@@ -5,11 +5,13 @@
 locals {
   slo_folder     = kloudfuse_folder.area["slos"].uid
   metrics_folder = kloudfuse_folder.area["metrics"].uid
+  # SLO names allow only letters, digits and underscores.
+  slo_service = replace(var.apm_service, "/[^A-Za-z0-9_]/", "_")
 }
 
 resource "kloudfuse_slo" "availability" {
   count          = var.apm_service == "" ? 0 : 1
-  name           = "${local.p}_${replace(var.apm_service, "-", "_")}_availability"
+  name           = "${local.p}_${local.slo_service}_availability"
   type           = "Availability"
   service        = data.kloudfuse_apm_service.svc[0]
   objective      = local.update ? 99.5 : 99.9
@@ -21,7 +23,7 @@ resource "kloudfuse_slo" "availability" {
 
 resource "kloudfuse_slo" "latency" {
   count             = var.apm_service == "" ? 0 : 1
-  name              = "${local.p}_${replace(var.apm_service, "-", "_")}_latency"
+  name              = "${local.p}_${local.slo_service}_latency"
   type              = "Latency"
   service           = data.kloudfuse_apm_service.svc[0]
   latency_threshold = 500
