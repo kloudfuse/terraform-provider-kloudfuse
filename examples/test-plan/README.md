@@ -1,0 +1,161 @@
+# Test plan configs
+
+Terraform configs for the provider's end-to-end test plan. One pass is three
+applies and a few plans, rather than one apply per test:
+
+| Stage | Where | Command | Tests |
+|---|---|---|---|
+| 1. Create | `main/` | `terraform apply`, then `terraform plan` (expect no changes) | F1 to F12 create; then L1 to L12 and C1 to C3 in the UI against the same objects |
+| 2. Update | `main/` | `terraform apply -var stage=update`, then `terraform plan -var stage=update` (no changes) | F1 to F12 update and replace |
+| Drift | `main/` | change things in the UI, then `terraform plan -var stage=update` | D5 to D8, D10 |
+| 3. Import | `import/` | `terraform plan -generate-config-out=generated.tf`, `terraform apply`, `terraform plan` (no changes) | D1 to D4 |
+| 4. Negative | `negative/` | `./run.sh` | N1 to N6; G1 to G4 with `KLOUDFUSE_GATED_URL` |
+| 5. Destroy | `main/`, `import/` | `terraform destroy -var stage=update` | D9 |
+
+Every object's name starts with `tp` (`-var prefix=...` to change it), so
+anything a failed run leaves behind is easy to find.
+
+## Setup
+
+```sh
+export KLOUDFUSE_URL=https://<your install>
+export KLOUDFUSE_TOKEN=<an admin service account's token>
+```
+
+Install the provider from the release zip through a filesystem mirror (test
+P4), or point `dev_overrides` at a local build (`go install .` in the provider
+repo, and `TF_CLI_CONFIG_FILE` naming a CLI config with the override).
+
+## 1. Create
+
+The variables, all optional, turn on the parts that need something from the
+install. On the test cluster, set them all:
+
+```sh
+cd main
+terraform init
+terraform apply \
+  -var member_email=<a non-admin user who has signed in> \
+  -var ui_team=<a team created in the UI> \
+  -var apm_service=<a service with traces in the last hour> \
+  -var builtin_model=<a model with a built-in price> \
+  -var manage_archives=true -var manage_remap=true -var manage_rate_control=true \
+  -var 'class_defaults=[{class="interactive",stream="*",priority="medium",timeout_ms=180000}, ...]'
+terraform plan   # same -var flags: expect "No changes"
+```
+
+`manage_archives`, `manage_remap`, `manage_rate_control` and `class_defaults`
+take over objects the whole install shares: creating them replaces what's
+there, and destroying them clears it. Use them only on a test cluster.
+`class_defaults` must be the install's current values (Admin > Query
+Priority), so the apply locks them without changing them. `rum=false` and
+`llm_model_price=false` skip those areas on an install without them.
+
+Check the outputs: every value in `checks` is true (`every_type_available` only with every feature on), and `find_in_ui` says
+where to look for the lock checks. Everything is in the `tp test plan` folder
+and its subfolders, apart from the access objects, the RUM application,
+archives, prices and the install-wide objects.
+
+## 2. Update
+
+```sh
+terraform apply -var stage=update <same -var flags>
+```
+
+The plan shows, for each resource, one change made in place and, where the
+resource has one, one replacement: the team is renamed (its query priority is
+replaced), the token, custom SLO, derived metric, scheduled view, favorite
+facet and global RUM facet are replaced, the lookup table's file is uploaded
+again, and two archives swap places while a third gets a new prefix (only that
+one is re-created). Check the results in the UI, then plan again: no changes.
+
+## Drift
+
+With the update stage applied, as an admin:
+
+* D5: detach an alert in the UI, change its threshold, plan. The plan shows
+  the change; apply puts it back and locks it again.
+* D6: change a managed object through the API with the
+  `X-Kloudfuse-Managed-By: terraform` header. Refresh warns that it changed
+  outside Terraform; apply restores it.
+* D7: detach and delete the saved query in the UI. The plan re-creates it.
+* D8: remove the contact point's route in Grafana. `routed` reads false; apply
+  restores it.
+* D10: delete the team's query priority rows in the UI (after a detach), or
+  delete the team created for `ui_team`. The refresh drops the query priority
+  and clears its lock; the plan creates it again.
+
+## 3. Import
+
+Create these in the UI first (a separate session, not the `tp-` objects
+above). The names must match `import/by-name.tf`:
+
+| Object | Name |
+|---|---|
+| Policy | `tp-ui-policy` |
+| Team, with a query priority | `tp-ui-team` |
+| Service account, with a token | `tp-ui-sa`, token `tp-ui-token` |
+| Contact point, with an email and a webhook integration | `tp-ui-oncall` |
+| Suppress schedule | `tp-ui-weekends` |
+| Message template | `tp-ui-template` |
+| Scheduled search | `tp_ui_errors` |
+| Scheduled view | `tp_ui_errors_by_minute` |
+| Favorite facet | `Source (tp-ui)` in group `tp-ui group` |
+| Lookup table | `tp_ui_regions` |
+| Derived metric | `tp_ui:requests:rate5m` |
+| Shaping rule | destination `tp_ui_requests` |
+| RUM application, with a custom facet | `tp-ui-web`, facet path `context.tp_ui.plan` |
+| LLM model price | `tp-ui-model` |
+| Folder, with permissions | `tp-ui folder` |
+
+For the objects imported by id, copy `by-id.tf.example` to `by-id.tf` and fill
+in the ids:
+
+* Alert (D3): create two alerts in the same folder and group; use one rule's
+  uid, from its edit link.
+* Dashboard: the uid in its link. Saved query: the `savedQuery` parameter of
+  its Logs link. SLO and ingest key: their id, from the API or the edit link.
+
+Then:
+
+```sh
+cd import
+terraform init
+terraform plan -generate-config-out=generated.tf
+```
+
+Make the cleanups the docs list in `generated.tf` (references, secrets,
+members), then `terraform apply` and `terraform plan`: no changes. The
+contact point plans no changes whatever order the UI saved its integrations
+in. The alert's first plan shows an update; the apply moves it into
+`tf_<uid>` and the other alert stays in the old group, unlocked.
+
+D4 (objects that can't be imported) needs no file: try `terraform import`
+on an SLO-generated alert or a Helm-defined ingest key; each fails saying why.
+
+## 4. Negative and gating
+
+```sh
+cd negative
+./run.sh            # N1 to N6
+KLOUDFUSE_GATED_URL=https://<install with RUM, archiving, remap DB and agentic off> \
+KLOUDFUSE_GATED_TOKEN=<its token> ./run.sh g
+```
+
+Each case under `cases/` must fail with the message in its `expect` file. The
+apply cases (an unknown team member, bad PromQL, a duplicate scheduled search
+name) then destroy what they made, and the script reports anything left
+behind. For the cases with no expected message, it prints the error for you
+to judge.
+
+## 5. Destroy
+
+```sh
+cd main && terraform destroy -var stage=update <same -var flags>
+cd ../import && terraform destroy
+```
+
+Each resource behaves as the docs' destroy table says. Afterwards no object
+shows the TF badge, the folder permissions and query priority are back to
+their defaults, and the archives, remap rules and rate control policy are
+gone (when they were managed).

@@ -1,0 +1,29 @@
+# D1 to D3: objects imported by an id the UI generates. Copy this file to
+# by-id.tf and fill in the ids (where to find each is in ../README.md).
+
+# D3: one of two UI alerts sharing a rule group. The first apply moves it
+# (and its warning rule) into tf_<uid>; the other alert stays in the old group.
+import {
+  to = kloudfuse_alert.ui_shared_group
+  id = "ALERT_RULE_UID"
+}
+
+import {
+  to = kloudfuse_dashboard.ui
+  id = "DASHBOARD_UID"
+}
+
+import {
+  to = kloudfuse_saved_query.ui
+  id = "SAVED_QUERY_ID"
+}
+
+import {
+  to = kloudfuse_slo.ui
+  id = "SLO_ID"
+}
+
+import {
+  to = kloudfuse_ingest_key.ui
+  id = "INGEST_KEY_ID"
+}
