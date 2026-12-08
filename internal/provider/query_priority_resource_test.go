@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"regexp"
+	"slices"
 	"testing"
 	"time"
 
@@ -425,4 +426,83 @@ func TestQueryClassDefaultsResource_LostPutResponseKeepsState(t *testing.T) {
 			},
 		},
 	})
+}
+
+// Rows removed outside Terraform: refresh removes the marker before it
+// forgets the resource, so no marker is left without state to clean it up.
+func TestQueryPriorityResource_RowsGoneDetachesMarker(t *testing.T) {
+	ums := newFakeUMS(t)
+	key := client.ManagedTypeQueryPriority + "/group:payments"
+	slots := `
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 60000 },`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: teamQPConfig(ums.URL(), slots)},
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					delete(ums.qp, client.EntityTypeTeam+"|payments")
+					ums.detached = nil
+					ums.mu.Unlock()
+				},
+				Config: teamQPConfig(ums.URL(), slots),
+				Check: func(*terraform.State) error {
+					ums.mu.Lock()
+					defer ums.mu.Unlock()
+					if !slices.Contains(ums.detached, key) {
+						return fmt.Errorf("marker not detached before the resource was forgotten: %v", ums.detached)
+					}
+					if !ums.markers[key] {
+						return fmt.Errorf("marker not set again after the rows were recreated")
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// A failed detach fails destroy, so the resource stays in state and the next
+// destroy retries (the marker would otherwise outlive Terraform's record).
+func TestQueryLocks_FailedDetachKeepsResource(t *testing.T) {
+	for _, c := range []struct{ name, key, config string }{
+		{"query priority", client.ManagedTypeQueryPriority + "/group:payments", ""},
+		{"class defaults", client.ManagedTypeQueryClassDefaults + "/default", "defaults"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			config := teamQPConfig(ums.URL(), `
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 60000 },`)
+			if c.config == "defaults" {
+				config = cdConfig(ums.URL(), "")
+			}
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{Config: config},
+					{
+						PreConfig:   func() { ums.mu.Lock(); ums.failDetach = c.key; ums.mu.Unlock() },
+						Config:      config,
+						Destroy:     true,
+						ExpectError: regexp.MustCompile(`Run\s+destroy\s+again`),
+					},
+					{
+						// Still in state, so destroy runs again and now succeeds.
+						PreConfig: func() { ums.mu.Lock(); ums.failDetach = ""; ums.mu.Unlock() },
+						Config:    config,
+						Destroy:   true,
+						Check: func(*terraform.State) error {
+							ums.mu.Lock()
+							defer ums.mu.Unlock()
+							if ums.markers[c.key] {
+								return fmt.Errorf("marker %s left after the retried destroy", c.key)
+							}
+							return nil
+						},
+					},
+				},
+			})
+		})
+	}
 }

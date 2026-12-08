@@ -189,9 +189,10 @@ func (r *QueryClassDefaultsResource) Update(ctx context.Context, req resource.Up
 // is removed.
 func (r *QueryClassDefaultsResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeQueryClassDefaults, client.QueryClassDefaultsMarkerName); err != nil {
-		resp.Diagnostics.AddWarning("Failed to remove the class defaults' Managed by Terraform marker",
-			fmt.Sprintf("Terraform no longer manages the class defaults, but their marker in user-mgmt-service wasn't "+
-				"removed, so the Global Query Priorities page still can't change them: %s", err))
+		// An error keeps the resource in state so the next destroy retries.
+		resp.Diagnostics.AddError("Failed to remove the class defaults' Managed by Terraform marker",
+			fmt.Sprintf("The class defaults' marker in user-mgmt-service couldn't be removed, so the Global Query "+
+				"Priorities page still can't change them. Run destroy again to retry: %s", err))
 	}
 }
 

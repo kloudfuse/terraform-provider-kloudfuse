@@ -71,6 +71,8 @@ type fakeUMS struct {
 
 	// failMarkerGet makes GETs of this "type/name" marker answer 500.
 	failMarkerGet string
+	// failDetach: a marker DELETE of this "type/name" fails with 500.
+	failDetach string
 	// markAfterGets sets a "type/name" marker once it has been read that many
 	// times (a lock appearing between two reads).
 	markAfterGets map[string]int
@@ -1648,6 +1650,10 @@ func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name 
 		_, _ = w.Write([]byte(`{"entity_type":"` + typ + `","entity_name":"` + name + `","managed_by":"terraform"}`))
 	case http.MethodDelete:
 		f.detached = append(f.detached, key)
+		if key == f.failDetach {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
 		if !f.markers[key] {
 			http.Error(w, "not managed", http.StatusNotFound)
 			return

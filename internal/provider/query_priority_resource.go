@@ -213,18 +213,26 @@ func (r *QueryPriorityResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 	have, err := r.client.GetQueryPriority(ctx, entityTypes[state.EntityType.ValueString()], state.EntityName.ValueString())
-	if err != nil {
-		if client.IsNotFound(err) {
-			resp.State.RemoveResource(ctx)
-			return
-		}
+	if err != nil && !client.IsNotFound(err) {
 		resp.Diagnostics.AddError("Failed to read query priority", err.Error())
 		return
 	}
-	slots := slotsFromAPI(have)
+	var slots map[slotKey]slotValue
+	if err == nil {
+		slots = slotsFromAPI(have)
+	}
 	if len(slots) == 0 {
-		// No rows left (removed outside Terraform, or the entity was deleted,
-		// which deletes its rows): recreate on the next apply.
+		// No rows left (removed outside Terraform, or the owner was deleted,
+		// which deletes its rows): recreate on the next apply. The marker is
+		// removed first, or nothing would be left in state to remove it; if
+		// that fails the resource stays, and the next refresh retries.
+		if err := r.client.DetachManagedObject(ctx, client.ManagedTypeQueryPriority, state.lockKey()); err != nil {
+			resp.Diagnostics.AddError("Failed to remove the query priority's Managed by Terraform marker",
+				fmt.Sprintf("The query priority rows of %s %q are gone, but their marker couldn't be removed, so the UI "+
+					"still can't set query priority there. The resource is kept so the next refresh retries: %s",
+					state.EntityType.ValueString(), state.EntityName.ValueString(), err))
+			return
+		}
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -272,11 +280,12 @@ func (r *QueryPriorityResource) Delete(ctx context.Context, req resource.DeleteR
 			}
 		}
 	}
-	// The rows are gone (or their owner is); the lock goes with them.
+	// The rows are gone (or their owner is); the lock goes with them. An
+	// error keeps the resource in state so the next destroy retries.
 	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeQueryPriority, state.lockKey()); err != nil {
-		resp.Diagnostics.AddWarning("Failed to remove the query priority's Managed by Terraform marker",
+		resp.Diagnostics.AddError("Failed to remove the query priority's Managed by Terraform marker",
 			fmt.Sprintf("The query priority rows were removed, but their marker in user-mgmt-service wasn't, so the "+
-				"UI still can't set query priority on %s %q: %s", state.EntityType.ValueString(), name, err))
+				"UI still can't set query priority on %s %q. Run destroy again to retry: %s", state.EntityType.ValueString(), name, err))
 	}
 }
 
