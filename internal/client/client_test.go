@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -208,5 +210,101 @@ func TestDoOnceNeverRetries(t *testing.T) {
 	err := newTestClient(t, srv, 3).DoOnce(context.Background(), http.MethodDelete, "/x", nil, nil, nil)
 	if err == nil || calls.Load() != 1 {
 		t.Fatalf("err=%v calls=%d, want one attempt", err, calls.Load())
+	}
+}
+
+func TestRedirectNotFollowed(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCalls.Add(1)
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusMovedPermanently)
+	}))
+	defer srv.Close()
+
+	err := newTestClient(t, srv, 3).Post(context.Background(), "/x", map[string]string{"a": "b"}, nil)
+	var redirErr *RedirectError
+	if !errors.As(err, &redirErr) {
+		t.Fatalf("err = %v, want RedirectError", err)
+	}
+	if !strings.Contains(err.Error(), target.URL+"/x") {
+		t.Errorf("error %q does not name the redirect target", err)
+	}
+	if targetCalls.Load() != 0 {
+		t.Errorf("redirect target was called %d times", targetCalls.Load())
+	}
+}
+
+func TestDecodeBoundsBody(t *testing.T) {
+	resp := &http.Response{Body: io.NopCloser(io.LimitReader(zeroReader{}, maxResponseBytes+10))}
+	var out map[string]any
+	if err := decode(resp, &out); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err = %v, want size error", err)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	return len(p), nil
+}
+
+func TestRetryDelay(t *testing.T) {
+	c := &Client{minBackoff: time.Second, maxBackoff: 8 * time.Second, maxRetryAfter: 60 * time.Second}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	bg := context.Background()
+	for _, tc := range []struct {
+		name   string
+		header string
+		ctx    context.Context
+		want   time.Duration
+		ok     bool
+	}{
+		{"none uses backoff", "", bg, 2 * time.Second, true},
+		{"garbage uses backoff", "soon", bg, 2 * time.Second, true},
+		{"seconds above max backoff honoured", "30", bg, 30 * time.Second, true},
+		{"seconds at cap", "60", bg, 60 * time.Second, true},
+		{"seconds above cap", "61", bg, 0, false},
+		{"http date", now.Add(45 * time.Second).Format(http.TimeFormat), bg, 45 * time.Second, true},
+		{"http date in past", now.Add(-time.Minute).Format(http.TimeFormat), bg, 0, true},
+		{"http date above cap", now.Add(2 * time.Minute).Format(http.TimeFormat), bg, 0, false},
+	} {
+		got, ok := c.retryDelay(tc.ctx, 1, tc.header, now)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%s: got (%v, %v), want (%v, %v)", tc.name, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	ctx, cancel := context.WithDeadline(bg, now.Add(10*time.Second))
+	defer cancel()
+	if _, ok := c.retryDelay(ctx, 1, "30", now); ok {
+		t.Error("Retry-After beyond the context deadline should not be waited for")
+	}
+	if d, ok := c.retryDelay(ctx, 1, "5", now); !ok || d != 5*time.Second {
+		t.Errorf("Retry-After within deadline: got (%v, %v)", d, ok)
+	}
+}
+
+func TestRetryAfterAboveCapReturnsError(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "3600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	err := newTestClient(t, srv, 3).Get(context.Background(), "/x", nil, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "3600") || calls.Load() != 1 {
+		t.Fatalf("err=%v calls=%d", err, calls.Load())
 	}
 }
