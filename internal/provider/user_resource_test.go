@@ -501,3 +501,59 @@ func TestUserResource_ImportDotSegment(t *testing.T) {
 		})
 	}
 }
+
+// UMS reports a Grafana server admin as Admin whatever their org role, so
+// another role can never be applied; say so instead of failing with an
+// inconsistent result.
+func TestUserResource_ServerAdminRole(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	ums.set(func(f *fakeUMS) { f.serverAdmins["alice@example.com"] = true })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      userConfig(ums.URL(), `  role = "Editor"`),
+			ExpectError: regexp.MustCompile(`(?s)server admin.*role = "Admin"`),
+		}, {
+			Config: userConfig(ums.URL(), `  role = "Admin"`),
+			Check:  resource.TestCheckResourceAttr(userAddr, "role", "Admin"),
+		}},
+	})
+}
+
+// name, role and policies left out of config are planned from state. A
+// change on the server after the plan (the identity provider resetting the
+// role at sign-in, say) doesn't fail the apply as an inconsistent result;
+// the next refresh shows it.
+func TestUserResource_UnconfiguredChangedBeforeApply(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: userConfig(ums.URL(), ``), Check: resource.TestCheckResourceAttr(userAddr, "role", "Viewer")},
+			{
+				// The plan's refresh reads the user last; change the server
+				// right after it, before the apply.
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) {
+						f.afterNext = map[string]func(*fakeUMS){"GET /rbac/users/alice@example.com": func(f *fakeUMS) {
+							f.userInfo["alice@example.com"].Role = client.RoleEditor
+							f.userInfo["alice@example.com"].Name = "Alice"
+							f.mappings[mappingKey{"apm-read", client.EntityTypeUser, "alice@example.com"}] = true
+						}}
+					})
+				},
+				Config: userConfig(ums.URL(), `  delete_on_destroy = true`),
+			},
+			{
+				Config: userConfig(ums.URL(), `  delete_on_destroy = true`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(userAddr, "role", "Editor"),
+					resource.TestCheckResourceAttr(userAddr, "name", "Alice"),
+					resource.TestCheckResourceAttr(userAddr, "policies.#", "1"),
+				),
+			},
+		},
+	})
+}

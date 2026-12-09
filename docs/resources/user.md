@@ -64,11 +64,11 @@ resource "kloudfuse_user" "testuser" {
 - `delete_on_destroy` (Boolean) Remove the user from the organization when the resource is destroyed. Defaults to `false`. The built-in admin user can't be removed.
 - `name` (String) Display name. Applied once the user exists. Left out: not managed.
 - `policies` (Set of String) Names of the policies assigned directly to the user (team policies apply on top). Assigned even before the user's first sign-in. When set, Terraform assigns and unassigns to match (`[]` removes all); left out, not managed.
-- `role` (String) `Viewer`, `Editor` or `Admin`. Applied once the user exists. Left out: not managed (use this when your identity provider assigns roles).
+- `role` (String) `Viewer`, `Editor` or `Admin`. Applied once the user exists. Left out: not managed (use this when your identity provider assigns roles). A Grafana server admin always reads back as `Admin`, so for them set `Admin` or leave it out.
 
 ### Read-Only
 
-- `auth_type` (String) `sso` or `basic`, once the user exists.
+- `auth_type` (String) How Kloudfuse reports the user's sign-in, once they exist. Currently always `sso`, local (htpasswd) users included.
 - `exists` (Boolean) Whether the user exists, that is, has signed in at least once.
 - `id` (String) Same as `email`.
 - `login` (String) The user's login, once they exist.

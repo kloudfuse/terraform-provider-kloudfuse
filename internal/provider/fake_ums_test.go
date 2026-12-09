@@ -33,9 +33,12 @@ type fakeUMS struct {
 	users    map[string]string // lower(email) -> email as stored
 	// userInfo holds name and role for users who have signed in.
 	userInfo map[string]*client.User
-	mappings map[mappingKey]bool
-	sas      []*fakeSA
-	nextID   int64
+	// serverAdmins are Grafana server admins: GET /users/{email} reports
+	// them as Admin whatever their org role, as UMS GetUserRole does.
+	serverAdmins map[string]bool
+	mappings     map[mappingKey]bool
+	sas          []*fakeSA
+	nextID       int64
 	// qp holds per-entity query priority rows: entityType|name -> class -> stream.
 	qp            map[string]client.QuerySlots
 	classDefaults client.QuerySlots
@@ -105,13 +108,14 @@ type fakeToken struct {
 func newFakeUMS(t *testing.T) *fakeUMS {
 	t.Helper()
 	f := &fakeUMS{
-		t:        t,
-		policies: map[string]client.Policy{},
-		teams:    map[string]*fakeTeam{},
-		users:    map[string]string{},
-		userInfo: map[string]*client.User{},
-		mappings: map[mappingKey]bool{},
-		qp:       map[string]client.QuerySlots{},
+		t:            t,
+		policies:     map[string]client.Policy{},
+		teams:        map[string]*fakeTeam{},
+		users:        map[string]string{},
+		userInfo:     map[string]*client.User{},
+		serverAdmins: map[string]bool{},
+		mappings:     map[mappingKey]bool{},
+		qp:           map[string]client.QuerySlots{},
 		// The shipped defaults (UMS migration 000011).
 		classDefaults: client.QuerySlots{
 			client.QueryClassInteractive: {"*": qslot("medium", 180000)},
@@ -579,7 +583,11 @@ func (f *fakeUMS) serveUsers(w http.ResponseWriter, r *http.Request, seg []strin
 			http.Error(w, "User not found", http.StatusNotFound)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(u)
+		out := *u
+		if f.serverAdmins[email] {
+			out.Role = client.RoleAdmin
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	case http.MethodPut:
 		if !ok {
 			http.Error(w, "Failed to update user", http.StatusInternalServerError)
