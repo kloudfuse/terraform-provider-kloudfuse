@@ -420,7 +420,7 @@ func TestAccAlertsTraces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	services, err := c.ListAPMServices(t.Context(), time.Now())
+	services, err := c.ListAPMServices(t.Context(), time.Now(), client.APMServicesWindow)
 	if err != nil {
 		t.Fatalf("listing APM services: %v", err)
 	}

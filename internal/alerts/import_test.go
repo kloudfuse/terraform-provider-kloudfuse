@@ -396,12 +396,15 @@ func TestAPM_Validate(t *testing.T) {
 	a, _ := s.Stream.(APM)
 	a.Service.Labels = map[string]string{"k8s.namespace": "prod"}
 	s.Stream = a
-	var all []string
-	for _, e := range s.Validate() {
-		all = append(all, e.Error())
+	// Accepted as the editor accepts it: the query drops the label, extraData keeps it.
+	if errs := s.Validate(); len(errs) != 0 {
+		t.Errorf("errors: %q", errs)
 	}
-	if !strings.Contains(strings.Join(all, "\n"), `apm.service: label "k8s.namespace" isn't a valid label name`) {
-		t.Errorf("errors: %q", all)
+	if q, _ := a.KPIExpr(60); strings.Contains(q, "k8s") {
+		t.Errorf("query matches on an invalid label name: %s", q)
+	}
+	if extra := a.ExtraAnnotations(&s)["extraData"]; !strings.Contains(extra, `"k8s.namespace":"prod"`) {
+		t.Errorf("extraData lost the label: %s", extra)
 	}
 	for kpi, uses := range map[string]bool{"latency-p50": true, "latency-p99": true, KPIApdex: true, "latency-avg": false,
 		"latency-min": false, "latency-max": false, KPIRequestsPerSecond: false, KPIErrorsPerSecond: false, KPIErrorPercent: false} {
@@ -457,10 +460,16 @@ func TestImport_EventsDatasourceChecked(t *testing.T) {
 	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "other"}); err == nil || !strings.Contains(err.Error(), "not KfuseEventsAlertsDatasource") {
 		t.Errorf("datasourceUid elsewhere: %v", err)
 	}
-	// The model's datasource counts too.
+	// The model's datasource counts too, when it names one.
 	main.Data[0].Model["datasource"] = map[string]any{"type": "prometheus", "uid": "other"}
-	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err == nil {
-		t.Error("model datasource elsewhere was accepted")
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err == nil ||
+		!strings.Contains(err.Error(), `names datasource "other" in its model`) {
+		t.Errorf("model datasource elsewhere: %v", err)
+	}
+	// The legacy editor writes the model's datasource without a uid.
+	main.Data[0].Model["datasource"] = map[string]any{"type": "prometheus"}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err != nil {
+		t.Errorf("legacy model datasource without a uid: %v", err)
 	}
 }
 
@@ -497,4 +506,47 @@ func TestImport_TracesChecks(t *testing.T) {
 	if _, err := FromRules(main, nil, opts); err == nil || !strings.Contains(err.Error(), "threshold detection only") {
 		t.Errorf("outliers: %v", err)
 	}
+}
+
+// An events rule the editor wrote but no configuration can say (several
+// queries, a limit the builder doesn't offer) isn't imported.
+func TestImport_EventsRefusesWhatNoConfigSays(t *testing.T) {
+	f := 1.0
+	main, _, err := BuildRules(Spec{UID: "u", Title: "t", FolderUID: "f", Window: "5m", EvaluateEvery: "1m", Stream: Events{}, Condition: Condition{Threshold: &f}},
+		Datasource{UID: "kfuse-events-ds", Type: "prometheus", MinStepSecs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}
+	var extra map[string]any
+	if err := json.Unmarshal([]byte(main.Annotations["extraData"]), &extra); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(fn func(e map[string]any)) Rule {
+		e, _ := deepCopyAny(extra).(map[string]any)
+		fn(e)
+		b, _ := json.Marshal(e)
+		r := main
+		r.Annotations = map[string]string{}
+		for k, v := range main.Annotations {
+			r.Annotations[k] = v
+		}
+		r.Annotations["extraData"] = string(b)
+		return r
+	}
+	two := edit(func(e map[string]any) { qs := e["queries"].([]any); e["queries"] = append(qs, qs[0]) })
+	if _, err := FromRules(two, nil, opts); err == nil || !strings.Contains(err.Error(), "several queries or a formula") {
+		t.Errorf("two queries: %v", err)
+	}
+	limit := edit(func(e map[string]any) { e["queries"].([]any)[0].(map[string]any)["limitToValue"] = 7 })
+	if _, err := FromRules(limit, nil, opts); err == nil || !strings.Contains(err.Error(), "isn't one the provider writes") {
+		t.Errorf("limit 7: %v", err)
+	}
+}
+
+func deepCopyAny(v any) any {
+	b, _ := json.Marshal(v)
+	var out any
+	_ = json.Unmarshal(b, &out)
+	return out
 }

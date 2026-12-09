@@ -107,20 +107,20 @@ resource "kloudfuse_alert" "errors" {
   contact_points = [kloudfuse_contact_point.oncall.name]
 }
 
-# An APM alert: p99 latency of one service, picked with the
-# kloudfuse_apm_service data source (or written out as
-# service = { name = "...", labels = { ... }, hash = "..." }).
-data "kloudfuse_apm_service" "checkout" {
-  name         = "checkout"
-  match_labels = { namespace = "prod" }
-}
-
+# An APM alert: p99 latency of one service. The service is written out
+# (the name, labels and hash the alert editor's service picker shows, or
+# that a kloudfuse_apm_service data source reads), so the configuration
+# doesn't depend on the service having reported recently.
 resource "kloudfuse_alert" "checkout_latency" {
   title  = "Checkout p99 latency"
   folder = kloudfuse_folder.sre.uid
 
   apm {
-    service = data.kloudfuse_apm_service.checkout
+    service = {
+      name   = "checkout"
+      labels = { cluster = "east", namespace = "prod" }
+      hash   = "5f2b7c1e9a3d4b6f"
+    }
     kpi     = "latency-p99"
     filters = { span_name = "POST /api/checkout" }
   }
@@ -154,7 +154,11 @@ resource "kloudfuse_alert" "backoffs" {
     group_by = ["host"]
   }
 
+  # Events are counted per step-sized bucket (20s for a 15m window): sum
+  # adds the window's buckets up, so this fires on more than 20 back-offs
+  # on a host in 15 minutes.
   condition {
+    reducer   = "sum"
     operator  = "gt"
     threshold = 20
   }

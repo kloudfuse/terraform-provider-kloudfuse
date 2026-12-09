@@ -91,8 +91,14 @@ func grafanaView(r client.AlertRule) map[string]any {
 	out["updated"] = "2026-12-01T10:00:00Z"
 	out["provenance"] = ""
 	out["keep_firing_for"] = "0s"
-	out["missingSeriesEvalsToResolve"] = 2
-	out["notification_settings"] = nil
+	// user-mgmt-service's rule conversion stores 2 for an unset or zero
+	// value; notification_settings is kept as written.
+	if v, _ := out["missingSeriesEvalsToResolve"].(float64); v <= 0 {
+		out["missingSeriesEvalsToResolve"] = 2
+	}
+	if _, ok := out["notification_settings"]; !ok {
+		out["notification_settings"] = nil
+	}
 	data, _ := out["data"].([]any)
 	for _, d := range data {
 		q, _ := d.(map[string]any)
