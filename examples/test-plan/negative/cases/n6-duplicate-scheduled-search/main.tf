@@ -6,7 +6,7 @@ terraform {
 
 provider "kloudfuse" {}
 
-# The second create is refused: names are unique.
+# The second create is refused ("already exists"): names are unique.
 resource "kloudfuse_folder" "neg" {
   title = "tp-neg scheduled searches"
 }

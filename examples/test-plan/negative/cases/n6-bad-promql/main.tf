@@ -6,7 +6,8 @@ terraform {
 
 provider "kloudfuse" {}
 
-# Unbalanced parenthesis. Check the error is clear and no alert is left behind.
+# Unbalanced parenthesis: refused ("unclosed left parenthesis") and no alert is
+# left behind.
 resource "kloudfuse_folder" "neg" {
   title = "tp-neg promql"
 }

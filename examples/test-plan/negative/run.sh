@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs the negative cases (N1 to N6) and, when KLOUDFUSE_GATED_URL is set, the
-# capability gating cases (G1 to G4) against an install with those features off.
+# Runs the negative cases (N1, N2, N4 and N6; N3 and N5 aren't automated here)
+# and, when KLOUDFUSE_GATED_URL is set, the capability gating cases (G1 to G4)
+# against an install with those features off.
 #
 #   ./run.sh               every case
 #   ./run.sh n2 g1         only cases whose name starts with n2 or g1
