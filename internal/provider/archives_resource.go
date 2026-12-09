@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -105,11 +106,13 @@ func (r *ArchivesResource) Schema(ctx context.Context, req resource.SchemaReques
 		MarkdownDescription: "Every log archive on the install, as one ordered list: the log archives the UI " +
 			"lists, which copy matching logs to the install's archive bucket for later hydration. There is one " +
 			"list per install, so declare this resource once.\n\n" +
-			"It owns **every** archive: creating it deletes the archives that aren't in the configuration (the " +
-			"plan and the apply warn which), so import it first (`terraform import kloudfuse_archives.<name> " +
-			archivesID + "`) to keep them. An archive created in the UI afterwards shows as a change that deletes " +
-			"it. Destroying the resource deletes every archive. Deleting an archive never deletes what it has " +
-			"already written: its objects stay in the bucket.\n\n" +
+			"It owns **every** archive, but creating it never deletes one: when the install has archives that " +
+			"aren't in the configuration (or are, with another prefix), the plan and the apply fail, naming them. " +
+			"Import the resource to adopt them (`terraform import kloudfuse_archives.<name> " + archivesID + "`); " +
+			"the plan then shows any deletion. Once it's managed, an archive created in the UI shows as a change " +
+			"that deletes it; an apply deletes only archives its plan showed, and fails, changing nothing, on one " +
+			"created since the plan. Destroying the resource deletes the archives in its state. Deleting an " +
+			"archive never deletes what it has already written: its objects stay in the bucket.\n\n" +
 			"The order of the `archive` blocks is the routing priority: each log goes to the **first** archive " +
 			"whose filters match, and to no other. The bucket and its credentials are Helm values, not part of " +
 			"this resource. Needs the logs stream, log archiving and remap enabled.",
@@ -342,25 +345,25 @@ func (r *ArchivesResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		if err != nil {
 			return
 		}
-		want := map[string]bool{}
+		want := map[string]archiveModel{}
 		for _, a := range planned {
 			if a.Name.IsUnknown() {
 				return // can't tell which archives stay
 			}
-			want[a.Name.ValueString()] = true
+			want[a.Name.ValueString()] = a
 		}
 		var gone []string
-		for _, a := range have {
-			if !want[a.Name] {
-				gone = append(gone, a.Name)
+		for _, h := range have {
+			w, ok := want[h.Name]
+			switch {
+			case !ok:
+				gone = append(gone, h.Name)
+			case !w.Prefix.IsUnknown() && normalizeArchivePrefix(w.Prefix.ValueString()) != normalizeArchivePrefix(h.Prefix):
+				gone = append(gone, h.Name) // recreated with the new prefix
 			}
 		}
 		if len(gone) > 0 {
-			resp.Diagnostics.AddWarning("Applying deletes archives",
-				fmt.Sprintf("kloudfuse_archives owns every archive on the install, and these %d aren't in the "+
-					"configuration, so the apply deletes them: %s. What they have written stays in the bucket. To "+
-					"keep them, import the resource first (terraform import <address> %s) and add them to the "+
-					"configuration.", len(gone), quoteList(gone), archivesID))
+			resp.Diagnostics.AddError("Archives exist that aren't in the configuration", unlistedArchivesDetail(gone))
 		}
 		return
 	}
@@ -408,6 +411,16 @@ func (r *ArchivesResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("archive"), list)...)
 	}
+}
+
+// unlistedArchivesDetail explains why creating the resource refuses to
+// start while archives it would delete exist.
+func unlistedArchivesDetail(names []string) string {
+	return fmt.Sprintf("kloudfuse_archives owns every archive on the install, and creating it doesn't delete "+
+		"archives: these %d exist, and the configuration doesn't have them (or has them with another prefix): %s. "+
+		"Import the resource to adopt the install's archives (terraform import <address> %s), then the plan shows "+
+		"what changes, deletions included. Or add them to the configuration as they are.",
+		len(names), quoteList(names), archivesID)
 }
 
 func quoteList(names []string) string {
@@ -715,26 +728,53 @@ func archiveWriteError(err error) string {
 	return err.Error()
 }
 
-// reconcile turns the install's archives into want, and returns the
-// archives it deleted without recreating.
-func (r *ArchivesResource) reconcile(ctx context.Context, want []archiveSpec, diags *diag.Diagnostics) []string {
+// reconcile turns the install's archives into want. known is the names of
+// the archives in the prior state, the only ones it may delete: nil (for
+// Create) deletes none. An archive that would be deleted and isn't known (on
+// the install, but not in the configuration or the plan) fails it before
+// any change.
+func (r *ArchivesResource) reconcile(ctx context.Context, want []archiveSpec, known map[string]bool, diags *diag.Diagnostics) {
 	have, err := r.client.ListArchives(ctx)
 	if err != nil {
 		diags.AddError("Failed to read the archives", err.Error())
-		return nil
+		return
 	}
 	ch := planArchiveChanges(have, want)
+	var unknown []string
+	for _, n := range ch.deletes {
+		if !known[n] {
+			unknown = append(unknown, n)
+		}
+	}
+	switch {
+	case len(unknown) > 0 && known == nil:
+		diags.AddError("Archives exist that aren't in the configuration", unlistedArchivesDetail(unknown))
+		return
+	case len(unknown) > 0:
+		diags.AddError("Archives changed since the plan",
+			fmt.Sprintf("These %d archives would be deleted, but weren't in the state the plan was made from (they "+
+				"were created, or recreated with another prefix, since): %s. Nothing was changed. Plan again: the "+
+				"plan then shows their deletion, or add them to the configuration.", len(unknown), quoteList(unknown)))
+		return
+	}
 	if err := applyArchiveChanges(ctx, r.client, ch); err != nil {
 		diags.AddError("Failed to apply the archives", archiveWriteError(err)+
 			"\n\nThe changes before this one were applied; the next plan shows what's left.")
 	}
-	var gone []string
-	for _, n := range ch.deletes {
-		if indexOf(ch.replaced, n) < 0 {
-			gone = append(gone, n)
-		}
+}
+
+// stateArchiveNames is the names of the archives in a state.
+func stateArchiveNames(ctx context.Context, m ArchivesResourceModel, diags *diag.Diagnostics) map[string]bool {
+	out := map[string]bool{}
+	if m.Archive.IsNull() || m.Archive.IsUnknown() {
+		return out
 	}
-	return gone
+	var archives []archiveModel
+	diags.Append(m.Archive.ElementsAs(ctx, &archives, false)...)
+	for _, a := range archives {
+		out[a.Name.ValueString()] = true
+	}
+	return out
 }
 
 // setState saves the install's archives (and the given lock state) as the
@@ -764,12 +804,7 @@ func (r *ArchivesResource) Create(ctx context.Context, req resource.CreateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	gone := r.reconcile(ctx, want, &resp.Diagnostics)
-	if len(gone) > 0 {
-		resp.Diagnostics.AddWarning("Deleted existing archives",
-			fmt.Sprintf("These %d archives weren't in the configuration, so they were deleted: %s. What they wrote "+
-				"stays in the bucket; to archive with them again, add them to the configuration.", len(gone), quoteList(gone)))
-	}
+	r.reconcile(ctx, want, nil, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -786,41 +821,50 @@ func (r *ArchivesResource) Read(ctx context.Context, req resource.ReadRequest, r
 }
 
 func (r *ArchivesResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan ArchivesResourceModel
+	var plan, prior ArchivesResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	want := plan.specs(ctx, &resp.Diagnostics)
+	known := stateArchiveNames(ctx, prior, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.reconcile(ctx, want, &resp.Diagnostics)
+	r.reconcile(ctx, want, known, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		// Save what was applied, from the install; resp.State holds the
 		// prior state if that fails too.
-		var prior ArchivesResourceModel
 		var readDiags diag.Diagnostics
-		readDiags.Append(req.State.Get(ctx, &prior)...)
-		if !readDiags.HasError() {
-			r.setState(ctx, prior.Managed, &resp.State, &readDiags)
-		}
+		r.setState(ctx, prior.Managed, &resp.State, &readDiags)
 		return
 	}
 	managed := lockObject(ctx, r.client, client.ManagedTypeArchiveConfig, client.ArchiveConfigMarkerName, &resp.Diagnostics)
 	r.setState(ctx, managed, &resp.State, &resp.Diagnostics)
 }
 
-// Delete deletes every archive and removes the lock.
+// Delete deletes the archives in the state and removes the lock. One
+// created since the plan (not in the state) is left, with a warning.
 func (r *ArchivesResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var prior ArchivesResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	known := stateArchiveNames(ctx, prior, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	have, err := r.client.ListArchives(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read the archives", err.Error())
 		return
 	}
-	var deleted []string
+	var deleted, left []string
 	// From the last, so no archive's priority shifts.
 	for i := len(have) - 1; i >= 0; i-- {
+		if !known[have[i].Name] {
+			left = append(left, have[i].Name)
+			continue
+		}
 		if err := r.client.DeleteArchive(ctx, have[i].Name); err != nil {
 			resp.Diagnostics.AddError("Failed to delete the archives",
 				fmt.Sprintf("Deleting archive %q: %s", have[i].Name, archiveWriteError(err)))
@@ -832,6 +876,12 @@ func (r *ArchivesResource) Delete(ctx context.Context, req resource.DeleteReques
 		resp.Diagnostics.AddWarning("Archived data is kept",
 			fmt.Sprintf("Deleted %d archives. What they wrote stays in the bucket: Kloudfuse doesn't delete archived "+
 				"objects.", len(deleted)))
+	}
+	if len(left) > 0 {
+		slices.Reverse(left)
+		resp.Diagnostics.AddWarning("Archives left in place",
+			fmt.Sprintf("These %d archives weren't in the state the plan was made from (created since), so they "+
+				"weren't deleted: %s.", len(left), quoteList(left)))
 	}
 	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeArchiveConfig, client.ArchiveConfigMarkerName); err != nil {
 		resp.Diagnostics.AddWarning("Failed to remove the archives' Managed by Terraform marker",
