@@ -56,3 +56,23 @@ provider "kloudfuse" {
 }
 `
 }
+
+func TestNormalizeToken(t *testing.T) {
+	for in, want := range map[string]string{
+		"abc":        "abc",
+		"abc\n":      "abc",
+		"  abc \r\n": "abc",
+		"":           "",
+		" \n":        "",
+	} {
+		got, msg := normalizeToken(in)
+		if msg != "" || got != want {
+			t.Errorf("normalizeToken(%q) = %q, %q; want %q", in, got, msg, want)
+		}
+	}
+	for _, bad := range []string{"ab c", "ab\nc", "ab\x00c"} {
+		if _, msg := normalizeToken(bad); msg == "" {
+			t.Errorf("normalizeToken(%q) accepted", bad)
+		}
+	}
+}
