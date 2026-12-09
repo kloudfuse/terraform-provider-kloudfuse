@@ -367,7 +367,7 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 					},
 					"interval": schema.StringAttribute{
 						MarkdownDescription: "Seasonal only: the spacing of the points fitted. Hourly: `5m`, `10m` " +
-							"(default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `1h30m`.",
+							"(default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `90m`.",
 						Optional: true,
 					},
 				},

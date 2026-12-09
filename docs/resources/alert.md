@@ -175,7 +175,7 @@ Optional:
 
 - `algorithm` (String) `linear` or `seasonal`. Required.
 - `duration` (String) Forecast horizon. Linear: `4h`, `6h`, `12h`, `1d`, `2d`, `3d`, `7d`; seasonal: `12h`, `1d`, `2d`, `3d`, `1w`, `2w`, `3w`.
-- `interval` (String) Seasonal only: the spacing of the points fitted. Hourly: `5m`, `10m` (default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `1h30m`.
+- `interval` (String) Seasonal only: the spacing of the points fitted. Hourly: `5m`, `10m` (default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `90m`.
 - `seasonality` (String) Seasonal only: `hourly`, `daily` (default) or `weekly`.
 
 
