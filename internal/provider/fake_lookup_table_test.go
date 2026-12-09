@@ -28,6 +28,14 @@ type fakeLookupTables struct {
 	lastEdit map[string]any
 	// writes counts the mutations that changed something.
 	writes int
+	// pinotDown makes getLookUpTables answer null, as logs-query-service
+	// does when it can't reach Pinot's controller (ExecGetLookUpTables
+	// drops the error).
+	pinotDown bool
+	// failCreateAfterStore makes createDimensionTable fail after storing
+	// the table, as when Pinot made the schema and table but the segment
+	// upload failed (or the client timed out).
+	failCreateAfterStore bool
 }
 
 func lookupTableState(f *fakeUMS) *fakeLookupTables {
@@ -68,8 +76,13 @@ func init() {
 		return n
 	}
 	registerLogsOp("getLookUpTables", func(f *fakeUMS, _ map[string]any, _ bool) (any, *configErr) {
+		s := lookupTableState(f)
+		// No tables is null too: the server's list starts as a nil slice.
+		if s.pinotDown || len(s.tables) == 0 {
+			return nil, nil
+		}
 		out := []client.LookupTable{}
-		for _, t := range lookupTableState(f).tables {
+		for _, t := range s.tables {
 			out = append(out, t.table)
 		}
 		return out, nil
@@ -105,6 +118,9 @@ func init() {
 			sha256: sha256Hex(file.Content), filename: file.Filename, uploads: 1,
 		}
 		s.writes++
+		if s.failCreateAfterStore {
+			return nil, &configErr{msg: "failed to upload segment"}
+		}
 		return true, nil
 	})
 	registerLogsOp("editLookupTable", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {

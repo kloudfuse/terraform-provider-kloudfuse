@@ -66,6 +66,8 @@ resource "kloudfuse_scheduled_search" "failed_logins" {
 - `name` (String) Name of the scheduled search, unique among scheduled searches: a letter, then letters, digits, `$` and `_`. Changing it replaces the scheduled search.
 - `query` (String) The FuseQL query to run, for example `level="error" | count by (service)`.
 - `schedule` (String) When the search runs: a cron expression with a leading seconds field (`second minute hour day-of-month month day-of-week`), for example `0 0 * * * *` for every hour on the hour, or a descriptor such as `@daily` or `@every 6h`. It can't run more often than every 15 minutes.
+
+Times are in the time zone of the logs-query-service process, which is UTC on a standard install (its container sets no `TZ`). To use another, start with `CRON_TZ=<zone> ` (or `TZ=<zone> `) and an IANA zone name, for example `CRON_TZ=Europe/Paris 0 0 9 * * MON-FRI`.
 - `time_range_offset` (String) How far back each run looks, as a duration such as `30m`, `1h` or `24h`. The more often the search runs, the shorter it must be: up to 1 day for a search every 15 minutes, 7 days for up to hourly, 15 days for up to every 3 hours, 30 days for up to every 12 hours, and 90 days beyond.
 
 ### Optional

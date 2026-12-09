@@ -20,6 +20,16 @@ type fakeShaping struct {
 	lastInput map[string]any
 	// toggles counts pause and resume calls.
 	toggles int
+	// destructive logs each rule that was ever enabled with keepOriginal
+	// false, dropping its source's original series.
+	destructive []string
+}
+
+// noteDestructive records r if it's enabled and drops the originals.
+func (s *fakeShaping) noteDestructive(r *client.MetricShapingRule) {
+	if r.Enabled && !r.KeepOriginal {
+		s.destructive = append(s.destructive, r.DestinationMetricName)
+	}
 }
 
 func shapingState(f *fakeUMS) *fakeShaping {
@@ -153,6 +163,7 @@ func init() {
 		}
 		r.ID = s.newID()
 		s.rules[r.ID] = r
+		s.noteDestructive(r)
 		return copyRule(r), nil
 	})
 	registerConfigOp("updateMetricShapingRule", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
@@ -187,6 +198,7 @@ func init() {
 			}
 		}
 		s.rules[id] = next
+		s.noteDestructive(next)
 		return copyRule(next), nil
 	})
 	registerConfigOp("deleteMetricShapingRule", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
@@ -219,6 +231,7 @@ func init() {
 			}
 			s.toggles++
 			r.Enabled = enabled
+			s.noteDestructive(r)
 			return copyRule(r), nil
 		}
 	}

@@ -65,6 +65,10 @@ func (r *RumApplicationResource) Schema(ctx context.Context, req resource.Schema
 			"with the `id` and `client_token` they are configured with. Only `collect_client_ip` can change in " +
 			"place; a new `name` or `type` replaces the application, which gives it a new id and client token, " +
 			"so every SDK using it must be reconfigured.\n\n" +
+			"Destroying an application deletes only its configuration (its id, client token and settings): the RUM " +
+			"events already ingested for it, and its custom facets, stay. A replacement or an accidental destroy " +
+			"can't bring the id and client token back, so consider `lifecycle { prevent_destroy = true }` on an " +
+			"application that SDKs are deployed with.\n\n" +
 			"Creating an application whose name is taken fails: import it instead, by id or by name. Needs the " +
 			"RUM stream.",
 		Attributes: map[string]schema.Attribute{
@@ -115,7 +119,7 @@ func (r *RumApplicationResource) ModifyPlan(ctx context.Context, req resource.Mo
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_rum_application", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_rum_application", req, &resp.Diagnostics)
 }
 
 func (r *RumApplicationResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

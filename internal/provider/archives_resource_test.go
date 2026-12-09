@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -96,10 +97,7 @@ const (
 
 func TestArchives_Lifecycle(t *testing.T) {
 	ums := newFakeUMS(t)
-	ums.withArchives(func(s *fakeArchives) {
-		s.add("ui-1", "")
-		s.add("a", "team/a")
-	})
+	ums.withArchives(func(s *fakeArchives) { s.add("a", "team/a") })
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		CheckDestroy: func(*terraform.State) (err error) {
@@ -115,8 +113,7 @@ func TestArchives_Lifecycle(t *testing.T) {
 		},
 		Steps: []resource.TestStep{
 			{
-				// ui-1 isn't configured: deleted. a exists with the same
-				// prefix: kept, and its filter set.
+				// a exists with the same prefix: kept, and its filter set.
 				Config: archivesConfig(ums.URL(), archiveBlock("a", archiveA), archiveBlock("b", archiveB)),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(archivesAddr, "id", "default"),
@@ -131,7 +128,7 @@ func TestArchives_Lifecycle(t *testing.T) {
 					resource.TestCheckResourceAttr(archivesAddr, "archive.1.prefix", ""),
 					resource.TestCheckResourceAttr(archivesAddr, "archive.1.filter.1.op", "In"),
 					expectArchives(ums, "a,b:stopped"),
-					expectArchiveOps(ums, "delete ui-1", "patch a", "create b@1", "stop b"),
+					expectArchiveOps(ums, "patch a", "create b@1", "stop b"),
 					expectMarked(ums, client.ManagedTypeArchiveConfig, "default"),
 					checkArchives(ums, func(s *fakeArchives) error {
 						b := s.list[1]
@@ -362,7 +359,6 @@ func TestArchives_Import(t *testing.T) {
 // No archive blocks: no archives.
 func TestArchives_Empty(t *testing.T) {
 	ums := newFakeUMS(t)
-	ums.withArchives(func(s *fakeArchives) { s.add("ui", "") })
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -370,6 +366,94 @@ func TestArchives_Empty(t *testing.T) {
 				expectArchives(ums, ""), resource.TestCheckResourceAttr(archivesAddr, "archive.#", "0"))},
 			{Config: archivesConfig(ums.URL()), PlanOnly: true},
 		},
+	})
+}
+
+// Creating the resource never deletes an archive: one on the install that
+// isn't in the configuration, or is with another prefix, fails the plan,
+// pointing at import. Once imported, the plan shows the deletion.
+func TestArchives_CreateRefusesUnlisted(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withArchives(func(s *fakeArchives) {
+		s.add("ui", "")
+		s.add("a", "old")
+	})
+	cfg := archivesConfig(ums.URL(), archiveBlock("a", archiveA))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig:   func() { clearArchiveOps(ums) },
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)Archives exist that aren't in the configuration.*"ui", "a".*terraform import`),
+				Check:       expectArchiveOps(ums),
+			},
+			{
+				// Nothing was changed.
+				PreConfig: func() {
+					ums.withArchives(func(s *fakeArchives) {
+						if got := s.summary(); got != "ui,a" || len(s.ops) != 0 {
+							t.Fatalf("archives = %q, ops = %q after a refused create", got, s.ops)
+						}
+					})
+				},
+				Config:             cfg,
+				ResourceName:       archivesAddr,
+				ImportState:        true,
+				ImportStateId:      archivesID,
+				ImportStatePersist: true,
+			},
+			{
+				Config: cfg,
+				Check:  expectArchives(ums, "a"),
+			},
+		},
+	})
+}
+
+// reconcile deletes only archives in the prior state: one created since
+// the plan fails the apply before any change, and Create (no prior state)
+// deletes none, even when the plan's check was skipped.
+func TestArchives_ReconcileDeletesOnlyKnown(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withArchives(func(s *fakeArchives) {
+		s.add("a", "")
+		s.add("late", "")
+	})
+	c, err := client.New(client.Config{URL: ums.URL(), Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ArchivesResource{client: c}
+	want := []archiveSpec{{ArchiveCreate: client.ArchiveCreate{Name: "b", Filters: client.ArchiveFilters{Conditions: []client.ArchiveCondition{}}, IndexLogs: true, CompressionFormat: "zstd"}, Enabled: true}}
+	for _, tc := range []struct {
+		known map[string]bool
+		want  string
+	}{
+		{nil, "Archives exist that aren't in the configuration"},
+		{map[string]bool{"a": true}, "Archives changed since the plan"},
+	} {
+		clearArchiveOps(ums)
+		var diags diag.Diagnostics
+		r.reconcile(context.Background(), want, tc.known, &diags)
+		if !diags.HasError() || !strings.Contains(diags.Errors()[0].Summary(), tc.want) || !strings.Contains(diags.Errors()[0].Detail(), `"late"`) {
+			t.Errorf("known %v: diags %v, want %q naming \"late\"", tc.known, diags, tc.want)
+		}
+		ums.withArchives(func(s *fakeArchives) {
+			if s.summary() != "a,late" || len(s.ops) != 0 {
+				t.Errorf("known %v: archives %q, ops %q: want no change", tc.known, s.summary(), s.ops)
+			}
+		})
+	}
+	var diags diag.Diagnostics
+	r.reconcile(context.Background(), want, map[string]bool{"a": true, "late": true}, &diags)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	ums.withArchives(func(s *fakeArchives) {
+		if s.summary() != "b" {
+			t.Errorf("archives %q, want b", s.summary())
+		}
 	})
 }
 

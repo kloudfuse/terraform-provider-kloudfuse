@@ -87,7 +87,7 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Unique policy name, without `/` or surrounding whitespace, and not `new`. Policies can't be renamed: changing it replaces the policy " +
+				MarkdownDescription: "Unique policy name, without `/` or surrounding whitespace, and not `new`, `.` or `..`. Policies can't be renamed: changing it replaces the policy " +
 					"and drops its assignments, which Terraform re-adds where they are managed.",
 				Required:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
@@ -101,6 +101,8 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 					// called "new" could never be opened there.
 					trimmedName{},
 					stringvalidator.NoneOf("new"),
+					// Path segments a proxy can normalize away.
+					notDotSegment(),
 				},
 			},
 			"type": schema.StringAttribute{
@@ -181,7 +183,7 @@ func (r *PolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_policy", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_policy", req, &resp.Diagnostics)
 }
 
 func (r *PolicyResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -223,7 +225,10 @@ func (r *PolicyResource) Create(ctx context.Context, req resource.CreateRequest,
 	// The policy exists now. Save it to state before reading it back, so a
 	// failed read leaves it tracked (Terraform marks it tainted and replaces
 	// it next time) instead of orphaned and blocking the next create with 409.
+	// managed is known false until the lock is set, so the early state has no
+	// unknown value left in it.
 	plan.ID = types.StringValue(p.Name)
+	plan.Managed = types.BoolValue(false)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -310,6 +315,10 @@ func (r *PolicyResource) Delete(ctx context.Context, req resource.DeleteRequest,
 }
 
 func (r *PolicyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if req.ID == "" || isDotSegment(req.ID) {
+		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("Expected a name other than \".\" or \"..\", got %q.", req.ID))
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }
