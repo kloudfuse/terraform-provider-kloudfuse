@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"regexp"
-	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -326,6 +326,9 @@ func TestQueryPriorityResource_ReadBackFailureKeepsState(t *testing.T) {
 	cfg := teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "high" },`)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		// The first step fails with only the read error: the state saved
+		// before it has no unknown managed value for Terraform to report too.
+		ErrorCheck: readBackErrorOnly(`Failed to read query priority after update`),
 		CheckDestroy: func(*terraform.State) error {
 			if r := ums.qpRows(client.EntityTypeTeam, "payments"); len(r) != 0 {
 				return fmt.Errorf("rows orphaned after destroy: %v", r)
@@ -334,9 +337,9 @@ func TestQueryPriorityResource_ReadBackFailureKeepsState(t *testing.T) {
 		},
 		Steps: []resource.TestStep{
 			{
-				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
-				Config:      cfg,
-				ExpectError: regexp.MustCompile(`Failed to read query priority after update`),
+				// See ErrorCheck.
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
+				Config:    cfg,
 			},
 			{
 				// Tracked (tainted), so Terraform plans a replace, not a create.
@@ -357,22 +360,25 @@ func TestQueryClassDefaultsResource_ReadBackFailureKeepsState(t *testing.T) {
     { class = "interactive", stream = "metrics", priority = "high", timeout_ms = 120000 },`)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		// The first step fails with only the read error: the state saved
+		// before it has no unknown managed value for Terraform to report too.
+		ErrorCheck: readBackErrorOnly(`Failed to read class defaults after update`),
 		Steps: []resource.TestStep{
 			{
-				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
-				Config:      cfg,
-				ExpectError: regexp.MustCompile(`Failed to read class defaults after update`),
+				// See ErrorCheck.
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
+				Config:    cfg,
 			},
 			{
 				// Tracked (tainted) despite the failure: Terraform plans a
-				// replace, not a create, and removing the extra row from config
-				// removes it from the server.
-				Config: cdConfig(ums.URL(), ``),
+				// replace, not a create, and the replacement adopts the rows
+				// the failed apply wrote, since they match the plan.
+				Config: cfg,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(cdAddr, plancheck.ResourceActionReplace),
 				}},
 				Check: expectStrings("defaults", ums.defaultRows,
-					"interactive/*=medium,60000", "machine/*=low,120000", "scheduled/*=low,300000"),
+					"interactive/*=medium,60000", "interactive/metrics=high,120000", "machine/*=low,120000", "scheduled/*=low,300000"),
 			},
 		},
 	})
@@ -417,20 +423,153 @@ func TestQueryClassDefaultsResource_LostPutResponseKeepsState(t *testing.T) {
 				ExpectError: regexp.MustCompile(`Failed to update class defaults`),
 			},
 			{
-				Config: cdConfig(ums.URL(), ``),
+				Config: cfg,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(cdAddr, plancheck.ResourceActionReplace),
 				}},
 				Check: expectStrings("defaults", ums.defaultRows,
-					"interactive/*=medium,60000", "machine/*=low,120000", "scheduled/*=low,300000"),
+					"interactive/*=medium,60000", "interactive/metrics=high,120000", "machine/*=low,120000", "scheduled/*=low,300000"),
 			},
 		},
 	})
 }
 
-// Rows removed outside Terraform: refresh removes the marker before it
-// forgets the resource, so no marker is left without state to clean it up.
-func TestQueryPriorityResource_RowsGoneDetachesMarker(t *testing.T) {
+// Create refuses an entity that already has rows (set in the UI, say)
+// instead of silently overwriting them, and suggests importing.
+func TestQueryPriorityResource_CreateExistingSuggestsImport(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.createTeam("payments", "")
+	ums.setQPRow(client.EntityTypeTeam, "payments", client.QueryClassInteractive, "*", qslot("blocked", 1000))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "team"
+  entity_name = "payments"
+  slots = [{ class = "interactive", stream = "*", priority = "high" }]
+}
+`,
+			ExpectError: regexp.MustCompile(`(?s)already has query priority rows.*terraform import <address> "team/payments"`),
+		}},
+	})
+	if r := ums.qpRows(client.EntityTypeTeam, "payments"); len(r) != 1 || r[0] != "interactive/*=blocked,1000" {
+		t.Errorf("rows = %v, want them untouched", r)
+	}
+}
+
+// Create refuses class defaults changed from the shipped values, unless they
+// already match the configuration.
+func TestQueryClassDefaultsResource_CreateCustomizedSuggestsImport(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) { f.classDefaults[client.QueryClassMachine]["*"] = qslot("low", 120000) })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [
+    { class = "interactive", stream = "*", priority = "medium", timeout_ms = 180000 },
+    { class = "machine", stream = "*", priority = "low", timeout_ms = 90000 },
+    { class = "scheduled", stream = "*", priority = "high", timeout_ms = 50000 },
+  ]
+}
+`,
+			ExpectError: regexp.MustCompile(`(?s)changed from the values Kloudfuse ships with.*terraform import <address> "class-defaults"`),
+		}, {
+			// Matching the customized values adopts them.
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [
+    { class = "interactive", stream = "*", priority = "medium", timeout_ms = 180000 },
+    { class = "machine", stream = "*", priority = "low", timeout_ms = 120000 },
+    { class = "scheduled", stream = "*", priority = "high", timeout_ms = 50000 },
+  ]
+}
+`,
+			Check: resource.TestCheckResourceAttr(cdAddr, "id", "class-defaults"),
+		}},
+	})
+}
+
+// UMS keys user rows by the email as given but stores user emails
+// lowercased, so a mixed-case email is refused (in config and on import).
+func TestQueryPriorityResource_UserEmailMustBeLowercase(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "user"
+  entity_name = "Alice@Example.com"
+  slots = [{ class = "interactive", stream = "*", priority = "low" }]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)must be lowercase.*"alice@example.com"`)},
+			{
+				Config:        teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "high" },`),
+				ResourceName:  qpAddr,
+				ImportState:   true,
+				ImportStateId: "user/Alice@Example.com",
+				ExpectError:   regexp.MustCompile(`Invalid import ID`),
+			},
+		},
+	})
+}
+
+// UMS leaves a team's query-priority rows under the old name on rename, so
+// a rename is refused while the team has rows set outside Terraform...
+func TestTeamRename_RefusedWithQueryPriorityRows(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "t" {
+  name = "` + name + `"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("payments")},
+			{
+				PreConfig: func() {
+					ums.setQPRow(client.EntityTypeTeam, "payments", client.QueryClassInteractive, "*", qslot("blocked", 1000))
+				},
+				Config:      cfg("pay"),
+				ExpectError: regexp.MustCompile(`(?s)has 1 query priority row`),
+			},
+		},
+	})
+}
+
+// ...but a kloudfuse_query_priority that references the team's name is
+// replaced around the rename (Terraform destroys it before renaming the
+// team), so its rows end up under the new name only.
+func TestTeamRename_WithReferencingQueryPriority(t *testing.T) {
+	ums := newFakeUMS(t)
+	slots := `{ class = "interactive", stream = "*", priority = "high" },`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: teamQPConfig(ums.URL(), slots)},
+			{
+				Config: strings.Replace(teamQPConfig(ums.URL(), slots), `name = "payments"`, `name = "pay"`, 1),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(qpAddr, "id", "team/pay"),
+					expectStrings("new-name rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "pay") }, "interactive/*=high,-"),
+					expectStrings("old-name rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") }),
+				),
+			},
+		},
+	})
+}
+
+// Rows removed outside Terraform are drift: refresh keeps the resource (with
+// no slots) and doesn't touch the marker, so plan and import never write;
+// the next apply writes the rows back in place.
+func TestQueryPriorityResource_RowsGoneIsDrift(t *testing.T) {
 	ums := newFakeUMS(t)
 	key := client.ManagedTypeQueryPriority + "/group:payments"
 	slots := `
@@ -447,20 +586,56 @@ func TestQueryPriorityResource_RowsGoneDetachesMarker(t *testing.T) {
 					ums.mu.Unlock()
 				},
 				Config: teamQPConfig(ums.URL(), slots),
-				Check: func(*terraform.State) error {
-					ums.mu.Lock()
-					defer ums.mu.Unlock()
-					if !slices.Contains(ums.detached, key) {
-						return fmt.Errorf("marker not detached before the resource was forgotten: %v", ums.detached)
-					}
-					if !ums.markers[key] {
-						return fmt.Errorf("marker not set again after the rows were recreated")
-					}
-					return nil
-				},
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(qpAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectStrings("rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") },
+						"interactive/*=high,60000"),
+					func(*terraform.State) error {
+						ums.mu.Lock()
+						defer ums.mu.Unlock()
+						if len(ums.detached) != 0 {
+							return fmt.Errorf("marker detached outside destroy: %v", ums.detached)
+						}
+						if !ums.markers[key] {
+							return fmt.Errorf("marker gone")
+						}
+						return nil
+					},
+				),
 			},
 		},
 	})
+}
+
+// Create refuses rows or class defaults that already carry the marker:
+// another configuration, workspace or provider alias manages them, and
+// destroying one owner would remove what the other still manages.
+func TestQueryLocks_CreateRefusedWhenAlreadyMarked(t *testing.T) {
+	for _, c := range []struct{ name, key, config string }{
+		{"query priority", client.ManagedTypeQueryPriority + "/group:payments", ""},
+		{"class defaults", client.ManagedTypeQueryClassDefaults + "/default", "defaults"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			config := teamQPConfig(ums.URL(), `
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 60000 },`)
+			if c.config == "defaults" {
+				config = cdConfig(ums.URL(), "")
+			}
+			ums.mu.Lock()
+			ums.markers = map[string]bool{c.key: true}
+			ums.mu.Unlock()
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config:      config,
+					ExpectError: regexp.MustCompile(`(?s)already locked as managed by\s+Terraform.*terraform\s+import`),
+				}},
+			})
+		})
+	}
 }
 
 // A failed detach fails destroy, so the resource stays in state and the next
@@ -504,5 +679,17 @@ func TestQueryLocks_FailedDetachKeepsResource(t *testing.T) {
 				},
 			})
 		})
+	}
+}
+
+// readBackErrorOnly accepts an error that contains msg and not Terraform's
+// "Provider returned invalid result object after apply".
+func readBackErrorOnly(msg string) resource.ErrorCheckFunc {
+	return func(err error) error {
+		text := strings.Join(strings.Fields(err.Error()), " ")
+		if strings.Contains(text, msg) && !strings.Contains(text, "invalid result object") {
+			return nil
+		}
+		return err
 	}
 }

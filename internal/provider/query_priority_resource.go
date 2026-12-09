@@ -106,7 +106,11 @@ func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaR
 			"owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's " +
 			"own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages " +
 			"them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't " +
-			"manage the user, team or service account itself. Destroying the resource removes the rows and the lock.",
+			"manage the user, team or service account itself. Destroying the resource removes the rows and the lock.\n\n" +
+			"Creating the resource fails if the entity already has rows (set in the UI, say), or if the rows are " +
+			"already locked, that is, managed by another configuration, workspace or provider alias; import them " +
+			"instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse " +
+			"rejects them as an unknown user (unlike `kloudfuse_user` policies, which can be assigned in advance).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "`<entity_type>/<entity_name>`.",
@@ -120,7 +124,7 @@ func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaR
 				Validators:          []validator.String{stringvalidator.OneOf("user", "team", "service_account")},
 			},
 			"entity_name": schema.StringAttribute{
-				MarkdownDescription: "User email, team name or service account name.",
+				MarkdownDescription: "User email (in lowercase, as Kloudfuse stores it), team name or service account name.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          nameNoSlashTrimmed,
@@ -146,6 +150,15 @@ func (r *QueryPriorityResource) ValidateConfig(ctx context.Context, req resource
 		resp.Diagnostics.AddAttributeError(path.Root("slots"), "Duplicate slot",
 			fmt.Sprintf("Class and stream %s are listed more than once.", k))
 	}
+	// UMS keys user rows by the email exactly as given, while it stores
+	// and shows user emails lowercased (user_service.go), so a mixed-case
+	// email would apply cleanly and never match the user.
+	if data.EntityType.ValueString() == "user" && !data.EntityName.IsUnknown() {
+		if e := data.EntityName.ValueString(); e != strings.ToLower(e) {
+			resp.Diagnostics.AddAttributeError(path.Root("entity_name"), "Invalid entity_name",
+				fmt.Sprintf("A user's email must be lowercase, as Kloudfuse stores it: use %q.", strings.ToLower(e)))
+		}
+	}
 	if data.Slots.IsNull() || data.Slots.IsUnknown() {
 		return
 	}
@@ -169,7 +182,7 @@ func (r *QueryPriorityResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_query_priority", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_query_priority", req, &resp.Diagnostics)
 }
 
 func (r *QueryPriorityResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -192,13 +205,24 @@ func (r *QueryPriorityResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	plan.ID = types.StringValue(plan.EntityType.ValueString() + "/" + plan.EntityName.ValueString())
+	// A marker already on these rows means another configuration (or
+	// workspace, or provider alias) manages them; two owners would undo each
+	// other, and destroying one would delete the other's rows.
+	if refuseIfLocked(ctx, r.client, client.ManagedTypeQueryPriority, plan.lockKey(),
+		fmt.Sprintf("query priority of %s %q", plan.EntityType.ValueString(), plan.EntityName.ValueString()),
+		plan.ID.ValueString(), &resp.Diagnostics) {
+		return
+	}
 	// Once rows are written, save the planned state before reading back, so
 	// a failed read-back leaves them tracked (tainted) instead of orphaned.
+	// Not locked until lockAfterCreate: the state saved before that has
+	// managed false, not unknown.
+	plan.Managed = types.BoolValue(false)
 	saved := func() bool {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return !resp.Diagnostics.HasError()
 	}
-	r.apply(ctx, &plan, saved, &resp.Diagnostics)
+	r.apply(ctx, &plan, true, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -221,21 +245,12 @@ func (r *QueryPriorityResource) Read(ctx context.Context, req resource.ReadReque
 	if err == nil {
 		slots = slotsFromAPI(have)
 	}
-	if len(slots) == 0 {
-		// No rows left (removed outside Terraform, or the owner was deleted,
-		// which deletes its rows): recreate on the next apply. The marker is
-		// removed first, or nothing would be left in state to remove it; if
-		// that fails the resource stays, and the next refresh retries.
-		if err := r.client.DetachManagedObject(ctx, client.ManagedTypeQueryPriority, state.lockKey()); err != nil {
-			resp.Diagnostics.AddError("Failed to remove the query priority's Managed by Terraform marker",
-				fmt.Sprintf("The query priority rows of %s %q are gone, but their marker couldn't be removed, so the UI "+
-					"still can't set query priority there. The resource is kept so the next refresh retries: %s",
-					state.EntityType.ValueString(), state.EntityName.ValueString(), err))
-			return
-		}
-		resp.State.RemoveResource(ctx)
-		return
-	}
+	// No rows left (removed outside Terraform, or the owner was deleted,
+	// which deletes its rows) is drift: the resource stays, with no slots,
+	// so the next apply writes them back in place. Read never writes, so
+	// the marker stays too; only Delete removes it. (Dropping the resource
+	// would leave the marker with nothing in state to remove it, and the
+	// re-create would find it and refuse.)
 	state.Slots = slotsToSet(slots, &resp.Diagnostics)
 	state.ID = types.StringValue(state.EntityType.ValueString() + "/" + state.EntityName.ValueString())
 	state.Managed = readLocked(ctx, r.client, client.ManagedTypeQueryPriority, state.lockKey(), &resp.Diagnostics)
@@ -252,7 +267,7 @@ func (r *QueryPriorityResource) Update(ctx context.Context, req resource.UpdateR
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return !resp.Diagnostics.HasError()
 	}
-	r.apply(ctx, &plan, saved, &resp.Diagnostics)
+	r.apply(ctx, &plan, false, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -285,15 +300,18 @@ func (r *QueryPriorityResource) Delete(ctx context.Context, req resource.DeleteR
 	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeQueryPriority, state.lockKey()); err != nil {
 		resp.Diagnostics.AddError("Failed to remove the query priority's Managed by Terraform marker",
 			fmt.Sprintf("The query priority rows were removed, but their marker in user-mgmt-service wasn't, so the "+
-				"UI still can't set query priority on %s %q. Run destroy again to retry: %s", state.EntityType.ValueString(), name, err))
+				"UI still can't set query priority on %s %q. Run destroy again to retry: %s", state.EntityType.ValueString(), name,
+				markerErrorDetail(client.ManagedTypeQueryPriority, err)))
 	}
 }
 
 func (r *QueryPriorityResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	typ, name, _ := strings.Cut(req.ID, "/")
-	if _, ok := entityTypes[typ]; !ok || strings.Count(req.ID, "/") != 1 || !validImportName(name) {
+	if _, ok := entityTypes[typ]; !ok || strings.Count(req.ID, "/") != 1 || !validImportName(name) ||
+		(typ == "user" && name != strings.ToLower(name)) {
 		resp.Diagnostics.AddError("Invalid import ID",
-			fmt.Sprintf("Expected <entity_type>/<entity_name> with entity_type user, team or service_account, got %q.", req.ID))
+			fmt.Sprintf("Expected <entity_type>/<entity_name> with entity_type user, team or service_account "+
+				"(a user by lowercase email), got %q.", req.ID))
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
@@ -302,8 +320,10 @@ func (r *QueryPriorityResource) ImportState(ctx context.Context, req resource.Im
 }
 
 // apply makes the entity's rows exactly the planned slots, then reads them
-// back into the model.
-func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityResourceModel, saved func() bool, diags *diag.Diagnostics) {
+// back into the model. On create it refuses an entity that already has rows
+// (set in the UI, or by another configuration) rather than overwriting
+// them, since the plan only showed additions.
+func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityResourceModel, create bool, saved func() bool, diags *diag.Diagnostics) {
 	entityType, name := entityTypes[plan.EntityType.ValueString()], plan.EntityName.ValueString()
 
 	// UMS checks service accounts exist with a substring search
@@ -324,6 +344,13 @@ func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityRe
 	have, err := r.client.GetQueryPriority(ctx, entityType, name)
 	if err != nil {
 		diags.AddError("Failed to read query priority", err.Error())
+		return
+	}
+	if create && len(slotsFromAPI(have)) > 0 {
+		id := plan.EntityType.ValueString() + "/" + name
+		diags.AddError("Query priority already exists",
+			fmt.Sprintf("The %s %q already has query priority rows. To manage them, import them with: "+
+				"terraform import <address> %q", plan.EntityType.ValueString(), name, id))
 		return
 	}
 	want := slotsFromSet(ctx, plan.Slots, diags)

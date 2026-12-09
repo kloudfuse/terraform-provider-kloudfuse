@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -372,6 +374,73 @@ resource "kloudfuse_contact_point" "test" {
 	})
 }
 
+// A rename whose routing fails after the integrations were renamed saves
+// state under the new name: the next apply is an update that finishes the
+// move (relabels the rest, retires the old route), not a create that fails
+// on the existing name.
+func TestContactPoint_RenameRoutingFailureKeepsNewName(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "a@example.com" })
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("oncall"),
+				Check: func(*terraform.State) error {
+					seedRule(ums, "r1", "High CPU", map[string]any{"oncall": "true"}, map[string]any{})
+					ums.mu.Lock()
+					ums.conflictOnRulePut = "r1"
+					ums.mu.Unlock()
+					return nil
+				},
+			},
+			{
+				Config:      cfg("oncall-primary"),
+				ExpectError: regexp.MustCompile(`(?s)Failed to move the contact point's routing.*now tracks it under that name`),
+			},
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					ums.conflictOnRulePut = ""
+					ums.mu.Unlock()
+				},
+				Config: cfg("oncall-primary"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(cpAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(cpAddr, "routed", "true"),
+					resource.TestCheckResourceAttr(cpAddr, "managed", "true"),
+					func(*terraform.State) error {
+						if l := ums.rule("r1").Labels(); l["oncall-primary"] != "true" || l["oncall"] != nil {
+							return fmt.Errorf("r1 labels = %v", l)
+						}
+						if ums.routeOf("oncall") != nil || ums.routeOf("oncall-primary") == nil {
+							return fmt.Errorf("routes not moved")
+						}
+						return nil
+					},
+				),
+			},
+			{Config: cfg("oncall-primary"), PlanOnly: true},
+			{
+				PreConfig: func() { ums.withNotif(func(n *fakeNotifications) { n.rules = nil }) },
+				Config:    providerConfig(ums.URL()),
+			},
+		},
+	})
+}
+
 // A rule that selects the contact point only through simplified routing
 // isn't relabelled (Grafana renames the receiver), so its marker isn't read:
 // a failing lookup for it doesn't block the rename. And a rule locked after
@@ -569,6 +638,343 @@ resource "kloudfuse_contact_point" "test" {
 	})
 }
 
+// Objects provisioned through the API (provenance "api") and then imported
+// can be updated and destroyed: Grafana refuses to move them to provenance
+// none, so those writes go without X-Disable-Provenance and keep "api".
+func TestNotifications_ImportedAPIProvenance(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withNotif(func(n *fakeNotifications) {
+		n.integrations = append(n.integrations, &client.ContactPointIntegration{
+			UID: "api-made", Name: "api-hook", Type: "webhook", Provenance: "api",
+			Settings: map[string]any{"httpMethod": "POST", "password": "kept"},
+		})
+		client.UpsertContactPointRoute(n.tree, "api-hook", nil)
+		n.muteTimings["api-mute"] = client.MuteTiming{Name: "api-mute", Provenance: "api",
+			TimeIntervals: []client.TimeInterval{{Weekdays: []string{"monday"}}}}
+	})
+	cfg := func(method, day string) string {
+		return providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "api-hook"
+}
+import {
+  to = kloudfuse_mute_timing.test
+  id = "api-mute"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "api-hook"
+  integration {
+    type     = "webhook"
+    settings = jsonencode({ httpMethod = "` + method + `" })
+  }
+}
+resource "kloudfuse_mute_timing" "test" {
+  name = "api-mute"
+  interval {
+    weekdays = ["` + day + `"]
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			var cps int
+			var mt bool
+			ums.withNotif(func(n *fakeNotifications) {
+				_, mt = n.muteTimings["api-mute"]
+				for _, ci := range n.integrations {
+					if ci.Name == "api-hook" {
+						cps++
+					}
+				}
+			})
+			if cps != 0 || mt {
+				return fmt.Errorf("left behind: %d integrations, mute timing %v", cps, mt)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("PUT", "tuesday"),
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("api-hook")
+					var mt client.MuteTiming
+					ums.withNotif(func(n *fakeNotifications) { mt = n.muteTimings["api-mute"] })
+					if len(ints) != 1 || ints[0].Settings["httpMethod"] != "PUT" || ints[0].Provenance != "api" ||
+						ints[0].Settings["password"] != "kept" {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					if mt.TimeIntervals[0].Weekdays[0] != "tuesday" || mt.Provenance != "api" {
+						return fmt.Errorf("mute timing = %+v", mt)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// A secret in settings instead of secure_settings is refused at plan time:
+// Grafana returns it redacted, so it would never match and would sit in
+// state in plain text. A key that is secret for another type isn't.
+func TestContactPoint_SecretInSettingsRefused(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(typ, settings string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "oncall"
+  integration {
+    type     = "` + typ + `"
+    settings = jsonencode(` + settings + `)
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      cfg("slack", `{ recipient = "#a", url = "https://hooks.slack.test/x", token = "t" }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`token, url: secret for a slack integration[\s\S]*secure_settings`),
+			},
+			{
+				Config:      cfg("PagerDuty", `{ integrationKey = "k" }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`integrationKey: secret for a PagerDuty integration`),
+			},
+			// A webhook's url isn't a secret in Grafana: allowed, and no drift.
+			{Config: cfg("webhook", `{ url = "https://hooks.test/plain" }`)},
+		},
+	})
+}
+
+// seedIntegrations adds a UI-made contact point with its route.
+func seedIntegrations(ums *fakeUMS, name string, ints ...client.ContactPointIntegration) {
+	ums.withNotif(func(n *fakeNotifications) {
+		for i := range ints {
+			ci := ints[i]
+			ci.Name = name
+			n.integrations = append(n.integrations, &ci)
+		}
+		client.UpsertContactPointRoute(n.tree, name, nil)
+	})
+}
+
+// Blocks pair with integrations by uid, then type and settings, never by
+// position: removing the first of two same-type integrations whose secrets
+// aren't in the configuration deletes that one, and doesn't write the second
+// one's settings onto the first (whose stored secret would then go with them).
+func TestContactPoint_PairsSameTypeIntegrationsBySettings(t *testing.T) {
+	ums := newFakeUMS(t)
+	seedIntegrations(ums, "hooks",
+		client.ContactPointIntegration{UID: "w1", Type: "webhook", Settings: map[string]any{"url": "https://a.test", "password": "secret-a"}},
+		client.ContactPointIntegration{UID: "w2", Type: "webhook", Settings: map[string]any{"url": "https://b.test", "password": "secret-b"}},
+	)
+	block := func(url string) string {
+		return `
+  integration {
+    type     = "webhook"
+    settings = jsonencode({ url = "` + url + `" })
+  }`
+	}
+	cfg := func(blocks ...string) string {
+		return providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "hooks"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "hooks"` + strings.Join(blocks, "") + `
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg(block("https://a.test"), block("https://b.test"))},
+			{
+				Config: cfg(block("https://b.test")),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectKnownValue(cpAddr, tfjsonpath.New("integration").AtSliceIndex(0).AtMapKey("uid"),
+						knownvalue.StringExact("w2")),
+				}},
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("hooks")
+					if len(ints) != 1 || ints[0].UID != "w2" || ints[0].Settings["password"] != "secret-b" ||
+						ints[0].Settings["url"] != "https://b.test" {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// A configuration listing the integrations in another order than Grafana
+// (or an import) does updates them in place: nothing is deleted and
+// recreated, and secrets not in the configuration survive.
+func TestContactPoint_ReorderedBlocksUpdateInPlace(t *testing.T) {
+	ums := newFakeUMS(t)
+	seedIntegrations(ums, "team",
+		client.ContactPointIntegration{UID: "e1", Type: "email", Settings: map[string]any{"addresses": "a@example.com"}},
+		client.ContactPointIntegration{UID: "s1", Type: "slack", Settings: map[string]any{"recipient": "#a", "url": "https://hooks.slack.test/kept"}},
+	)
+	cfg := providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "team"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "team"
+  integration {
+    type     = "slack"
+    settings = jsonencode({ recipient = "#a" })
+  }
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "a@example.com" })
+  }
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectKnownValue(cpAddr, tfjsonpath.New("integration").AtSliceIndex(0).AtMapKey("uid"),
+						knownvalue.StringExact("s1")),
+					plancheck.ExpectKnownValue(cpAddr, tfjsonpath.New("integration").AtSliceIndex(1).AtMapKey("uid"),
+						knownvalue.StringExact("e1")),
+				}},
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("team")
+					got := map[string]client.ContactPointIntegration{}
+					for _, ci := range ints {
+						got[ci.UID] = ci
+					}
+					if len(ints) != 2 || got["s1"].Settings["url"] != "https://hooks.slack.test/kept" || got["e1"].Type != "email" {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// uid in the configuration ties a block to one integration, even when type
+// and settings can't tell two apart; a uid of another type is refused.
+func TestContactPoint_ConfiguredUID(t *testing.T) {
+	ums := newFakeUMS(t)
+	seedIntegrations(ums, "hooks",
+		client.ContactPointIntegration{UID: "w1", Type: "webhook", Settings: map[string]any{"password": "secret-a"}},
+		client.ContactPointIntegration{UID: "w2", Type: "webhook", Settings: map[string]any{"password": "secret-b"}},
+	)
+	cfg := func(uid, typ string) string {
+		return providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "hooks"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "hooks"
+  integration {
+    uid  = "` + uid + `"
+    type = "` + typ + `"
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      cfg("w2", "email"),
+				ExpectError: regexp.MustCompile(`Integration type can't change`),
+			},
+			{
+				Config: cfg("w2", "webhook"),
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("hooks")
+					if len(ints) != 1 || ints[0].UID != "w2" || ints[0].Settings["password"] != "secret-b" {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// An import lists integrations by type, then uid; a configuration in
+// another order (here two webhooks whose random uids sort the other way, and
+// whose secrets aren't in the configuration) pairs each block with its own
+// integration: the apply updates both in place, no secret moves, and the
+// next plan is empty.
+func TestContactPoint_ImportOrderDiffersFromConfig(t *testing.T) {
+	ums := newFakeUMS(t)
+	seedIntegrations(ums, "hooks",
+		client.ContactPointIntegration{UID: "zz9", Type: "webhook", Settings: map[string]any{"url": "https://first.test", "password": "secret-first"}},
+		client.ContactPointIntegration{UID: "aa1", Type: "webhook", Settings: map[string]any{"url": "https://second.test", "password": "secret-second"}},
+		client.ContactPointIntegration{UID: "mm5", Type: "email", Settings: map[string]any{"addresses": "a@example.com"}},
+	)
+	cfg := providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "hooks"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "hooks"
+  integration {
+    type     = "webhook"
+    settings = jsonencode({ url = "https://first.test" })
+  }
+  integration {
+    type     = "webhook"
+    settings = jsonencode({ url = "https://second.test" })
+  }
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "a@example.com" })
+  }
+}
+`
+	uidAt := func(i int, want string) plancheck.PlanCheck {
+		return plancheck.ExpectKnownValue(cpAddr, tfjsonpath.New("integration").AtSliceIndex(i).AtMapKey("uid"),
+			knownvalue.StringExact(want))
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(cpAddr, plancheck.ResourceActionUpdate),
+					uidAt(0, "zz9"), uidAt(1, "aa1"), uidAt(2, "mm5"),
+				}},
+				Check: func(*terraform.State) error {
+					got := map[string]client.ContactPointIntegration{}
+					for _, ci := range ums.integrationsNamed("hooks") {
+						got[ci.UID] = ci
+					}
+					if len(got) != 3 || got["zz9"].Settings["password"] != "secret-first" || got["zz9"].Settings["url"] != "https://first.test" ||
+						got["aa1"].Settings["password"] != "secret-second" || got["aa1"].Settings["url"] != "https://second.test" {
+						return fmt.Errorf("integrations = %+v", got)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
 func TestContactPoint_ExistingNameRefused(t *testing.T) {
 	ums := newFakeUMS(t)
 	resource.UnitTest(t, resource.TestCase{
@@ -673,6 +1079,42 @@ resource "kloudfuse_mute_timing" "test" {
 					return nil
 				},
 			},
+		},
+	})
+}
+
+// Grafana returns ranges in Alertmanager's text form ("Monday:Monday" ->
+// "monday", "january:march" -> "1:3", "01" -> "1"); written the other way in
+// the configuration, they must not show as drift.
+func TestMuteTiming_CanonicalFormsNoDrift(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_mute_timing" "test" {
+  name = "quarter"
+  interval {
+    weekdays      = ["Monday:Monday", "tuesday:friday"]
+    months        = ["january:march", "December", "6:6"]
+    days_of_month = ["01:05", "-1"]
+    years         = ["2026:2026"]
+  }
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: func(*terraform.State) error {
+					var mt client.MuteTiming
+					ums.withNotif(func(n *fakeNotifications) { mt = n.muteTimings["quarter"] })
+					ti := mt.TimeIntervals[0]
+					if strings.Join(ti.Months, ",") != "1:3,12,6" || strings.Join(ti.Weekdays, ",") != "monday,tuesday:friday" {
+						return fmt.Errorf("fake didn't store the canonical form: %+v", ti)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true}, // a refresh finds no drift
 		},
 	})
 }
@@ -1120,8 +1562,10 @@ resource "kloudfuse_message_template" "t" {
   template = "{{ define \"tfacc` + suffix + `\" }}{{ .Status }}{{ end }}"
 }
 
-# Integrations in type order (email, webhook): the order an import lists
-# them in, so the import step's state matches.
+# Integrations in type order (email, webhook), the order an import lists
+# them in: ImportStateVerify compares the list position by position. (In any
+# other order an apply would only reorder them in place; see
+# TestContactPoint_ImportOrderDiffersFromConfig.)
 resource "kloudfuse_contact_point" "c" {
   name         = "` + name + `"
   mute_timings = [kloudfuse_mute_timing.m.name]

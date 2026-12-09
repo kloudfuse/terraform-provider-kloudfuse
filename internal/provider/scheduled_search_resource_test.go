@@ -276,6 +276,11 @@ func TestScheduledSearch_Validation(t *testing.T) {
 		{base("s1", "* | count", " @daily", "1h") + cp, `starts or ends with whitespace`},
 		{base("s1", "* | count", "@daily ", "1h") + cp, `starts or ends with whitespace`},
 		{base("s1", "* | count", " 0 0 * * * *", "1h") + cp, `starts or ends with whitespace`},
+		{base("s1", "* | count", "CRON_TZ=UTC", "1h") + cp, `has a time zone but no schedule`},
+		{base("s1", "* | count", "TZ=UTC ", "1h") + cp, `starts or ends with whitespace`},
+		{base("s1", "* | count", "CRON_TZ=Mars/Olympus_Mons 0 0 * * * *", "1h") + cp, `unknown time zone`},
+		{base("s1", "* | count", "TZ=Local 0 0 * * * *", "1h") + cp, `name an IANA time zone`},
+		{base("s1", "* | count", "CRON_TZ=Europe/Paris 0 * * * *", "1h") + cp, `has 5 fields`},
 		{`name = "s1"` + "\n query = \"*\"\n schedule = \"@daily\"\n time_range_offset = \"1h\"\n folder = \" f1 \"" + cp, `Invalid folder`},
 	} {
 		resource.UnitTest(t, resource.TestCase{
@@ -284,7 +289,8 @@ func TestScheduledSearch_Validation(t *testing.T) {
 		})
 	}
 	// Descriptors and 6-field expressions are accepted.
-	for _, sched := range []string{"@daily", "@every 6h", "0 */15 * * * *", "0 0 9 * * MON-FRI"} {
+	for _, sched := range []string{"@daily", "@every 6h", "0 */15 * * * *", "0 0 9 * * MON-FRI",
+		"CRON_TZ=Europe/Paris 0 0 9 * * MON-FRI", "TZ=America/New_York @daily"} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 			Steps: []resource.TestStep{{
@@ -406,12 +412,46 @@ func TestScheduledSearch_DeletedOutsideTerraform(t *testing.T) {
 				PreConfig: func() {
 					ums.withScheduledSearches(func(s *fakeScheduledSearches) { s.searches = map[string]*client.ScheduledSearch{} })
 				},
+				// The marker is still set: hidden from the token, or not
+				// actually gone. Kept in the state, not recreated.
+				Config:      cfg,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)didn't return scheduled search.*marker is still`),
+			},
+			{
+				// Once the marker is gone too, it's gone.
+				PreConfig:          func() { ums.detachMarker(client.ManagedTypeScheduledSearch, "errors_hourly") },
 				Config:             cfg,
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
 			},
 			// Applying recreates it.
 			{Config: cfg, Check: checkScheduledSearch(ums, "errors_hourly", func(*client.ScheduledSearch, map[string]any) error { return nil })},
+		},
+	})
+}
+
+// A schedule with a time zone prefix is sent and read back as written.
+func TestScheduledSearch_TimeZone(t *testing.T) {
+	ums := newFakeUMS(t)
+	const sched = "CRON_TZ=Europe/Paris 0 0 9 * * MON-FRI"
+	cfg := scheduledSearchConfig(ums.URL(), strings.Replace(scheduledSearchBody, `"0 0 * * * *"`, `"`+sched+`"`, 1))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("kloudfuse_scheduled_search.test", "schedule", sched),
+					checkScheduledSearch(ums, "errors_hourly", func(s *client.ScheduledSearch, _ map[string]any) error {
+						if s.Schedule != sched {
+							return fmt.Errorf("stored schedule %q", s.Schedule)
+						}
+						return nil
+					}),
+				),
+			},
+			{Config: cfg, PlanOnly: true},
 		},
 	})
 }

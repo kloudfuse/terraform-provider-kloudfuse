@@ -242,6 +242,8 @@ func TestSLO_Validation(t *testing.T) {
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n annotations = { Kloudfuse_Source = \"a\" }", `Reserved annotation key`},
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n time_window = 14", `value must be one of`},
 		{"name = \"x\"\n type = \"Metrics\"\n objective = 99", `value must be one of`},
+		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 0", `Invalid objective`},
+		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 100", `Invalid objective`},
 		{"name = \"Checkout latency\"\n type = \"Availability\"\n " + svc + "\n objective = 99", `letters, digits and underscores`},
 		{"name = \"x\"\n type = \"Custom\"\n good_events_query = \"sum(rate(m[{{ .time_window }}]))\"\n total_events_query = \"sum(rate(m[{{.time_window}}]))\"\n objective = 99", `{{ .time_window }}: Kloudfuse fills only`},
 		{"name = \"x\"\n type = \"Custom\"\n good_events_query = \"sum(rate(m[{{.time_window}}]))\"\n total_events_query = \"sum(rate(m[{{.slo_window}}]))\"\n objective = 99", `Unknown placeholder`},
@@ -268,7 +270,7 @@ func TestSLO_ImportUISLO(t *testing.T) {
 		desc := "Checkout requests"
 		uid := "svc-folder"
 		f.slos["ui-1"] = &client.SLO{ID: "ui-1", Name: "Checkout", Type: "Availability", Objective: 99.9, TimeWindow: 30,
-			Service: &client.SLOService{Name: "checkout", Hash: "h"}, Description: &desc, FolderUID: &uid, AlertFolder: uid,
+			Service: &client.SLOService{Name: "checkout", Hash: "h"}, Description: &desc, FolderUID: &uid, AlertFolder: "checkout-h",
 			Labels: map[string]any{"team": "payments"}, Annotations: map[string]any{"Kloudfuse_Source": alerts.KfSourceTemplate},
 			ContactPoints: []string{"oncall"}}
 	})
@@ -294,6 +296,190 @@ func TestSLO_ImportUISLO(t *testing.T) {
 				return nil
 			},
 		}},
+	})
+}
+
+// trace-query-service stores a 1-day window as 7 unless short windows are
+// enabled: the provider refuses it there (and removes the SLO it created)
+// instead of replacing the SLO on every apply.
+func TestSLO_ShortWindow(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := sloConfig(ums.URL(), `
+  name               = "short"
+  type               = "Custom"
+  good_events_query  = "a"
+  total_events_query = "b"
+  objective          = 99
+  time_window        = 1
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, ExpectError: regexp.MustCompile(`short \(1 day\) windows aren't enabled`)},
+			{
+				PreConfig: func() {
+					ums.withSLO(func(f *fakeSLO) {
+						if len(f.slos) != 0 {
+							t.Errorf("the refused SLO wasn't deleted: %v", f.slos)
+						}
+						f.shortWindows = true
+					})
+				},
+				Config: cfg,
+				Check:  resource.TestCheckResourceAttr(sloAddr, "time_window", "1"),
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// createSLO and editSLO answer the alert folder's title: alert_folder_uid is
+// the uid getSLO reports, from the apply that creates or moves the SLO.
+func TestSLO_AlertFolderUID(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "SRE")
+	ums.addFolder("f2", "Platform")
+	body := func(folder string) string {
+		return `
+  name               = "ingest"
+  type               = "Custom"
+  good_events_query  = "a"
+  total_events_query = "b"
+  objective          = 99
+  folder             = "` + folder + `"
+`
+	}
+	stored := func(s *terraform.State) error {
+		id, err := sloID(s)
+		if err != nil {
+			return err
+		}
+		var uid string
+		ums.withSLO(func(f *fakeSLO) { uid = *f.slos[id].FolderUID })
+		if got := s.RootModule().Resources[sloAddr].Primary.Attributes["alert_folder_uid"]; got != uid || got == "customSLO" {
+			return fmt.Errorf("alert_folder_uid = %q, want %q", got, uid)
+		}
+		return nil
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: sloConfig(ums.URL(), body("f1")), Check: stored},
+			{Config: sloConfig(ums.URL(), body("f2")), Check: stored},
+			{Config: sloConfig(ums.URL(), body("f2")), PlanOnly: true},
+		},
+	})
+}
+
+// With folder mapping off, Kloudfuse files the alert folder at the root
+// whatever folder says: refused rather than a diff on every plan.
+func TestSLO_FolderMappingOff(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "SRE")
+	ums.withSLO(func(f *fakeSLO) { f.folderMappingOff = true })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: sloConfig(ums.URL(), `
+  name               = "ingest"
+  type               = "Custom"
+  good_events_query  = "a"
+  total_events_query = "b"
+  objective          = 99
+  folder             = "f1"
+`),
+			ExpectError: regexp.MustCompile(`folder mapping is off`),
+		}},
+	})
+	ums.withSLO(func(f *fakeSLO) {
+		if len(f.slos) != 0 {
+			t.Errorf("the refused SLO wasn't deleted: %v", f.slos)
+		}
+	})
+}
+
+// Empty strings aren't sent, so they read back as null: no diff for them.
+func TestSLO_EmptyStrings(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := sloConfig(ums.URL(), `
+  name        = "checkout"
+  type        = "Availability"
+  service     = { name = "checkout", labels = {}, hash = "h" }
+  objective   = 99
+  description = ""
+  matchers    = ""
+  folder      = ""
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// An SLO saved before windows existed has 0 stored, evaluated as 7: it reads
+// as 7, and edits leave the window out (editSLO refuses a "change" from 0).
+func TestSLO_LegacyWindow(t *testing.T) {
+	ums := newFakeUMS(t)
+	good, total := "a", "b"
+	ums.withSLO(func(f *fakeSLO) {
+		f.slos["old"] = &client.SLO{ID: "old", Name: "old", Type: "Custom", Objective: 99,
+			GoodEventsSLIQuery: &good, TotalEventsSLIQuery: &total,
+			Labels: map[string]any{}, Annotations: map[string]any{}, ContactPoints: []string{}}
+	})
+	body := func(obj string) string {
+		return sloConfig(ums.URL(), `
+  name               = "old"
+  type               = "Custom"
+  good_events_query  = "a"
+  total_events_query = "b"
+  objective          = `+obj)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: body("99"), ResourceName: sloAddr, ImportState: true, ImportStateId: "old", ImportStatePersist: true},
+			// In place (the lock, the objective), not a replacement for the window.
+			{
+				Config:           body("98"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(sloAddr, plancheck.ResourceActionUpdate)}},
+				Check:            resource.TestCheckResourceAttr(sloAddr, "time_window", "7"),
+			},
+		},
+	})
+}
+
+// Only NOT_FOUND removes an SLO from state: another error, whatever its
+// message, or the empty SLO a disabled install answers, fails the refresh.
+func TestSLO_ReadErrorsKeepState(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := sloConfig(ums.URL(), `
+  name               = "kept"
+  type               = "Custom"
+  good_events_query  = "a"
+  total_events_query = "b"
+  objective          = 99
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig:   func() { ums.withSLO(func(f *fakeSLO) { f.getErr = "grafana datasource \"x\" not found" }) },
+				Config:      cfg,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Failed to read SLO`),
+			},
+			{
+				PreConfig:   func() { ums.withSLO(func(f *fakeSLO) { f.getErr, f.disabled = "", true }) },
+				Config:      cfg,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`SLOs may be disabled`),
+			},
+			{PreConfig: func() { ums.withSLO(func(f *fakeSLO) { f.disabled = false }) }, Config: cfg, PlanOnly: true},
+		},
 	})
 }
 

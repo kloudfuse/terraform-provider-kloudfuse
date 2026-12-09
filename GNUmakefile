@@ -30,7 +30,7 @@ testacc:
 # Build the release files locally (unsigned) into dist/, as the release
 # workflow does for a snapshot.
 release-snapshot:
-	go run github.com/goreleaser/goreleaser/v2@latest release --snapshot --clean --skip=sign
+	go run github.com/goreleaser/goreleaser/v2@v2.20.3 release --snapshot --clean --skip=sign
 	./scripts/stage-snapshot-manifest.sh
 
 .PHONY: fmt lint test testacc build install generate alert-fixtures release-snapshot

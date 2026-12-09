@@ -59,7 +59,10 @@ func (r *QueryClassDefaultsResource) Schema(ctx context.Context, req resource.Sc
 			"once. It owns all rows: rows not listed are removed, except the `*` row of each class, which can't be removed " +
 			"and so must be listed for `interactive`, `machine` and `scheduled`. While Terraform manages them, the " +
 			"defaults are locked: the Global Query Priorities page can't change them. Destroying the resource stops " +
-			"managing the defaults, removes the lock and leaves the current values in place.",
+			"managing the defaults, removes the lock and leaves the current values in place. Creating it fails if " +
+			"they're already locked, that is, managed by another configuration, workspace or provider alias, or if " +
+			"the defaults were changed from the values Kloudfuse ships with (unless they already match the " +
+			"configuration); import them instead.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Always `" + classDefaultsID + "`.",
@@ -115,7 +118,7 @@ func (r *QueryClassDefaultsResource) ModifyPlan(ctx context.Context, req resourc
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_query_class_defaults", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_query_class_defaults", req, &resp.Diagnostics)
 }
 
 func (r *QueryClassDefaultsResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -138,11 +141,20 @@ func (r *QueryClassDefaultsResource) Create(ctx context.Context, req resource.Cr
 		return
 	}
 	plan.ID = types.StringValue(classDefaultsID)
+	// A marker already on the defaults means another configuration (or
+	// workspace, or provider alias) manages them.
+	if refuseIfLocked(ctx, r.client, client.ManagedTypeQueryClassDefaults, client.QueryClassDefaultsMarkerName,
+		"query class defaults", classDefaultsID, &resp.Diagnostics) {
+		return
+	}
+	// Not locked until lockAfterCreate: the state saved before that has
+	// managed false, not unknown.
+	plan.Managed = types.BoolValue(false)
 	saved := func() bool {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return !resp.Diagnostics.HasError()
 	}
-	r.apply(ctx, &plan, saved, &resp.Diagnostics)
+	r.apply(ctx, &plan, true, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -177,7 +189,7 @@ func (r *QueryClassDefaultsResource) Update(ctx context.Context, req resource.Up
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return !resp.Diagnostics.HasError()
 	}
-	r.apply(ctx, &plan, saved, &resp.Diagnostics)
+	r.apply(ctx, &plan, false, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -192,7 +204,8 @@ func (r *QueryClassDefaultsResource) Delete(ctx context.Context, req resource.De
 		// An error keeps the resource in state so the next destroy retries.
 		resp.Diagnostics.AddError("Failed to remove the class defaults' Managed by Terraform marker",
 			fmt.Sprintf("The class defaults' marker in user-mgmt-service couldn't be removed, so the Global Query "+
-				"Priorities page still can't change them. Run destroy again to retry: %s", err))
+				"Priorities page still can't change them. Run destroy again to retry: %s",
+				markerErrorDetail(client.ManagedTypeQueryClassDefaults, err)))
 	}
 }
 
@@ -204,10 +217,35 @@ func (r *QueryClassDefaultsResource) ImportState(ctx context.Context, req resour
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), classDefaultsID)...)
 }
 
+// shippedClassDefaults are the class defaults a Kloudfuse install starts
+// with (user-mgmt-service migration 000011_query_class_default_timeouts).
+var shippedClassDefaults = map[slotKey]slotValue{
+	{client.QueryClassInteractive, client.QueryStreamAll}: {priority: "medium", hasPrio: true, timeout: 180000, hasTimeout: true},
+	{client.QueryClassMachine, client.QueryStreamAll}:     {priority: "low", hasPrio: true, timeout: 90000, hasTimeout: true},
+	{client.QueryClassScheduled, client.QueryStreamAll}:   {priority: "high", hasPrio: true, timeout: 50000, hasTimeout: true},
+}
+
+func sameSlots(a, b map[slotKey]slotValue) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if w, ok := b[k]; !ok || w != v {
+			return false
+		}
+	}
+	return true
+}
+
 // apply makes the class defaults exactly the planned slots. "*" rows can't
 // be deleted; they are always in config (see ValidateConfig) and are
 // rewritten in place when they change.
-func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClassDefaultsResourceModel, saved func() bool, diags *diag.Diagnostics) {
+//
+// The defaults always exist, so create can't refuse existing rows the way
+// other resources do. It refuses defaults someone has changed from the
+// shipped values (in the UI, or with another configuration) instead of
+// silently overwriting them, unless they already match the plan.
+func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClassDefaultsResourceModel, create bool, saved func() bool, diags *diag.Diagnostics) {
 	have, err := r.client.GetClassDefaults(ctx)
 	if err != nil {
 		diags.AddError("Failed to read class defaults", err.Error())
@@ -215,6 +253,13 @@ func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClass
 	}
 	want := slotsFromSet(ctx, plan.Slots, diags)
 	if diags.HasError() {
+		return
+	}
+	if current := slotsFromAPI(have); create && !sameSlots(current, shippedClassDefaults) && !sameSlots(current, want) {
+		diags.AddError("Class defaults already customized",
+			fmt.Sprintf("The query class defaults were changed from the values Kloudfuse ships with, and creating this "+
+				"resource would overwrite them. To manage them, import them with: terraform import <address> %q. "+
+				"If a failed apply of this resource left it tainted, run terraform untaint <address> instead.", classDefaultsID))
 		return
 	}
 	wildcard := func(k slotKey) bool { return k.stream == client.QueryStreamAll }

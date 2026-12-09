@@ -130,7 +130,7 @@ func (r *ServiceAccountTokenResource) ModifyPlan(ctx context.Context, req resour
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_service_account_token", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_service_account_token", req, &resp.Diagnostics)
 }
 
 func (r *ServiceAccountTokenResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -265,7 +265,7 @@ func (r *ServiceAccountTokenResource) ImportState(ctx context.Context, req resou
 	if strings.Count(req.ID, "/") != 1 || !validImportName(sa) || !validImportName(token) {
 		resp.Diagnostics.AddError("Invalid import ID",
 			fmt.Sprintf("Expected <service_account>/<token_name>, each non-empty, without \"/\" or surrounding "+
-				"whitespace, got %q.", req.ID))
+				"whitespace, and not \".\" or \"..\", got %q.", req.ID))
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
@@ -356,7 +356,7 @@ func knownInt(v types.Int64) bool { return !v.IsNull() && !v.IsUnknown() }
 
 // validImportName applies the schema's name rules to an import ID part.
 func validImportName(s string) bool {
-	return s != "" && len(s) <= 190 && strings.TrimSpace(s) == s
+	return s != "" && len(s) <= 190 && strings.TrimSpace(s) == s && !isDotSegment(s)
 }
 
 // privateKeyImported marks a token imported since its last apply: the API

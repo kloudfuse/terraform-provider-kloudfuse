@@ -20,7 +20,10 @@ import (
 )
 
 const (
-	defaultTimeout    = 60 * time.Second
+	defaultTimeout = 60 * time.Second
+	// uploadTimeout bounds a file upload: logs-query-service answers a
+	// lookup table's only once Pinot has loaded the rows.
+	uploadTimeout     = 10 * time.Minute
 	defaultMaxRetries = 3
 	defaultMinBackoff = 500 * time.Millisecond
 	defaultMaxBackoff = 8 * time.Second
@@ -31,6 +34,12 @@ const (
 	// objects only when this header is present. Older installs ignore it.
 	HeaderManagedBy = "X-Kloudfuse-Managed-By"
 	managedByValue  = "terraform"
+	// maxResponseBytes bounds a 2xx body. The largest responses are
+	// dashboard JSON and object lists, far below this.
+	maxResponseBytes = 64 << 20
+	// defaultMaxRetryAfter is the longest Retry-After the client waits for.
+	// A server asking for longer gets its error returned instead.
+	defaultMaxRetryAfter = 60 * time.Second
 
 	// omitHeader as a header's value in a request's extra headers removes
 	// that header from the request (used to send a write without
@@ -54,8 +63,9 @@ type Config struct {
 	// HTTPClient overrides the underlying client (used by tests).
 	HTTPClient *http.Client
 
-	minBackoff time.Duration
-	maxBackoff time.Duration
+	minBackoff    time.Duration
+	maxBackoff    time.Duration
+	maxRetryAfter time.Duration
 }
 
 // Client talks to one Kloudfuse install.
@@ -66,8 +76,10 @@ type Client struct {
 	maxRetries int
 	minBackoff time.Duration
 	maxBackoff time.Duration
-	http       *http.Client
-	caps       capsCache
+	// maxRetryAfter caps how long a Retry-After header is honoured.
+	maxRetryAfter time.Duration
+	http          *http.Client
+	caps          capsCache
 
 	tmplMu   sync.Mutex
 	tmplPath string // discovered notification templates API path
@@ -76,6 +88,11 @@ type Client struct {
 	datasources map[string]*Datasource // by name, for the provider run
 	// nativeHistogram is the platform config's apm.useNativeHistogram.
 	nativeHistogram *bool
+
+	// policyMu serializes UpdatePolicyTree: the tree has no version, so two
+	// of this provider's own read-modify-writes (Terraform creates contact
+	// points in parallel) would otherwise lose one another's change.
+	policyMu sync.Mutex
 }
 
 // New validates cfg and returns a Client.
@@ -105,6 +122,15 @@ func New(cfg Config) (*Client, error) {
 			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // opt-in by the user
 		}
 		hc = &http.Client{Timeout: defaultTimeout, Transport: transport}
+	} else {
+		copied := *hc
+		hc = &copied
+	}
+	// Never follow redirects: Go turns a redirected POST into a bodiless GET
+	// and would resend the bearer token to the redirect target (for example
+	// from http:// to https://). Report the target instead.
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return &RedirectError{From: via[len(via)-1].URL.String(), To: req.URL.String()}
 	}
 
 	retries := cfg.MaxRetries
@@ -121,16 +147,32 @@ func New(cfg Config) (*Client, error) {
 	if maxB == 0 {
 		maxB = defaultMaxBackoff
 	}
+	maxRA := cfg.maxRetryAfter
+	if maxRA == 0 {
+		maxRA = defaultMaxRetryAfter
+	}
 
 	return &Client{
-		baseURL:    u,
-		token:      cfg.Token,
-		userAgent:  cfg.UserAgent,
-		maxRetries: retries,
-		minBackoff: minB,
-		maxBackoff: maxB,
-		http:       hc,
+		baseURL:       u,
+		token:         cfg.Token,
+		userAgent:     cfg.UserAgent,
+		maxRetries:    retries,
+		minBackoff:    minB,
+		maxBackoff:    maxB,
+		maxRetryAfter: maxRA,
+		http:          hc,
 	}, nil
+}
+
+// RedirectError is returned when the server answers with a redirect. The
+// client does not follow redirects; set url to the final address instead.
+type RedirectError struct {
+	From string
+	To   string
+}
+
+func (e *RedirectError) Error() string {
+	return fmt.Sprintf("server redirected %s to %s; redirects are not followed, set the provider url to the redirect target's base URL (for example https:// instead of http://)", e.From, e.To)
 }
 
 // APIError is returned for any non-2xx response.
@@ -157,6 +199,9 @@ func IsNotFound(err error) bool { return hasStatus(err, http.StatusNotFound) }
 
 // IsConflict reports whether err is a 409 from the API.
 func IsConflict(err error) bool { return hasStatus(err, http.StatusConflict) }
+
+// IsBadRequest reports whether err is a 400 from the API.
+func IsBadRequest(err error) bool { return hasStatus(err, http.StatusBadRequest) }
 
 // IsManagedConflict reports whether err is user-mgmt-service's "Managed by
 // Terraform" refusal (409 with error managed_by_terraform), as opposed to any
@@ -257,10 +302,14 @@ func (c *Client) doPayload(ctx context.Context, method, path string, query url.V
 	for attempt := 0; ; attempt++ {
 		resp, err := c.send(ctx, method, target, headers, payload)
 		if err != nil {
+			var redirErr *RedirectError
+			if errors.As(err, &redirErr) {
+				return fmt.Errorf("%s %s: %w", method, path, redirErr)
+			}
 			if ctx.Err() != nil || !idempotent || attempt >= maxRetries {
 				return fmt.Errorf("%s %s: %w", method, path, err)
 			}
-			if werr := c.wait(ctx, attempt, ""); werr != nil {
+			if werr := c.sleep(ctx, c.backoff(attempt)); werr != nil {
 				return werr
 			}
 			continue
@@ -273,7 +322,11 @@ func (c *Client) doPayload(ctx context.Context, method, path string, query url.V
 		retryAfter := resp.Header.Get("Retry-After")
 		apiErr := readError(resp, method, path)
 		if attempt < maxRetries && retryable(resp.StatusCode, idempotent) {
-			if werr := c.wait(ctx, attempt, retryAfter); werr != nil {
+			d, ok := c.retryDelay(ctx, attempt, retryAfter, time.Now())
+			if !ok {
+				return fmt.Errorf("%w (server asked to retry after %s, longer than the provider waits)", apiErr, strings.TrimSpace(retryAfter))
+			}
+			if werr := c.sleep(ctx, d); werr != nil {
 				return werr
 			}
 			continue
@@ -328,8 +381,20 @@ func (c *Client) send(ctx context.Context, method, target string, headers map[st
 		}
 		req.Header.Set(k, v)
 	}
-	return c.http.Do(req)
+	hc := c.http
+	if long, _ := ctx.Value(longRequestKey{}).(bool); long && hc.Timeout != 0 && hc.Timeout < uploadTimeout {
+		// A copy shares the transport (and its connections).
+		cp := *hc
+		cp.Timeout = uploadTimeout
+		hc = &cp
+	}
+	return hc.Do(req)
 }
+
+// longRequestKey marks a request's context as one that may take long (a
+// file upload the server processes before answering): it gets
+// uploadTimeout instead of the client's timeout.
+type longRequestKey struct{}
 
 func retryable(status int, idempotent bool) bool {
 	switch status {
@@ -341,18 +406,58 @@ func retryable(status int, idempotent bool) bool {
 	return false
 }
 
-func (c *Client) wait(ctx context.Context, attempt int, retryAfter string) error {
+func (c *Client) backoff(attempt int) time.Duration {
 	d := c.minBackoff << attempt
 	if d > c.maxBackoff || d <= 0 {
 		d = c.maxBackoff
 	}
-	if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs >= 0 {
-		if ra := time.Duration(secs) * time.Second; ra <= c.maxBackoff {
-			d = ra
-		} else {
-			d = c.maxBackoff
-		}
+	return d
+}
+
+// retryDelay returns how long to wait before the next attempt. A Retry-After
+// header (delay-seconds or HTTP-date) is honoured up to maxRetryAfter; without
+// one the exponential backoff applies. ok is false when the server asks for
+// longer than maxRetryAfter or longer than ctx's deadline allows, in which
+// case retrying early would only fail again.
+func (c *Client) retryDelay(ctx context.Context, attempt int, retryAfter string, now time.Time) (d time.Duration, ok bool) {
+	ra, has := parseRetryAfter(retryAfter, now)
+	if !has {
+		return c.backoff(attempt), true
 	}
+	if ra > c.maxRetryAfter {
+		return 0, false
+	}
+	if deadline, set := ctx.Deadline(); set && now.Add(ra).After(deadline) {
+		return 0, false
+	}
+	return ra, true
+}
+
+func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		if secs > int64(24*time.Hour/time.Second) {
+			secs = int64(24 * time.Hour / time.Second)
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func (c *Client) sleep(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
@@ -369,9 +474,12 @@ func decode(resp *http.Response, out any) error {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("reading response: %w", err)
+	}
+	if len(data) > maxResponseBytes {
+		return fmt.Errorf("response body exceeds %d bytes", maxResponseBytes)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil
