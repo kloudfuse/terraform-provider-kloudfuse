@@ -1209,3 +1209,45 @@ resource "kloudfuse_alert" "test" {
 		},
 	})
 }
+// A warning rule added in the alert editor, with a uid of its own, is this
+// alert's: the next apply replaces it instead of refusing the group.
+func TestAlert_UIWarningChildIsOwned(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	cfg := alertConfig(ums.URL(), `
+  uid    = "kid"
+  title  = "T"
+  folder = "f1"
+  metrics { query = "up" }
+  condition { threshold = 1 }
+`)
+	addChild := func() {
+		ums.withNotif(func(n *fakeNotifications) {
+			w, _ := deepCopyJSON(n.ruleByUID("kid")).(map[string]any)
+			w["uid"], w["title"] = "ui-made-w", "T [Warning]"
+			w["annotations"].(map[string]any)["parentRuleUid"] = "kid"
+			n.rules = append(n.rules, w)
+		})
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: addChild,
+				Config:    cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					expectChange("in_sync", false, true),
+				}},
+				Check: func(*terraform.State) error {
+					if got := ums.rulesInGroup("f1", "tf_kid"); len(got) != 1 || got[0] != "kid" {
+						return fmt.Errorf("tf_kid = %v", got)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+

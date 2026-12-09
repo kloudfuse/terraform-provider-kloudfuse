@@ -951,13 +951,23 @@ func (r *AlertResource) checkUIDsFree(ctx context.Context, op string, diags *dia
 }
 
 // checkGroupOwned adds an error when the alert's group, tf_<uid> in
-// folderUID, holds a rule other than owned.
+// folderUID, holds a rule other than owned. A rule there whose
+// parentRuleUid is uid is this alert's warning (one added in the alert
+// editor has a uid of its own), and is owned too: the write replaces it.
 func (r *AlertResource) checkGroupOwned(ctx context.Context, op, folderUID, uid string, owned []string, diags *diag.Diagnostics) bool {
 	group := alerts.GroupName(uid)
 	g, err := r.client.GetRulerGroup(ctx, folderUID, group)
 	if err != nil {
 		diags.AddError("Failed to "+op+" alert", err.Error())
 		return false
+	}
+	if g != nil {
+		owned = append([]string(nil), owned...)
+		for _, rule := range g.Rules {
+			if rule.Annotations["parentRuleUid"] == uid {
+				owned = append(owned, rule.GrafanaAlert.UID)
+			}
+		}
 	}
 	if foreign := foreignRules(g, owned...); len(foreign) > 0 {
 		diags.AddError("Rule group already in use",
