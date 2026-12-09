@@ -340,7 +340,7 @@ func (r *MetricShapingRuleResource) ModifyPlan(ctx context.Context, req resource
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_metric_shaping_rule", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_metric_shaping_rule", req, &resp.Diagnostics)
 }
 
 func (r *MetricShapingRuleResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
