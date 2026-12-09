@@ -39,8 +39,10 @@ func permissionName(level int) string {
 	return fmt.Sprint(level)
 }
 
-// Grafana's defaults for a new folder, restored on destroy.
-var defaultFolderPermissions = []client.FolderPermissionItem{
+// Grafana's role grants for a new top-level folder, restored on destroy. A
+// new nested folder gets none: it inherits its parent's permissions. (Both
+// also get an Admin grant for the creating user, which isn't restored.)
+var topLevelFolderPermissions = []client.FolderPermissionItem{
 	{Role: "Editor", Permission: client.PermissionEdit},
 	{Role: "Viewer", Permission: client.PermissionView},
 }
@@ -83,9 +85,12 @@ func (r *FolderPermissionResource) Schema(ctx context.Context, req resource.Sche
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Who can view, edit and administer a folder (and the dashboards in it). The resource owns " +
 			"the folder's direct permissions: grants not listed are removed, including Grafana's defaults for new " +
-			"folders (Editor role: Edit, Viewer role: View) unless you list them. While managed, the folder's " +
-			"permissions can't be changed in the UI (the folder itself still can, unless it's a kloudfuse_folder). " +
-			"Destroying the resource restores those defaults and unlocks them. Teams are named by team name and users by email; the provider looks up their ids.",
+			"top-level folders (Editor role: Edit, Viewer role: View) unless you list them. Permissions inherited " +
+			"from parent folders aren't part of it. While managed, the folder's permissions can't be changed in the " +
+			"UI (the folder itself still can, unless it's a kloudfuse_folder). Destroying the resource restores " +
+			"Grafana's defaults for the folder's position (a top-level folder gets the Editor and Viewer grants back; " +
+			"a nested folder gets no direct grants, so it inherits from its parent) and unlocks them. Teams are named " +
+			"by team name and users by email or login; the provider looks up their ids.",
 		Attributes: map[string]schema.Attribute{
 			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
@@ -115,9 +120,10 @@ func (r *FolderPermissionResource) Schema(ctx context.Context, req resource.Sche
 							Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
 						"user": schema.StringAttribute{
-							MarkdownDescription: "User email (lowercase), or a local user's username. The user must have signed in.",
-							Optional:            true,
-							Validators:          []validator.String{stringvalidator.RegexMatches(userEmailRE, "must be a lowercase email address, or a local user's username"), notDotSegment()},
+							MarkdownDescription: "User email or login (lowercase), e.g. `alice@example.com` or `admin` (whose email is " +
+								"`admin@localhost`); it reads back as written. The user must have signed in.",
+							Optional:   true,
+							Validators: []validator.String{stringvalidator.RegexMatches(userEmailRE, "must be a lowercase email address, or a local user's username"), notDotSegment()},
 						},
 						"permission": schema.StringAttribute{
 							MarkdownDescription: "`View`, `Edit` or `Admin`.",
@@ -180,7 +186,7 @@ func (r *FolderPermissionResource) ModifyPlan(ctx context.Context, req resource.
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_folder_permission", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_folder_permission", req, &resp.Diagnostics)
 }
 
 func (r *FolderPermissionResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -248,8 +254,22 @@ func (r *FolderPermissionResource) Delete(ctx context.Context, req resource.Dele
 		return
 	}
 	uid := state.FolderUID.ValueString()
-	err := r.client.SetFolderPermissions(ctx, uid, defaultFolderPermissions)
-	if err != nil && !client.IsNotFound(err) {
+	// Restore Grafana's defaults for where the folder is now: role grants for
+	// a top-level folder, none (inherit from the parent) for a nested one.
+	// Granting Editor/Viewer on a child of a restricted folder would open it.
+	f, err := r.client.GetFolder(ctx, uid)
+	switch {
+	case err == nil:
+		defaults := []client.FolderPermissionItem{}
+		if f.ParentUID == "" {
+			defaults = topLevelFolderPermissions
+		}
+		err = r.client.SetFolderPermissions(ctx, uid, defaults)
+		if err != nil && !client.IsNotFound(err) {
+			resp.Diagnostics.AddError("Failed to restore default folder permissions", err.Error())
+			return
+		}
+	case !client.IsNotFound(err):
 		resp.Diagnostics.AddError("Failed to restore default folder permissions", err.Error())
 		return
 	}
@@ -312,7 +332,7 @@ func (r *FolderPermissionResource) apply(ctx context.Context, plan *FolderPermis
 			if err != nil {
 				if client.IsNotFound(err) {
 					diags.AddAttributeError(path.Root("permissions"), "Unknown user",
-						fmt.Sprintf("No Kloudfuse user with email %q. Users appear after their first sign-in.", p.User.ValueString()))
+						fmt.Sprintf("No Kloudfuse user with email or login %q. Users appear after their first sign-in.", p.User.ValueString()))
 					return
 				}
 				diags.AddError("Failed to look up user", err.Error())
@@ -348,6 +368,19 @@ func (r *FolderPermissionResource) readInto(ctx context.Context, m *FolderPermis
 		diags.AddError("Failed to read folder permissions", err.Error())
 		return false
 	}
+	// Users configured by login (e.g. "admin") stay as written; others read
+	// back as their email.
+	configured := map[string]bool{}
+	if !m.Permissions.IsNull() && !m.Permissions.IsUnknown() {
+		var prior []PermissionModel
+		if d := m.Permissions.ElementsAs(ctx, &prior, false); !d.HasError() {
+			for _, p := range prior {
+				if !p.User.IsNull() && !p.User.IsUnknown() {
+					configured[strings.ToLower(p.User.ValueString())] = true
+				}
+			}
+		}
+	}
 	type row struct {
 		key string
 		v   attr.Value
@@ -364,7 +397,11 @@ func (r *FolderPermissionResource) readInto(ctx context.Context, m *FolderPermis
 		case p.TeamID != 0:
 			team = types.StringValue(p.Team)
 		case p.UserID != 0:
-			user = types.StringValue(strings.ToLower(p.UserEmail))
+			email, login := strings.ToLower(p.UserEmail), strings.ToLower(p.UserLogin)
+			if email == "" || (login != "" && configured[login] && !configured[email]) {
+				email = login
+			}
+			user = types.StringValue(email)
 		default:
 			continue
 		}
