@@ -20,7 +20,10 @@ import (
 )
 
 const (
-	defaultTimeout    = 60 * time.Second
+	defaultTimeout = 60 * time.Second
+	// uploadTimeout bounds a file upload: logs-query-service answers a
+	// lookup table's only once Pinot has loaded the rows.
+	uploadTimeout     = 10 * time.Minute
 	defaultMaxRetries = 3
 	defaultMinBackoff = 500 * time.Millisecond
 	defaultMaxBackoff = 8 * time.Second
@@ -328,8 +331,20 @@ func (c *Client) send(ctx context.Context, method, target string, headers map[st
 		}
 		req.Header.Set(k, v)
 	}
-	return c.http.Do(req)
+	hc := c.http
+	if long, _ := ctx.Value(longRequestKey{}).(bool); long && hc.Timeout != 0 && hc.Timeout < uploadTimeout {
+		// A copy shares the transport (and its connections).
+		cp := *hc
+		cp.Timeout = uploadTimeout
+		hc = &cp
+	}
+	return hc.Do(req)
 }
+
+// longRequestKey marks a request's context as one that may take long (a
+// file upload the server processes before answering): it gets
+// uploadTimeout instead of the client's timeout.
+type longRequestKey struct{}
 
 func retryable(status int, idempotent bool) bool {
 	switch status {

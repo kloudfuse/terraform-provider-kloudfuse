@@ -242,7 +242,9 @@ func (r *LookupTableResource) ModifyPlan(ctx context.Context, req resource.Modif
 		return
 	}
 	// The file of an existing table, gone since: a warning, so that
-	// destroying (whose refresh plans the resource too) still works.
+	// destroying (whose refresh plans the resource too) still works. A
+	// replacement isn't affected: Terraform plans the new table as a create
+	// (no prior state), which needs the file.
 	if !req.State.Raw.IsNull() {
 		var prior LookupTableResourceModel
 		resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
@@ -372,6 +374,19 @@ func (r *LookupTableResource) Create(ctx context.Context, req resource.CreateReq
 	}
 	if err := r.client.CreateLookupTable(ctx, in); err != nil {
 		resp.Diagnostics.AddError("Failed to create lookup table", err.Error())
+		// logs-query-service makes the schema and the table before it
+		// uploads the rows, and doesn't undo them when the upload fails (or
+		// the response is lost): keep a table that exists now in the state,
+		// so Terraform marks it tainted and the next apply replaces it,
+		// rather than refusing to create over it.
+		if t, gerr := r.client.GetLookupTable(ctx, name); gerr == nil && t != nil {
+			plan.ID = types.StringValue(name)
+			plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeLookupTable, name, &resp.Diagnostics)
+			resp.Diagnostics.AddError("Lookup table created incompletely",
+				fmt.Sprintf("Lookup table %q exists although its creation failed, so its rows may be missing. It's "+
+					"saved in the state as tainted: the next apply deletes it and creates it again.", name))
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		}
 		return
 	}
 	plan.ID = types.StringValue(name)
@@ -391,7 +406,12 @@ func (r *LookupTableResource) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 	if t == nil {
-		resp.State.RemoveResource(ctx)
+		if goneFromState(ctx, r.client, client.ManagedTypeLookupTable, state.TableName.ValueString(), "lookup table",
+			"logs-query-service leaves a table out of its list when it fails to read it from Pinot (and answers "+
+				"no list at all when Pinot's controller can't be reached), or when the token can't see its folder.",
+			&resp.Diagnostics) {
+			resp.State.RemoveResource(ctx)
+		}
 		return
 	}
 	state.ID = types.StringValue(t.TableName)
