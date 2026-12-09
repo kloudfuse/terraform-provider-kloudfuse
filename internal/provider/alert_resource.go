@@ -330,7 +330,8 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 					"supported.\n\n" +
 					"Refused at plan time for logs: a query holding a detection stage (`outlier`, `anomaly`, `predict`), a " +
 					"backslash outside quotes (the escaped form older UIs stored; write the query unescaped), `change` " +
-					"detection, anomaly algorithms other than `basic` and `agile`, `anomaly.band`, and `EvaluateAsZero` " +
+					"detection, anomaly algorithms other than `basic` and `agile`, `anomaly.band` other than `both`, a query ending in a " +
+					"comment when detection appends a stage to it, and `EvaluateAsZero` " +
 					"states. The provider doesn't parse FuseQL grammar: syntax errors are reported by Grafana or the logs " +
 					"query service when the alert is written or evaluated.",
 				Attributes: map[string]schema.Attribute{
@@ -761,7 +762,8 @@ func (r *AlertResource) ValidateConfig(ctx context.Context, req resource.Validat
 		resp.Diagnostics.AddAttributeError(path.Root("logs").AtName("query"), "Missing query", "Set the logs query.")
 	}
 	// The editor carries a fixed band into a logs anomaly stage; the setting does nothing there.
-	if logsSet && m.Anomaly != nil && !m.Anomaly.Band.IsNull() && !m.Anomaly.Band.IsUnknown() {
+	// The default, "both", is allowed: state holds it, so generated configuration writes it.
+	if logsSet && m.Anomaly != nil && !m.Anomaly.Band.IsNull() && !m.Anomaly.Band.IsUnknown() && m.Anomaly.Band.ValueString() != alerts.BandBoth {
 		resp.Diagnostics.AddAttributeError(path.Root("anomaly").AtName("band"), "Band not used by logs anomaly detection",
 			"A logs anomaly alert uses the band the alert editor fixes for logs; remove anomaly.band.")
 	}
