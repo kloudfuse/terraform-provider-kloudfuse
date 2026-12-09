@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -137,7 +138,8 @@ func (r *MuteTimingResource) Schema(ctx context.Context, req resource.SchemaRequ
 		Blocks: map[string]schema.Block{
 			"interval": schema.ListNestedBlock{
 				MarkdownDescription: "A time interval; the mute timing applies when any interval matches. Within an " +
-					"interval, every field that is set must match. No intervals means it always applies.",
+					"interval, every field that is set must match, and an interval with no fields set matches at all " +
+					"times. With no intervals the mute timing never applies.",
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"weekdays": schema.ListAttribute{
@@ -149,8 +151,9 @@ func (r *MuteTimingResource) Schema(ctx context.Context, req resource.SchemaRequ
 						},
 						"days_of_month": listOf("Days of the month or ranges, e.g. `1`, `1:5`, `-1` for the last " +
 							"day."),
-						"months": listOf("Months or ranges, by name or number, e.g. `january`, `1:3`."),
-						"years":  listOf("Years or ranges, e.g. `2026`, `2026:2027`."),
+						"months": listOf("Months or ranges, by name or number, e.g. `january`, `1:3`. Grafana " +
+							"stores months as numbers and lowercases weekday names; either spelling here compares equal."),
+						"years": listOf("Years or ranges, e.g. `2026`, `2026:2027`."),
 						"location": schema.StringAttribute{
 							MarkdownDescription: "IANA time zone for the times, e.g. `America/Los_Angeles`. UTC if not set.",
 							Optional:            true,
@@ -183,7 +186,7 @@ func (r *MuteTimingResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_mute_timing", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_mute_timing", req, &resp.Diagnostics)
 }
 
 func (r *MuteTimingResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -262,7 +265,15 @@ func (r *MuteTimingResource) Update(ctx context.Context, req resource.UpdateRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.UpdateMuteTiming(ctx, plan.toAPI()); err != nil {
+	mt := plan.toAPI()
+	// The current provenance picks the write's headers (see the client).
+	cur, err := r.client.GetMuteTiming(ctx, mt.Name)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to update mute timing", err.Error())
+		return
+	}
+	mt.Provenance = cur.Provenance
+	if err := r.client.UpdateMuteTiming(ctx, mt); err != nil {
 		resp.Diagnostics.AddError("Failed to update mute timing", err.Error())
 		return
 	}
@@ -278,6 +289,14 @@ func (r *MuteTimingResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 	name := state.Name.ValueString()
+	cur, err := r.client.GetMuteTiming(ctx, name)
+	if client.IsNotFound(err) {
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to delete mute timing", err.Error())
+		return
+	}
 	// Grafana refuses to delete a mute timing a route still names, so take it
 	// off every route first, as the UI does, remembering which routes had it.
 	var detached []string
@@ -291,7 +310,7 @@ func (r *MuteTimingResource) Delete(ctx context.Context, req resource.DeleteRequ
 		resp.Diagnostics.AddError("Failed to remove the mute timing from notification routes", err.Error())
 		return
 	}
-	if err := r.client.DeleteMuteTiming(ctx, name); err != nil && !client.IsNotFound(err) {
+	if err := r.client.DeleteMuteTiming(ctx, name, cur.Provenance); err != nil && !client.IsNotFound(err) {
 		detail := fmt.Sprintf("%s. If alert rules use it (Grafana's simplified routing), remove it from them first.", err)
 		// Put it back on the routes it was taken off, so suppression keeps
 		// working while the mute timing still exists. Routes with an identical
@@ -391,8 +410,13 @@ func intervalsFromAPI(in []client.TimeInterval) []TimeIntervalModel {
 	return out
 }
 
-// sameIntervals compares intervals as Grafana stores them; an absent
-// location and "UTC" are the same.
+// sameIntervals compares intervals as Grafana stores them. Grafana parses
+// each range with Alertmanager's timeinterval package and returns it in that
+// package's text form, not as sent: names are lowercased, months come back
+// as numbers ("january:march" -> "1:3"), a one-element range collapses
+// ("monday:monday" -> "monday", "1:1" -> "1") and numbers lose leading
+// zeros. Both sides are put in that form first, and an absent location and
+// "UTC" are the same.
 func sameIntervals(a, b []client.TimeInterval) bool {
 	norm := func(in []client.TimeInterval) []client.TimeInterval {
 		out := make([]client.TimeInterval, len(in))
@@ -400,9 +424,73 @@ func sameIntervals(a, b []client.TimeInterval) bool {
 			if ti.Location == "UTC" {
 				ti.Location = ""
 			}
+			ti.Weekdays = canonicalRanges(ti.Weekdays, weekdayMember)
+			ti.DaysOfMonth = canonicalRanges(ti.DaysOfMonth, numberMember)
+			ti.Months = canonicalRanges(ti.Months, monthMember)
+			ti.Years = canonicalRanges(ti.Years, numberMember)
 			out[i] = ti
 		}
 		return out
 	}
 	return fmt.Sprintf("%#v", normalizeJSON(norm(a))) == fmt.Sprintf("%#v", normalizeJSON(norm(b)))
+}
+
+var monthIndex = map[string]int{
+	"january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+	"july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+// A member parser returns a range end's canonical text, or false if it
+// can't parse it (the value is then compared as written).
+type rangeMember func(string) (string, bool)
+
+func weekdayMember(s string) (string, bool) {
+	_, ok := weekdayIndex[s]
+	return s, ok
+}
+
+func numberMember(s string) (string, bool) {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return "", false
+	}
+	return strconv.Itoa(n), true
+}
+
+func monthMember(s string) (string, bool) {
+	if n, ok := monthIndex[s]; ok {
+		return strconv.Itoa(n), true
+	}
+	return numberMember(s)
+}
+
+// canonicalRanges puts each "a" or "a:b" range in Alertmanager's text form.
+func canonicalRanges(in []string, member rangeMember) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, raw := range in {
+		out[i] = canonicalRange(raw, member)
+	}
+	return out
+}
+
+func canonicalRange(raw string, member rangeMember) string {
+	s := strings.ToLower(raw)
+	parts := strings.Split(s, ":")
+	if len(parts) > 2 {
+		return s
+	}
+	for i, p := range parts {
+		c, ok := member(p)
+		if !ok {
+			return s
+		}
+		parts[i] = c
+	}
+	if len(parts) == 2 && parts[0] == parts[1] {
+		return parts[0]
+	}
+	return strings.Join(parts, ":")
 }
