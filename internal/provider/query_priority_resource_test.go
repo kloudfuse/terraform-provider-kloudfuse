@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -485,6 +486,54 @@ resource "kloudfuse_query_priority" "test" {
 				ImportState:   true,
 				ImportStateId: "user/Alice@Example.com",
 				ExpectError:   regexp.MustCompile(`Invalid import ID`),
+			},
+		},
+	})
+}
+
+// UMS leaves a team's query-priority rows under the old name on rename, so
+// a rename is refused while the team has rows set outside Terraform...
+func TestTeamRename_RefusedWithQueryPriorityRows(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "t" {
+  name = "` + name + `"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("payments")},
+			{
+				PreConfig: func() {
+					ums.setQPRow(client.EntityTypeTeam, "payments", client.QueryClassInteractive, "*", qslot("blocked", 1000))
+				},
+				Config:      cfg("pay"),
+				ExpectError: regexp.MustCompile(`(?s)has 1 query priority row`),
+			},
+		},
+	})
+}
+
+// ...but a kloudfuse_query_priority that references the team's name is
+// replaced around the rename (Terraform destroys it before renaming the
+// team), so its rows end up under the new name only.
+func TestTeamRename_WithReferencingQueryPriority(t *testing.T) {
+	ums := newFakeUMS(t)
+	slots := `{ class = "interactive", stream = "*", priority = "high" },`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: teamQPConfig(ums.URL(), slots)},
+			{
+				Config: strings.Replace(teamQPConfig(ums.URL(), slots), `name = "payments"`, `name = "pay"`, 1),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(qpAddr, "id", "team/pay"),
+					expectStrings("new-name rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "pay") }, "interactive/*=high,-"),
+					expectStrings("old-name rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") }),
+				),
 			},
 		},
 	})

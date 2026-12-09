@@ -98,7 +98,9 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Unique team name: letters, digits, spaces and `_ - ( ) . \\ : @ & # ,`, at most 128 characters. " +
-					"Renaming updates the team in place and moves its policy assignments to the new name.",
+					"Renaming updates the team in place and moves its policy assignments to the new name. It fails while the team " +
+					"has query priority rows, except those of a `kloudfuse_query_priority` whose `entity_name` references this " +
+					"attribute, which Terraform replaces around the rename.",
 				Required: true,
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 128),
@@ -363,6 +365,28 @@ func (r *TeamResource) rename(ctx context.Context, oldName, newName, email strin
 		return false
 	} else if !client.IsNotFound(err) {
 		diags.AddError("Failed to check the new team name", err.Error())
+		return false
+	}
+
+	// UMS keys query-priority rows by team name and doesn't move them on
+	// rename. Unlike policy mappings they can't be moved safely: writing
+	// rows needs the team to exist under that name, so they could only be
+	// copied after the rename and the old-name rows would then be
+	// undeletable (the PUT to a name no team has is a 404), left for a later
+	// team of that name to inherit; deleting them first instead would run
+	// the team without them (unblocking a blocked row) until the copy. So
+	// refuse. A kloudfuse_query_priority that references this team's name is
+	// replaced in the same apply, and Terraform destroys it (removing its
+	// rows) before renaming the team, so this only stops rows set elsewhere.
+	if rows, err := r.client.GetQueryPriority(ctx, client.EntityTypeTeam, oldName); err != nil {
+		diags.AddError("Failed to read team query priority before rename", err.Error())
+		return false
+	} else if n := countSlots(rows); n > 0 {
+		diags.AddAttributeError(path.Root("name"), "Team has query priority rows",
+			fmt.Sprintf("Can't rename %q to %q: the team has %d query priority row(s), which Kloudfuse would leave under "+
+				"the old name, where they can no longer be removed and a later team named %q would inherit them. Remove "+
+				"them first (or point the kloudfuse_query_priority that manages them at kloudfuse_team.<name>.name, so "+
+				"Terraform replaces it around the rename), then rename and set them again.", oldName, newName, n, oldName))
 		return false
 	}
 
@@ -642,6 +666,16 @@ func (r *TeamResource) readInto(ctx context.Context, name string, m *TeamResourc
 	m.Email = types.StringValue(t.Email)
 	m.Members = stringSet(emails, diags)
 	m.Policies = stringSet(policies, diags)
+}
+
+// countSlots counts the rows in a query-priority response (UMS lists every
+// class, empty or not).
+func countSlots(s client.QuerySlots) int {
+	n := 0
+	for _, streams := range s {
+		n += len(streams)
+	}
+	return n
 }
 
 func nullIfUnknown(s types.Set) types.Set {
