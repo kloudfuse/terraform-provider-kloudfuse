@@ -92,6 +92,9 @@ type fakeUMS struct {
 	// counts its mutations.
 	configStates map[string]any
 	configWrites int
+	// failConfigOps makes the next n calls of a config-mgmt-service root
+	// field (pauseMetricShapingRule, ...) answer a GraphQL error, unapplied.
+	failConfigOps map[string]int
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool

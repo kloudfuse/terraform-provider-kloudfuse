@@ -695,3 +695,105 @@ func TestMetricShapingRule_CreatePausedWithOtherKeepOriginal(t *testing.T) {
 		}},
 	})
 }
+
+const shapingPausedDestructive = `
+  destination_metric_name = "jobs"
+  source_metric_name      = "jobs_total"
+  source_metric_type      = "COUNTER"
+  aggregations            = ["SUM"]
+  label_operation         = "BY"
+  folder                  = "f1"
+  keep_original           = false
+  enabled                 = false
+`
+
+// A paused rule that drops the originals is created keeping them (the
+// server creates rules enabled), paused, then given keep_original = false:
+// it never drops the source's series.
+func TestMetricShapingRule_CreatePausedNeverDropsOriginals(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: shapingConfig(ums.URL(), shapingPausedDestructive),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(shapingAddr, "enabled", "false"),
+					resource.TestCheckResourceAttr(shapingAddr, "keep_original", "false"),
+					checkShaping(ums, func(r *client.MetricShapingRule, _ map[string]any) error {
+						if r.Enabled || r.KeepOriginal {
+							return fmt.Errorf("rule = %+v", r)
+						}
+						if d := shapingState(ums).destructive; len(d) > 0 {
+							return fmt.Errorf("enabled with keep_original = false: %v", d)
+						}
+						return nil
+					}),
+				),
+			},
+			{Config: shapingConfig(ums.URL(), shapingPausedDestructive), PlanOnly: true},
+		},
+	})
+}
+
+// A failed pause is an error, and the rule, live against a plan that paused
+// it, is deleted again; the next apply creates it. If the delete fails too,
+// the rule is saved tainted, and the next apply replaces it.
+func TestMetricShapingRule_CreatePauseFails(t *testing.T) {
+	ums := newFakeUMS(t)
+	count := func(want int) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			var n int
+			ums.withConfig(func() { n = len(shapingState(ums).rules) })
+			if n != want {
+				return fmt.Errorf("%d rules, want %d", n, want)
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig:   func() { ums.withConfig(func() { ums.failConfigOps = map[string]int{"pauseMetricShapingRule": 1} }) },
+				Config:      shapingConfig(ums.URL(), shapingPausedDestructive),
+				ExpectError: regexp.MustCompile(`(?s)Failed to pause the new metric shaping rule.*deleted again`),
+			},
+			{
+				Config:    shapingConfig(ums.URL(), shapingPausedDestructive),
+				Check:     resource.ComposeAggregateTestCheckFunc(count(1), resource.TestCheckResourceAttr(shapingAddr, "enabled", "false")),
+			},
+		},
+	})
+
+	ums2 := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					ums2.withConfig(func() {
+						ums2.failConfigOps = map[string]int{"pauseMetricShapingRule": 1, "deleteMetricShapingRule": 1}
+					})
+				},
+				Config:      shapingConfig(ums2.URL(), shapingPausedDestructive),
+				ExpectError: regexp.MustCompile(`(?s)Failed to pause the new metric shaping rule.*saved in\s+state as it is`),
+			},
+			{
+				Config: shapingConfig(ums2.URL(), shapingPausedDestructive),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(shapingAddr, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: func(*terraform.State) error {
+					var n int
+					var d []string
+					ums2.withConfig(func() { n, d = len(shapingState(ums2).rules), shapingState(ums2).destructive })
+					if n != 1 || len(d) > 0 {
+						return fmt.Errorf("%d rules (want 1), destructive %v", n, d)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
