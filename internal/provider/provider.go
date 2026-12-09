@@ -49,8 +49,10 @@ func (p *KloudfuseProvider) Schema(ctx context.Context, req provider.SchemaReque
 			"Requires a Kloudfuse release with Terraform provider support. At the start of every run the provider " +
 			"reads the install's capabilities and checks that it enforces the \"Managed by Terraform\" edit lock, " +
 			"and stops with an error on releases without them. Each resource is also checked against the install's " +
-			"capabilities before it's planned (for example, types that need a disabled stream are refused), while " +
-			"destroying stays possible. The token needs the `Admin` role to make changes.",
+			"capabilities before it's planned (for example, types that need a disabled stream are refused); destroying " +
+			"a resource whose type became unavailable stays possible. The release check runs for every command, " +
+			"including `terraform destroy` and reading `kloudfuse_capabilities`, so those also need a reachable " +
+			"install with Terraform support. The token needs the `Admin` role to make changes.",
 		Attributes: map[string]schema.Attribute{
 			"url": schema.StringAttribute{
 				MarkdownDescription: "Base URL of the Kloudfuse install, for example `https://kfuse.example.com`. " +

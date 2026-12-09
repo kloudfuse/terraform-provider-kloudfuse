@@ -3,14 +3,14 @@
 page_title: "kloudfuse Provider"
 description: |-
   Manages configuration inside a running Kloudfuse install through Kloudfuse APIs. Installing and upgrading Kloudfuse itself stays with Helm.
-  Requires a Kloudfuse release with Terraform provider support. At the start of every run the provider reads the install's capabilities and checks that it enforces the "Managed by Terraform" edit lock, and stops with an error on releases without them. Each resource is also checked against the install's capabilities before it's planned (for example, types that need a disabled stream are refused), while destroying stays possible. The token needs the Admin role to make changes.
+  Requires a Kloudfuse release with Terraform provider support. At the start of every run the provider reads the install's capabilities and checks that it enforces the "Managed by Terraform" edit lock, and stops with an error on releases without them. Each resource is also checked against the install's capabilities before it's planned (for example, types that need a disabled stream are refused); destroying a resource whose type became unavailable stays possible. The release check runs for every command, including terraform destroy and reading kloudfuse_capabilities, so those also need a reachable install with Terraform support. The token needs the Admin role to make changes.
 ---
 
 # kloudfuse Provider
 
 Manages configuration inside a running Kloudfuse install through Kloudfuse APIs. Installing and upgrading Kloudfuse itself stays with Helm.
 
-Requires a Kloudfuse release with Terraform provider support. At the start of every run the provider reads the install's capabilities and checks that it enforces the "Managed by Terraform" edit lock, and stops with an error on releases without them. Each resource is also checked against the install's capabilities before it's planned (for example, types that need a disabled stream are refused), while destroying stays possible. The token needs the `Admin` role to make changes.
+Requires a Kloudfuse release with Terraform provider support. At the start of every run the provider reads the install's capabilities and checks that it enforces the "Managed by Terraform" edit lock, and stops with an error on releases without them. Each resource is also checked against the install's capabilities before it's planned (for example, types that need a disabled stream are refused); destroying a resource whose type became unavailable stays possible. The release check runs for every command, including `terraform destroy` and reading `kloudfuse_capabilities`, so those also need a reachable install with Terraform support. The token needs the `Admin` role to make changes.
 
 ## Example Usage
 
