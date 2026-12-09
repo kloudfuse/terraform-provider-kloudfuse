@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // Spec is one alert as the provider's schema describes it.
@@ -33,6 +34,12 @@ type Spec struct {
 	IsPaused      bool
 	// Created is the created annotation: set on create, kept on update.
 	Created string
+	// NotificationSettings is Grafana's simplified routing (a direct
+	// receiver); nil routes by the contact point labels.
+	NotificationSettings *NotificationSettings
+	// MissingSeriesEvalsToResolve is how many evaluations a series must be
+	// missing before its alert resolves; nil leaves Grafana's default.
+	MissingSeriesEvalsToResolve *int64
 }
 
 // Detection is the detection method and its settings; Type threshold has none.
@@ -233,6 +240,17 @@ func (s Spec) Validate() []error {
 				add("warning.contact_points: %q is reserved for Kloudfuse's notification policies", cp)
 			}
 		}
+	}
+	if ns := s.NotificationSettings; ns != nil {
+		if strings.TrimSpace(ns.Receiver) == "" {
+			add("notification_settings.receiver: required")
+		}
+		if contains(s.ContactPoints, ns.Receiver) {
+			add("notification_settings.receiver: %q is also in contact_points; the receiver is notified directly, so don't also select it by label", ns.Receiver)
+		}
+	}
+	if m := s.MissingSeriesEvalsToResolve; m != nil && *m < 1 {
+		add("missing_series_evals_to_resolve: must be at least 1")
 	}
 	switch d.Type {
 	case TypeForecast:

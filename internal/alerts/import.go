@@ -94,6 +94,14 @@ func FromRules(main Rule, warning *Rule, intervalSecs int64, userTrueLabels map[
 	if warning != nil {
 		s.WarningUID = warning.UID
 	}
+	if ns := main.NotificationSettings; ns != nil && ns.Receiver != "" {
+		s.NotificationSettings = ns.clone()
+	}
+	// Grafana's default reads back as unset, so a rule Terraform wrote
+	// without it imports without it.
+	if m := EffectiveMissingSeriesEvals(main.MissingSeriesEvalsToResolve); m != DefaultMissingSeriesEvalsToResolve {
+		s.MissingSeriesEvalsToResolve = ptr(m)
+	}
 	if rt := ann["ruleType"]; rt != "metrics" {
 		return Spec{}, fmt.Errorf("alert rule %q is a %q alert; this provider version manages metrics alerts only", main.UID, rt)
 	}
@@ -105,6 +113,13 @@ func FromRules(main Rule, warning *Rule, intervalSecs int64, userTrueLabels map[
 
 	for _, k := range sortedKeys(main.Labels) {
 		v := main.Labels[k]
+		// Dropped as firebird drops them on save: the retired policy labels
+		// (rules written by editor versions before 2.0.4), and a direct
+		// receiver's label, which simplified routing ignores.
+		if k == "kfuse_policy" || k == "kfuse_policy_group" ||
+			(s.NotificationSettings != nil && k == s.NotificationSettings.Receiver && v == "true") {
+			continue
+		}
 		if v == "true" && !userTrueLabels[k] {
 			s.ContactPoints = append(s.ContactPoints, k)
 			continue
