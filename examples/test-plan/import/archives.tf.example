@@ -1,0 +1,20 @@
+# D2: adopting the archives already on the install, the safe way to start
+# managing them. Without this import, creating a kloudfuse_archives resource
+# deletes every archive that isn't in the configuration.
+#
+# Only on an install where main/ doesn't manage archives (manage_archives=false,
+# or main/ destroyed): both would own the same list. Create the archive
+# tp-ui-archive in the UI, copy this file to archives.tf, then plan with
+# -generate-config-out as for by-name.tf. The generated block lists every
+# archive on the install, tp-ui-archive among them. The apply keeps them all
+# as they are (it only adds the Terraform lock), and the next plan shows no
+# changes.
+#
+# Destroying this config deletes every archive in it. To stop managing them
+# and keep them, remove the resource from state instead
+# (terraform state rm kloudfuse_archives.ui).
+
+import {
+  to = kloudfuse_archives.ui
+  id = "default"
+}
