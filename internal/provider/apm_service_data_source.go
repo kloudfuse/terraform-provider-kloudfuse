@@ -9,7 +9,9 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/prometheus/common/model"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -34,6 +36,7 @@ type apmServiceDataModel struct {
 	MatchLabels types.Map    `tfsdk:"match_labels"`
 	Labels      types.Map    `tfsdk:"labels"`
 	Hash        types.String `tfsdk:"hash"`
+	Lookback    types.String `tfsdk:"lookback"`
 }
 
 func (d *APMServiceDataSource) Metadata(ctx context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -44,9 +47,13 @@ func (d *APMServiceDataSource) Schema(ctx context.Context, req datasource.Schema
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Finds one APM service, for an APM alert (`kloudfuse_alert`'s `apm.service`). A service " +
 			"is its name plus the labels it registered under (two `checkout` services in different namespaces are " +
-			"two services): give `match_labels` when the name alone matches more than one. The lookup covers " +
-			"services that reported in the last hour, as the alert editor's service picker does, so it fails for " +
-			"a service that has been quiet longer.",
+			"two services): give `match_labels` when the name alone matches more than one. Traced databases are " +
+			"not listed.\n\n" +
+			"The lookup covers services that reported within `lookback` (the last hour by default, as the alert " +
+			"editor's service picker does), and fails when the service isn't found, which fails every plan, apply " +
+			"and destroy of the configuration, including for unrelated resources. For a long-lived alert, write the " +
+			"service out in the alert instead (`service = { name = ..., labels = { ... }, hash = ... }`, the values " +
+			"this data source reads), or widen `lookback` for a service that reports rarely.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true, MarkdownDescription: "Same as `hash`."},
 			"name": schema.StringAttribute{
@@ -63,6 +70,11 @@ func (d *APMServiceDataSource) Schema(ctx context.Context, req datasource.Schema
 				Computed:            true,
 				ElementType:         types.StringType,
 				MarkdownDescription: "All the labels that identify the service; an alert on it matches on every one.",
+			},
+			"lookback": schema.StringAttribute{
+				Optional: true,
+				MarkdownDescription: "How far back to look for the service, e.g. `24h` or `7d` (a Prometheus duration, " +
+					"at least `1m`). Defaults to `1h`, the alert editor's window.",
 			},
 			"hash": schema.StringAttribute{
 				Computed:            true,
@@ -115,7 +127,18 @@ func (d *APMServiceDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	if !m.MatchLabels.IsNull() {
 		resp.Diagnostics.Append(m.MatchLabels.ElementsAs(ctx, &want, false)...)
 	}
-	services, err := d.client.ListAPMServices(ctx, time.Now())
+	window := client.APMServicesWindow
+	if !m.Lookback.IsNull() && !m.Lookback.IsUnknown() {
+		dur, err := model.ParseDuration(m.Lookback.ValueString())
+		if err != nil || time.Duration(dur) < time.Minute {
+			resp.Diagnostics.AddAttributeError(path.Root("lookback"), "Invalid lookback",
+				fmt.Sprintf("%q isn't a duration of at least 1m, e.g. 24h or 7d.", m.Lookback.ValueString()))
+			return
+		}
+		window = time.Duration(dur)
+	}
+	within := "in the last " + model.Duration(window).String()
+	services, err := d.client.ListAPMServices(ctx, time.Now(), window)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to list APM services", err.Error())
 		return
@@ -147,18 +170,19 @@ func (d *APMServiceDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	switch {
 	case len(named) == 0:
 		resp.Diagnostics.AddError("APM service not found",
-			fmt.Sprintf("No APM service named %q reported in the last hour (the lookup covers services that reported "+
-				"in the last hour, as the alert editor's picker does). Check the name, or that the service is sending traces.", name))
+			fmt.Sprintf("No APM service named %q reported %s. Check the name, or that the service is sending traces; "+
+				"widen lookback for a service that reports rarely, or write the service out in the alert "+
+				"(service = { name, labels, hash }) so the configuration doesn't depend on it reporting.", name, within))
 		return
 	case len(matched) == 0:
 		resp.Diagnostics.AddError("APM service not found",
-			fmt.Sprintf("No APM service named %q with labels %s reported in the last hour. Services named %q:\n%s",
-				name, describeLabels(want), name, candidates(named)))
+			fmt.Sprintf("No APM service named %q with labels %s reported %s. Services named %q:\n%s",
+				name, describeLabels(want), within, name, candidates(named)))
 		return
 	case len(matched) > 1:
 		resp.Diagnostics.AddError("APM service is ambiguous",
-			fmt.Sprintf("%d APM services named %q match (services that reported in the last hour); set match_labels "+
-				"to pick one. Candidates:\n%s", len(matched), name, candidates(matched)))
+			fmt.Sprintf("%d APM services named %q match (services that reported %s); set match_labels "+
+				"to pick one. Candidates:\n%s", len(matched), name, within, candidates(matched)))
 		return
 	}
 	s := matched[0]

@@ -114,6 +114,11 @@ func (f *fakeUMS) serveConfigGraph(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(strings.TrimSpace(body.Query), "mutation") {
 		f.configWrites++
 	}
+	if f.failConfigOps[root] > 0 {
+		f.failConfigOps[root]--
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{root: nil}, "errors": []any{map[string]any{"message": "boom"}}})
+		return
+	}
 	res, gerr := op(f, body.Variables, r.Header.Get(client.HeaderManagedBy) == "terraform")
 	if gerr != nil {
 		e := map[string]any{"message": gerr.msg}

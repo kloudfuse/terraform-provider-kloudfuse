@@ -116,8 +116,8 @@ func (r *RemapConfigResource) Schema(ctx context.Context, req resource.SchemaReq
 		MarkdownDescription: "The remap config: the install's single, ordered list of rules the ingester uses to " +
 			"normalize raw agent payloads, as the Remap screen edits it. A rule says, for the agents its conditions " +
 			"select, which payload paths become the log message, source, timestamp and labels. There is one per " +
-			"install, so declare this resource once. It owns every rule: creating it replaces the rules already " +
-			"there (the plan can't show them; the apply warns how many it replaced), and destroying it clears the " +
+			"install, so declare this resource once. It owns every rule: creating it is refused while the remap config " +
+			"has rules, or while another configuration holds its lock (import it instead), and destroying it clears the " +
 			"remap config, so the ingester falls back to its built-in defaults. Needs the logs stream.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -127,9 +127,12 @@ func (r *RemapConfigResource) Schema(ctx context.Context, req resource.SchemaReq
 			},
 			"managed": managedAttribute(),
 			"rules": schema.ListNestedAttribute{
-				MarkdownDescription: "The rules, in order; order matters. An empty list leaves the remap config " +
-					"without rules. Two enabled rules can't have the same set of conditions (the second could never " +
-					"match). Kloudfuse gives each rule an id, which isn't kept in state: it changes on every apply.",
+				MarkdownDescription: "The rules, in order; order matters. Matching isn't first-match: every enabled " +
+					"rule whose conditions select an agent applies to that agent's logs, and their args are merged in " +
+					"order. The path lists are combined, a later rule's paths tried before an earlier one's, except " +
+					"`kf_msg` (the first rule's paths first) and `kf_additional_tags` (accumulated in order). An empty list " +
+					"leaves the remap config without rules. Two enabled rules can't have the same set of conditions " +
+					"(Kloudfuse refuses it). Kloudfuse gives each rule an id, which isn't kept in state: it changes on every apply.",
 				Required: true,
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
@@ -154,10 +157,11 @@ func (r *RemapConfigResource) Schema(ctx context.Context, req resource.SchemaReq
 						},
 						"conditions": schema.ListNestedAttribute{
 							MarkdownDescription: "Conditions, ANDed, that select what the rule applies to; an empty list " +
-								"matches everything. The Remap screen writes one per rule: `__kf_agent` `==` the agent " +
+								"matches every agent. The Remap screen writes one per rule: `__kf_agent` `==` the agent " +
 								"(`datadog`, `filebeat`, `fluent-bit`, `fluentd`, `gcp`, `kinesis`, `otlp`). The ingester evaluates only " +
-								"`__kf_agent` conditions: a rule's other conditions are stored, but it applies to every log from " +
-								"the agents it selects.",
+								"`__kf_agent` conditions, and skips a rule that has conditions but none on `__kf_agent`. A rule's " +
+								"other conditions are stored but not evaluated: such a rule applies to every log of its agent if its " +
+								"one `__kf_agent` condition is an `==`, and is skipped otherwise.",
 							Required: true,
 							NestedObject: schema.NestedAttributeObject{
 								Attributes: map[string]schema.Attribute{
@@ -299,7 +303,7 @@ func (r *RemapConfigResource) ModifyPlan(ctx context.Context, req resource.Modif
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_remap_config", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_remap_config", req, &resp.Diagnostics)
 }
 
 func (r *RemapConfigResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -382,17 +386,33 @@ func (r *RemapConfigResource) Create(ctx context.Context, req resource.CreateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// The rules decide how every agent payload is parsed, and there is one
+	// remap config per install: refuse to overwrite rules (or another
+	// configuration's lock) and point to import, as rate control does.
+	locked, err := r.client.IsManagedObject(ctx, client.ManagedTypeRemapConfig, client.RemapConfigMarkerName)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read the Managed by Terraform lock", err.Error())
+		return
+	}
+	if locked {
+		resp.Diagnostics.AddError("Remap config is already managed by Terraform",
+			fmt.Sprintf("The remap config carries the Managed by Terraform lock, so another Terraform configuration (or "+
+				"workspace) manages it; creating it here would overwrite that configuration's rules. Declare "+
+				"kloudfuse_remap_config once per install. To move it to this configuration, remove it from the other "+
+				"one's state (terraform state rm), then import it here: terraform import <address> %s", remapConfigID))
+		return
+	}
 	have, err := r.client.GetRemapConfig(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read the remap config", err.Error())
 		return
 	}
 	if n := len(have.Rules()); n > 0 {
-		resp.Diagnostics.AddWarning("Replaced existing remap rules",
-			fmt.Sprintf("The remap config had %d rule(s), written outside this Terraform configuration (in the Remap "+
-				"screen, or by another configuration). They have been replaced with the configured rules. To keep "+
-				"rules, add them to the configuration; `terraform import kloudfuse_remap_config.<name> %s` shows the "+
-				"current rules in state.", n, remapConfigID))
+		resp.Diagnostics.AddError("Remap config already has rules",
+			fmt.Sprintf("The remap config has %d rule(s), written outside this Terraform configuration (in the Remap "+
+				"screen, or by another configuration). Creating this resource would replace them. To manage them with "+
+				"Terraform, import them and then edit them in the configuration: terraform import <address> %s", n, remapConfigID))
+		return
 	}
 	if _, err := r.client.UpdateRemapConfig(ctx, in); err != nil {
 		resp.Diagnostics.AddError("Failed to write the remap config", remapWriteError(err))

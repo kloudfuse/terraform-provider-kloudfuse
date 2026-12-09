@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 )
@@ -38,6 +39,41 @@ func (c *Client) GetUser(ctx context.Context, email string) (*User, error) {
 		return nil, err
 	}
 	return &u, nil
+}
+
+// ListUsers lists the users in the organization.
+func (c *Client) ListUsers(ctx context.Context) ([]User, error) {
+	var out struct {
+		Users []User `json:"users"`
+	}
+	if err := c.Get(ctx, usersPath, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Users, nil
+}
+
+// UserGone reports whether the user doesn't exist. UMS answers
+// GET /users/{email} with 404 for any lookup failure, Grafana being
+// unreachable included (user_handler.go GetUser), so a 404 is confirmed
+// against GET /users, which reports failures as 500.
+func (c *Client) UserGone(ctx context.Context, email string) (bool, error) {
+	_, err := c.GetUser(ctx, email)
+	if err == nil {
+		return false, nil
+	}
+	if !IsNotFound(err) {
+		return false, err
+	}
+	users, lerr := c.ListUsers(ctx)
+	if lerr != nil {
+		return false, fmt.Errorf("user %q answered 404, and confirming that with the user list failed: %v", email, lerr)
+	}
+	for _, u := range users {
+		if u.Email == email {
+			return false, fmt.Errorf("user %q answered 404 but is in the user list; the server may be having trouble, try again", email)
+		}
+	}
+	return true, nil
 }
 
 // UpdateUser changes an existing user. UMS answers 500 rather than 404 for
