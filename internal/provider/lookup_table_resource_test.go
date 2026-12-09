@@ -459,11 +459,116 @@ func TestLookupTable_DeletedOutsideTerraform(t *testing.T) {
 				PreConfig: func() {
 					ums.withLookupTables(func(s *fakeLookupTables) { s.tables = map[string]*fakeLookupTable{} })
 				},
+				// The marker is still set: kept in the state, not recreated.
+				Config:      cfg,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)didn't return lookup table.*marker is still`),
+			},
+			{
+				PreConfig:          func() { ums.detachMarker(client.ManagedTypeLookupTable, "regions") },
 				Config:             cfg,
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
 			},
 			{Config: cfg, Check: checkLookupTable(ums, "regions", func(*fakeLookupTable, map[string]any) error { return nil })},
+		},
+	})
+}
+
+// logs-query-service answers no list at all when it can't reach Pinot's
+// controller: the table stays in the state (the refresh fails), and the next
+// apply doesn't try to create it again.
+func TestLookupTable_PinotDownKeepsState(t *testing.T) {
+	ums := newFakeUMS(t)
+	csv := writeCSV(t, t.TempDir(), "regions.csv", regionsCSV)
+	cfg := lookupTableConfig(ums.URL(), lookupTableBody(csv, ""))
+	setDown := func(down bool) func() {
+		return func() { ums.withLookupTables(func(s *fakeLookupTables) { s.pinotDown = down }) }
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig:   setDown(true),
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)didn't return lookup table "regions".*Pinot`),
+			},
+			{PreConfig: setDown(false), Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// A create that fails after the table was made leaves it in the state,
+// tainted: the next apply replaces it instead of refusing an existing name.
+func TestLookupTable_CreateFailsAfterTableMade(t *testing.T) {
+	ums := newFakeUMS(t)
+	csv := writeCSV(t, t.TempDir(), "regions.csv", regionsCSV)
+	cfg := lookupTableConfig(ums.URL(), lookupTableBody(csv, ""))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					ums.withLookupTables(func(s *fakeLookupTables) { s.failCreateAfterStore = true })
+				},
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)failed to upload segment.*created incompletely`),
+			},
+			{
+				PreConfig: func() {
+					ums.withLookupTables(func(s *fakeLookupTables) { s.failCreateAfterStore = false })
+				},
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg,
+				Check: checkLookupTable(ums, "regions", func(tb *fakeLookupTable, _ map[string]any) error {
+					if tb.uploads != 1 {
+						return fmt.Errorf("uploads = %d, want 1 (a fresh create)", tb.uploads)
+					}
+					return nil
+				}),
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// A removed file is only a warning while the table is kept; a plan that
+// replaces the table needs the file, so it fails before anything is deleted.
+func TestLookupTable_FileRemovedReplaceFails(t *testing.T) {
+	ums := newFakeUMS(t)
+	csv := writeCSV(t, t.TempDir(), "regions.csv", regionsCSV)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: lookupTableConfig(ums.URL(), lookupTableBody(csv, ""))},
+			{
+				PreConfig: func() {
+					if err := os.Remove(csv); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: lookupTableConfig(ums.URL(),
+					strings.Replace(lookupTableBody(csv, ""), `{ name = "zone_count", type = "INT" }`, `{ name = "zone_count", type = "LONG" }`, 1)),
+				ExpectError: regexp.MustCompile(`Lookup table file not found`),
+				Check: checkLookupTable(ums, "regions", func(*fakeLookupTable, map[string]any) error { return nil }),
+			},
+			{
+				// The table is still there.
+				PreConfig: func() {
+					var ok bool
+					ums.withLookupTables(func(s *fakeLookupTables) { ok = s.tables["regions"] != nil })
+					if !ok {
+						t.Fatal("the table was deleted")
+					}
+				},
+				Config:  lookupTableConfig(ums.URL(), lookupTableBody(csv, "")),
+				Destroy: true,
+			},
 		},
 	})
 }
