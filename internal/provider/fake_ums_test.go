@@ -62,13 +62,27 @@ type fakeUMS struct {
 	// when a rename fails or its response is lost, so confirming the outcome
 	// fails too.
 	failTeamGetsAfterRenameError int
-	failTeamGets                 int
-	// claimAfterFirstGet: the first GET for this team name answers 404 and
-	// then creates the team, as if another apply claimed the name.
+	// failTeamGets makes the next n GET /groups/{name} fail as UMS does when
+	// Grafana is unreachable: 404 "Group not found", with the team list
+	// (GET /groups) failing with 500 right after.
+	failTeamGets int
+	failTeamList int
+	// claimAfterFirstGet: the first GET for this team name answers 404 (and
+	// the team list, which the client checks next, agrees) and then the team
+	// is created, as if another apply claimed the name.
 	claimAfterFirstGet string
 	// loseSADeleteResponses makes the next n service-account deletes take
 	// effect but answer 503 (a lost response the client could retry).
 	loseSADeleteResponses int
+	claimAfterList        string
+	// afterTeamPut runs once (under the lock) after the next successful
+	// PUT /groups/{name}, to change the server mid-apply as SSO sync or a UI
+	// user could.
+	afterTeamPut func(f *fakeUMS)
+	// afterNext runs a hook once (under the lock) after the next request
+	// matching "METHOD /escaped/path", to change the server between
+	// Terraform's plan and apply.
+	afterNext map[string]func(f *fakeUMS)
 }
 
 type fakeTeam struct {
@@ -98,10 +112,11 @@ func newFakeUMS(t *testing.T) *fakeUMS {
 		userInfo: map[string]*client.User{},
 		mappings: map[mappingKey]bool{},
 		qp:       map[string]client.QuerySlots{},
+		// The shipped defaults (UMS migration 000011).
 		classDefaults: client.QuerySlots{
-			client.QueryClassInteractive: {"*": qslot("medium", 60000)},
-			client.QueryClassMachine:     {"*": qslot("low", 120000)},
-			client.QueryClassScheduled:   {"*": qslot("low", 300000)},
+			client.QueryClassInteractive: {"*": qslot("medium", 180000)},
+			client.QueryClassMachine:     {"*": qslot("low", 90000)},
+			client.QueryClassScheduled:   {"*": qslot("high", 50000)},
 		},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
@@ -118,6 +133,13 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer func() {
+		key := r.Method + " " + r.URL.EscapedPath()
+		if fn := f.afterNext[key]; fn != nil {
+			delete(f.afterNext, key)
+			fn(f)
+		}
+	}()
 
 	if r.Method != http.MethodGet && r.Header.Get(client.HeaderManagedBy) != "terraform" {
 		f.writesWithoutHeader++
@@ -274,6 +296,28 @@ func (f *fakeUMS) servePolicies(w http.ResponseWriter, r *http.Request, seg []st
 }
 
 func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []string) {
+	if len(seg) == 0 && r.Method == http.MethodGet {
+		if f.failTeamList > 0 {
+			f.failTeamList--
+			http.Error(w, "Failed to get groups", http.StatusInternalServerError)
+			return
+		}
+		out := struct {
+			Groups []client.Team `json:"groups"`
+			Total  int           `json:"total"`
+		}{Groups: []client.Team{}}
+		for n, t := range f.teams {
+			out.Groups = append(out.Groups, client.Team{Name: n, Email: t.email, MemberCount: len(t.members)})
+		}
+		sort.Slice(out.Groups, func(i, j int) bool { return out.Groups[i].Name < out.Groups[j].Name })
+		out.Total = len(out.Groups)
+		_ = json.NewEncoder(w).Encode(out)
+		if n := f.claimAfterList; n != "" {
+			f.claimAfterList = ""
+			f.teams[n] = &fakeTeam{members: map[string]client.TeamMember{}}
+		}
+		return
+	}
 	if len(seg) == 0 {
 		if r.Method != http.MethodPost {
 			f.unexpected(w, r)
@@ -316,13 +360,14 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 
 	if len(seg) == 1 && r.Method == http.MethodGet && name == f.claimAfterFirstGet {
 		f.claimAfterFirstGet = ""
-		f.teams[name] = &fakeTeam{members: map[string]client.TeamMember{}}
+		f.claimAfterList = name
 		http.Error(w, "Group not found", http.StatusNotFound)
 		return
 	}
 	if len(seg) == 1 && r.Method == http.MethodGet && f.failTeamGets > 0 {
 		f.failTeamGets--
-		http.Error(w, "Failed to get group", http.StatusInternalServerError)
+		f.failTeamList++
+		http.Error(w, "Group not found", http.StatusNotFound)
 		return
 	}
 
@@ -362,6 +407,10 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 			f.failTeamGets = f.failTeamGetsAfterRenameError
 			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
 			return
+		}
+		if fn := f.afterTeamPut; fn != nil {
+			f.afterTeamPut = nil
+			fn(f)
 		}
 		_ = json.NewEncoder(w).Encode(client.Team{Name: req.Name, Email: team.email})
 
@@ -649,7 +698,9 @@ func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, s
 				SAs []client.ServiceAccount `json:"service-accounts"`
 			}{SAs: []client.ServiceAccount{}}
 			for _, sa := range f.sas {
-				out.SAs = append(out.SAs, sa.ServiceAccount)
+				listed := sa.ServiceAccount
+				listed.Login = "" // UMS GetServiceAccounts leaves the login out
+				out.SAs = append(out.SAs, listed)
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case http.MethodPost:
@@ -674,7 +725,9 @@ func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, s
 			}}
 			f.sas = append(f.sas, sa)
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(sa.ServiceAccount)
+			created := sa.ServiceAccount
+			created.Login = "" // UMS CreateServiceAccount leaves it out too
+			_ = json.NewEncoder(w).Encode(created)
 		default:
 			f.unexpected(w, r)
 		}
