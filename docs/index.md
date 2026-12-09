@@ -49,5 +49,5 @@ variable "kloudfuse_token" {
 ### Optional
 
 - `insecure_skip_verify` (Boolean) Skip TLS certificate verification. Only for test installs with self-signed certificates. Can also be set with the `KLOUDFUSE_INSECURE_SKIP_VERIFY` environment variable.
-- `token` (String, Sensitive) API token, sent as a bearer token. Can also be set with the `KLOUDFUSE_TOKEN` environment variable.
+- `token` (String, Sensitive) API token, sent as a bearer token. Leading and trailing whitespace is removed. Can also be set with the `KLOUDFUSE_TOKEN` environment variable.
 - `url` (String) Base URL of the Kloudfuse install, for example `https://kfuse.example.com`. Can also be set with the `KLOUDFUSE_URL` environment variable.

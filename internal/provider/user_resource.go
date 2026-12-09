@@ -117,7 +117,8 @@ func (r *UserResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			},
 			"role": schema.StringAttribute{
 				MarkdownDescription: "`Viewer`, `Editor` or `Admin`. Applied once the user exists. Left out: not managed " +
-					"(use this when your identity provider assigns roles).",
+					"(use this when your identity provider assigns roles). A Grafana server admin always reads back as " +
+					"`Admin`, so for them set `Admin` or leave it out.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -149,8 +150,9 @@ func (r *UserResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Computed:            true,
 			},
 			"auth_type": schema.StringAttribute{
-				MarkdownDescription: "`sso` or `basic`, once the user exists.",
-				Computed:            true,
+				MarkdownDescription: "How Kloudfuse reports the user's sign-in, once they exist. Currently always `sso`, " +
+					"local (htpasswd) users included.",
+				Computed: true,
 			},
 		},
 	}
@@ -282,14 +284,14 @@ func (r *UserResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 // as success. UMS answers 500 rather than 404 for an unknown user, so check
 // first, and re-check after an error (a lost response may hide a success).
 func (r *UserResource) deleteUser(ctx context.Context, email string, diags *diag.Diagnostics) bool {
-	if _, err := r.client.GetUser(ctx, email); client.IsNotFound(err) {
-		return true
-	} else if err != nil {
+	if gone, err := r.client.UserGone(ctx, email); err != nil {
 		diags.AddError("Failed to read user", err.Error())
 		return false
+	} else if gone {
+		return true
 	}
 	if err := r.client.DeleteUser(ctx, email); err != nil {
-		if _, gerr := r.client.GetUser(ctx, email); client.IsNotFound(gerr) {
+		if gone, gerr := r.client.UserGone(ctx, email); gerr == nil && gone {
 			return true
 		}
 		diags.AddError("Failed to remove user", err.Error())
@@ -384,7 +386,27 @@ func (r *UserResource) apply(ctx context.Context, config tfsdk.Config, plan *Use
 		}
 	}
 
+	planned := *plan
 	r.readInto(ctx, plan, diags)
+	if diags.HasError() {
+		return
+	}
+	// UMS reports a Grafana server admin as Admin whatever their org role
+	// (user_service.go GetUserRole), so another role never reads back.
+	if !cfgRole.IsNull() && cfgRole.ValueString() != client.RoleAdmin && plan.Role.ValueString() == client.RoleAdmin {
+		diags.AddAttributeError(path.Root("role"), "Role can't be applied to a server admin",
+			fmt.Sprintf("%s is a Grafana server admin, and Kloudfuse reports server admins as Admin whatever their "+
+				"organization role. Set role = \"Admin\" for this user, or leave role out.", email))
+		return
+	}
+	// Attributes left out of config are planned from state; keep that, so a
+	// change on the server since the plan (the identity provider resetting
+	// the role at sign-in, say) shows on the next refresh instead of failing
+	// the apply as an inconsistent result. (On create they're unknown and
+	// take the value read.)
+	keepPlannedIfUnconfigured(ctx, config, path.Root("name"), &plan.Name, planned.Name, diags)
+	keepPlannedIfUnconfigured(ctx, config, path.Root("role"), &plan.Role, planned.Role, diags)
+	keepPlannedIfUnconfigured(ctx, config, path.Root("policies"), &plan.Policies, planned.Policies, diags)
 }
 
 // readInto refreshes the model. Policies are always read (they exist by
