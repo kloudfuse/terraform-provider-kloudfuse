@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -396,4 +397,39 @@ resource "kloudfuse_alert" "test" {
 			{ResourceName: alertAddr, ImportState: true, ImportStateId: uid, ImportStateVerify: true},
 		},
 	})
+}
+
+// An update whose rule was deleted since the plan read it writes the time
+// of this write into the query, not an empty timestamp; an unchanged query
+// keeps its time, a changed one takes the write's.
+func TestAlertEvents_UpdateQueryTimestamp(t *testing.T) {
+	ums := newFakeUMS(t)
+	c, err := client.New(client.Config{URL: ums.URL(), Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &AlertResource{client: c}
+	f := 1.0
+	s := alerts.Spec{UID: "u", Title: "t", FolderUID: "f1", Window: "5m", EvaluateEvery: "1m", Stream: alerts.Events{},
+		Condition: alerts.Condition{Threshold: &f}}
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	stamp := client.AlertCreatedStamp(now)
+	ctx := context.Background()
+	gone, err := r.buildKeepingQueryTime(ctx, s, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := alerts.QueryTimestamp(queryExpr(&gone.main)); got != stamp {
+		t.Errorf("rule gone: timestamp %q, want %q", got, stamp)
+	}
+	later := now.Add(time.Hour)
+	kept, _ := r.buildKeepingQueryTime(ctx, s, &gone.main, later)
+	if got := alerts.QueryTimestamp(queryExpr(&kept.main)); got != stamp {
+		t.Errorf("unchanged query: timestamp %q, want %q", got, stamp)
+	}
+	s.Stream = alerts.Events{GroupBy: []string{"host"}}
+	changed, _ := r.buildKeepingQueryTime(ctx, s, &gone.main, later)
+	if got := alerts.QueryTimestamp(queryExpr(&changed.main)); got != client.AlertCreatedStamp(later) {
+		t.Errorf("changed query: timestamp %q", got)
+	}
 }
