@@ -1251,3 +1251,37 @@ func TestAlert_UIWarningChildIsOwned(t *testing.T) {
 	})
 }
 
+// An alert a newer editor saved reads as out of sync instead of failing
+// the plan; the next apply writes it back.
+func TestAlert_NewerEditorVersionOnManagedAlert(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	cfg := alertConfig(ums.URL(), `
+  uid    = "ver"
+  title  = "T"
+  folder = "f1"
+  metrics { query = "up" }
+  condition { threshold = 1 }
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() {
+					ums.editAlertRule("ver", func(r client.AlertRule) { r.Annotations()["kfuseAlertVersion"] = "9.9.9" })
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					expectChange("in_sync", false, true),
+				}},
+				Check: checkAlert(ums, "ver", func(main, _ client.AlertRule) error {
+					if v := ruleAnnotation(main, "kfuseAlertVersion"); v != "2.0.4" {
+						return fmt.Errorf("version %q", v)
+					}
+					return nil
+				}),
+			},
+		},
+	})
+}

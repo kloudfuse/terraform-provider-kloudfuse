@@ -1113,9 +1113,17 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		resp.State.RemoveResource(ctx)
 		return
 	}
+	importing := state.Title.IsNull()
+	// Enforced only on import: an alert already managed that a newer editor
+	// saved reads as out of sync, and the next apply writes this version
+	// back, rather than failing every plan in the workspace.
 	if err := alerts.CheckVersion(*main); err != nil {
-		resp.Diagnostics.AddError("Unsupported alert rule", err.Error())
-		return
+		if importing {
+			resp.Diagnostics.AddError("Unsupported alert rule", err.Error())
+			return
+		}
+		resp.Diagnostics.AddWarning("Alert saved by a newer alert editor", err.Error()+
+			". It reads as changed outside Terraform; the next apply writes it back as this provider writes it.")
 	}
 	var group struct {
 		Interval int64         `json:"interval"`
@@ -1125,7 +1133,6 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		resp.Diagnostics.AddError("Failed to read the alert's rule group", err.Error())
 		return
 	}
-	importing := state.Title.IsNull()
 
 	var warning *alerts.Rule
 	if importing {
