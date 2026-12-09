@@ -153,8 +153,8 @@ func (r *RateControlPolicyResource) Schema(ctx context.Context, req resource.Sch
 					"rate": schema.Int64Attribute{
 						MarkdownDescription: "The class's rate, per second, in the stream's unit. `0` drops all of the " +
 							"class's traffic: here, everything no label rule routes elsewhere (the plan warns).",
-						Required:            true,
-						Validators:          rcRateValidators(),
+						Required:   true,
+						Validators: rcRateValidators(),
 					},
 					"action": rcActionAttribute(),
 				},
@@ -173,8 +173,8 @@ func (r *RateControlPolicyResource) Schema(ctx context.Context, req resource.Sch
 						"rate": schema.Int64Attribute{
 							MarkdownDescription: "The class's rate, per second, in the stream's unit. `0` drops all traffic " +
 								"the class's label rules match (the plan warns when it has any).",
-							Required:            true,
-							Validators:          rcRateValidators(),
+							Required:   true,
+							Validators: rcRateValidators(),
 						},
 						"action": rcActionAttribute(),
 						"label_rule": schema.ListNestedAttribute{
