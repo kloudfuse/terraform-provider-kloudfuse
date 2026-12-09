@@ -326,6 +326,9 @@ func TestQueryPriorityResource_ReadBackFailureKeepsState(t *testing.T) {
 	cfg := teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "high" },`)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		// The first step fails with only the read error: the state saved
+		// before it has no unknown managed value for Terraform to report too.
+		ErrorCheck: readBackErrorOnly(`Failed to read query priority after update`),
 		CheckDestroy: func(*terraform.State) error {
 			if r := ums.qpRows(client.EntityTypeTeam, "payments"); len(r) != 0 {
 				return fmt.Errorf("rows orphaned after destroy: %v", r)
@@ -334,9 +337,9 @@ func TestQueryPriorityResource_ReadBackFailureKeepsState(t *testing.T) {
 		},
 		Steps: []resource.TestStep{
 			{
-				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
-				Config:      cfg,
-				ExpectError: regexp.MustCompile(`Failed to read query priority after update`),
+				// See ErrorCheck.
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
+				Config:    cfg,
 			},
 			{
 				// Tracked (tainted), so Terraform plans a replace, not a create.
@@ -357,11 +360,14 @@ func TestQueryClassDefaultsResource_ReadBackFailureKeepsState(t *testing.T) {
     { class = "interactive", stream = "metrics", priority = "high", timeout_ms = 120000 },`)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		// The first step fails with only the read error: the state saved
+		// before it has no unknown managed value for Terraform to report too.
+		ErrorCheck: readBackErrorOnly(`Failed to read class defaults after update`),
 		Steps: []resource.TestStep{
 			{
-				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
-				Config:      cfg,
-				ExpectError: regexp.MustCompile(`Failed to read class defaults after update`),
+				// See ErrorCheck.
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
+				Config:    cfg,
 			},
 			{
 				// Tracked (tainted) despite the failure: Terraform plans a
@@ -673,5 +679,17 @@ func TestQueryLocks_FailedDetachKeepsResource(t *testing.T) {
 				},
 			})
 		})
+	}
+}
+
+// readBackErrorOnly accepts an error that contains msg and not Terraform's
+// "Provider returned invalid result object after apply".
+func readBackErrorOnly(msg string) resource.ErrorCheckFunc {
+	return func(err error) error {
+		text := strings.Join(strings.Fields(err.Error()), " ")
+		if strings.Contains(text, msg) && !strings.Contains(text, "invalid result object") {
+			return nil
+		}
+		return err
 	}
 }

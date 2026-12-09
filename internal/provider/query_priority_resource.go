@@ -215,6 +215,9 @@ func (r *QueryPriorityResource) Create(ctx context.Context, req resource.CreateR
 	}
 	// Once rows are written, save the planned state before reading back, so
 	// a failed read-back leaves them tracked (tainted) instead of orphaned.
+	// Not locked until lockAfterCreate: the state saved before that has
+	// managed false, not unknown.
+	plan.Managed = types.BoolValue(false)
 	saved := func() bool {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return !resp.Diagnostics.HasError()

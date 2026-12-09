@@ -147,6 +147,9 @@ func (r *QueryClassDefaultsResource) Create(ctx context.Context, req resource.Cr
 		"query class defaults", classDefaultsID, &resp.Diagnostics) {
 		return
 	}
+	// Not locked until lockAfterCreate: the state saved before that has
+	// managed false, not unknown.
+	plan.Managed = types.BoolValue(false)
 	saved := func() bool {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return !resp.Diagnostics.HasError()
