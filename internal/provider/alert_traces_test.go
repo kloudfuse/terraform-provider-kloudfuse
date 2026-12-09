@@ -140,10 +140,15 @@ resource "kloudfuse_alert" "test" {
 						`{"disabled":false,"type":"selectedFacetValue","value":{"facet":"service_name","operator":"=","values":{"checkout":1,"payments":1}}}`,
 						`{"disabled":false,"type":"keyExists","value":{"facet":"db.statement","operator":"!="}}`,
 						`"rollup":"1m"`,
+						// One chip, one pattern: separate regex chips would AND.
+						`{"facet":"http.route","operator":"=~","values":{"(/api/.*)|(/v2/.*)":1}}`,
 					} {
 						if !strings.Contains(extra, want) {
 							return fmt.Errorf("extraData lacks %s:\n%s", want, extra)
 						}
+					}
+					if !strings.Contains(tracesQuery(main), `{regex: {key: "http.route", value: "(/api/.*)|(/v2/.*)"}}`) {
+						return fmt.Errorf("query:\n%s", tracesQuery(main))
 					}
 					if !strings.Contains(tracesQuery(main), "rollUpSeconds: 60") {
 						return fmt.Errorf("query:\n%s", tracesQuery(main))
@@ -152,15 +157,16 @@ resource "kloudfuse_alert" "test" {
 				}),
 			},
 			{
-				// Import reads each value back as a filter of its own (legacy
-				// stores one entry per value), which writes the same rule.
+				// Import reads each `=` value back as a filter of its own (legacy
+				// stores one entry per value), which writes the same rule; the
+				// regex alternation reads back as its values.
 				ResourceName: alertAddr, ImportState: true, ImportStateId: "tr",
 				ImportStateCheck: func(states []*terraform.InstanceState) error {
 					a := states[0].Attributes
 					for k, v := range map[string]string{
-						"traces.filter.#": "5", "traces.filter.0.values.0": "checkout", "traces.filter.1.values.0": "payments",
-						"traces.filter.2.values.0": "/api/.*", "traces.filter.3.values.0": "/v2/.*",
-						"traces.filter.4.operator": "not_exists", "traces.roll_up": "1m", "in_sync": "true",
+						"traces.filter.#": "4", "traces.filter.0.values.0": "checkout", "traces.filter.1.values.0": "payments",
+						"traces.filter.2.values.0": "/api/.*", "traces.filter.2.values.1": "/v2/.*",
+						"traces.filter.3.operator": "not_exists", "traces.roll_up": "1m", "in_sync": "true",
 					} {
 						if a[k] != v {
 							return fmt.Errorf("%s = %q, want %q", k, a[k], v)

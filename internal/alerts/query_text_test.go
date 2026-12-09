@@ -85,3 +85,26 @@ func TestValidate_LogsTrailingComment(t *testing.T) {
 		t.Errorf("threshold: %v", errs)
 	}
 }
+
+// Several =~ values become one alternation, which reads back as the values.
+func TestRegexAlternatives(t *testing.T) {
+	joined := joinRegexAlternatives([]Filter{{Attribute: "a", Operator: FilterRegex, Values: []string{"GET .*", "x|y", `\(z`}}})
+	if got := joined[0].Values; len(got) != 1 || got[0] != `(GET .*)|(x|y)|(\(z)` {
+		t.Fatalf("joined %q", got)
+	}
+	if got := splitRegexAlternatives(joined[0].Values[0]); strings.Join(got, ",") != `GET .*,x|y,\(z` {
+		t.Errorf("split %q", got)
+	}
+	for _, v := range []string{"GET .*", "(a)", "(a)(b)|(c)", "(a)|b", "(a|b)", "([)])|(c)x", "(a))|((b)"} {
+		if got := splitRegexAlternatives(v); got != nil {
+			t.Errorf("%q split into %q", v, got)
+		}
+	}
+	if got := splitRegexAlternatives("([)])|(c)"); strings.Join(got, ",") != "[)],c" {
+		t.Errorf("class: %q", got)
+	}
+	// Negated values stay separate: excluding each is excluding them all.
+	if got := joinRegexAlternatives([]Filter{{Operator: FilterNotRegex, Values: []string{"a", "b"}}}); len(got[0].Values) != 2 {
+		t.Errorf("!~ joined: %q", got[0].Values)
+	}
+}
