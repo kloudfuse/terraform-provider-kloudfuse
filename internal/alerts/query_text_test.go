@@ -1,0 +1,49 @@
+package alerts
+
+import (
+	"strings"
+	"testing"
+)
+
+// A heredoc's trailing newline doesn't stop a detection alert importing.
+func TestImport_WrappedQueryWhitespace(t *testing.T) {
+	for _, d := range []Detection{
+		{Type: TypeAnomaly, Algorithm: AnomalyBasic},
+		{Type: TypeOutliers},
+		{Type: TypeChange},
+		{Type: TypeForecast, Algorithm: ForecastLinear},
+	} {
+		s := thresholdSpec()
+		s.Stream = Metrics{Query: "sum(rate(m[5m]))\n"}
+		s.Detection = d
+		if d.Type == TypeOutliers {
+			s.Condition.Threshold = nil
+		}
+		main := buildMain(t, s)
+		if _, err := FromRules(main, nil, 60, nil); err != nil {
+			t.Errorf("%s: %v", d.Type, err)
+		}
+	}
+}
+
+// A comment in a wrapped query would swallow the rest of the stored
+// expression; a plain threshold query keeps it.
+func TestValidate_CommentInWrappedQuery(t *testing.T) {
+	s := thresholdSpec()
+	s.Stream = Metrics{Query: "up # note"}
+	if errs := s.Validate(); len(errs) != 0 {
+		t.Errorf("threshold: %v", errs)
+	}
+	for _, mod := range []func(*Spec){
+		func(s *Spec) { s.Detection = Detection{Type: TypeChange} },
+		func(s *Spec) { s.NoDataState = EvaluateAsZero },
+	} {
+		s := thresholdSpec()
+		s.Stream = Metrics{Query: "up # note"}
+		mod(&s)
+		errs := s.Validate()
+		if len(errs) == 0 || !strings.Contains(errs[0].Error(), "metrics.query: remove the # comment") {
+			t.Errorf("errors %v", errs)
+		}
+	}
+}

@@ -138,10 +138,22 @@ func (Metrics) IntervalSecs(s *Spec, minStepSecs int64) int64 {
 	return alertQueryIntervalSecs(queryLookbackSeconds(s.Window), minStepSecs)
 }
 
-// Expr implements Stream (firebird's buildStoredAlertExpr, metrics).
+// wrapped reports whether the stored query wraps the base query in a
+// function (a detection method, or default_zero for "Evaluate as zero").
+func (Metrics) wrapped(s *Spec) bool {
+	return s.Detection.Type != TypeThreshold && s.Detection.Type != "" || s.NoDataState == EvaluateAsZero
+}
+
+// Expr implements Stream (firebird's buildStoredAlertExpr, metrics). A
+// wrapped base query is trimmed: import reads the base back from the
+// wrapper's argument, which has no surrounding whitespace (a heredoc's
+// trailing newline would otherwise never read back).
 func (m Metrics) Expr(s *Spec, intervalSecs int64) (string, error) {
 	d := s.Detection
 	dz := s.NoDataState == EvaluateAsZero
+	if m.wrapped(s) {
+		m.Query = strings.TrimSpace(m.Query)
+	}
 	switch d.Type {
 	case TypeOutliers:
 		return BuildOutlierExpr(m.Query, d.Tolerance, dz), nil
@@ -164,12 +176,24 @@ func (m Metrics) Validate(s *Spec) []error {
 	if err := CheckPromQL(m.Query); err != nil {
 		return []error{fmt.Errorf("metrics.query: the query doesn't parse: %s", err)}
 	}
+	// The wrappers are built by text: a comment would swallow the rest of
+	// the stored expression (dbscan(up # note, ...) or up # note - ...).
+	if q, _ := parsePromQL(m.Query); q != nil && q.hasComment && m.wrapped(s) {
+		return []error{fmt.Errorf("metrics.query: remove the # comment: %s wraps the query, and the comment would hide the rest of the stored expression", wrapperName(s))}
+	}
 	if s.Detection.Type == TypeChange {
 		if r := ChangeExprRejection(m.Query, s.Detection.CompareTo); r != "" {
 			return []error{fmt.Errorf("metrics.query: %s", r)}
 		}
 	}
 	return nil
+}
+
+func wrapperName(s *Spec) string {
+	if s.Detection.Type == TypeThreshold || s.Detection.Type == "" {
+		return "no_data_state \"EvaluateAsZero\""
+	}
+	return s.Detection.Type + " detection"
 }
 
 func seasonalIntervalSecs(d Detection) int64 {
