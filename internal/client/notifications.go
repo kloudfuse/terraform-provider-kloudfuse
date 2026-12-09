@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"regexp"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 // Contact points, mute timings, the notification policy tree and alert rules
@@ -191,6 +194,18 @@ func rootRoutes(t PolicyTree) []any {
 	return routes
 }
 
+// legacyMatcherKeys are the route fields that hold matchers besides
+// object_matchers. Grafana still accepts them (Alertmanager's match,
+// match_re and string matchers); a route using them isn't matcher-less.
+var legacyMatcherKeys = []string{"match", "match_re", "matchers"}
+
+// matcherRE splits one Alertmanager string matcher: name, operator, value.
+var matcherRE = regexp.MustCompile(`^\s*("(?:[^"\\]|\\.)*"|[^\s=!~"]+)\s*(=~|!~|!=|=)\s*(.*?)\s*$`)
+
+// matchers returns all of a route's matchers as [name, op, value]:
+// object_matchers, then the legacy match (=), match_re (=~) and string
+// matchers. A string matcher that can't be parsed is kept as ["", "", raw],
+// so it still counts and never equals a label matcher.
 func matchers(route map[string]any) [][]string {
 	raw, _ := route["object_matchers"].([]any)
 	var out [][]string
@@ -203,7 +218,56 @@ func matchers(route map[string]any) [][]string {
 		}
 		out = append(out, s)
 	}
+	for _, kv := range []struct{ key, op string }{{"match", matcherEquals}, {"match_re", "=~"}} {
+		m, _ := route[kv.key].(map[string]any)
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v, _ := m[k].(string)
+			out = append(out, []string{k, kv.op, v})
+		}
+	}
+	strs, _ := route["matchers"].([]any)
+	for _, m := range strs {
+		str, _ := m.(string)
+		out = append(out, parseMatcher(str))
+	}
 	return out
+}
+
+func parseMatcher(s string) []string {
+	g := matcherRE.FindStringSubmatch(s)
+	if g == nil {
+		return []string{"", "", s}
+	}
+	name, value := g[1], g[3]
+	if strings.HasPrefix(name, `"`) {
+		u, err := strconv.Unquote(name)
+		if err != nil {
+			return []string{"", "", s}
+		}
+		name = u
+	}
+	if strings.HasPrefix(value, `"`) {
+		u, err := strconv.Unquote(value)
+		if err != nil {
+			return []string{"", "", s}
+		}
+		value = u
+	}
+	return []string{name, g[2], value}
+}
+
+// dropLegacyMatchers removes the legacy matcher fields from a route the
+// provider rewrites as its flat route: they hold only the label matcher the
+// route was found by (or an old name's), which object_matchers now carries.
+func dropLegacyMatchers(route map[string]any) {
+	for _, k := range legacyMatcherKeys {
+		delete(route, k)
+	}
 }
 
 // isLabelRoute: the route matches exactly <name>="true". After a rename
@@ -299,6 +363,7 @@ func UpsertContactPointRoute(t PolicyTree, name string, muteTimings []string) bo
 		if RouteMatches(route, name, muteTimings) {
 			return false
 		}
+		dropLegacyMatchers(route)
 		for k, v := range flatRoute(name, muteTimings) {
 			route[k] = v
 		}
@@ -346,6 +411,7 @@ func AddRenamedContactPointRoute(t PolicyTree, from, to string, muteTimings []st
 		for k, v := range srcRoute {
 			next[k] = v
 		}
+		dropLegacyMatchers(next)
 		for k, v := range flatRoute(to, muteTimings) {
 			next[k] = v
 		}
@@ -433,7 +499,7 @@ func DetachMuteTiming(t PolicyTree, name string) bool {
 // routeKey is a route's receiver and matchers, which is all that survives
 // another writer's read-modify-write of the tree.
 func routeKey(route map[string]any) string {
-	b, _ := json.Marshal(map[string]any{"receiver": route["receiver"], "object_matchers": route["object_matchers"]})
+	b, _ := json.Marshal(map[string]any{"receiver": route["receiver"], "matchers": matchers(route)})
 	return string(b)
 }
 

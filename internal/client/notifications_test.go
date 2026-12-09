@@ -220,3 +220,49 @@ func TestUpdatePolicyTreeSerializesOwnWriters(t *testing.T) {
 		t.Fatalf("puts = %d, want 2 (one per writer, no retry)", puts)
 	}
 }
+
+// Legacy match / match_re / string matchers count as matchers: a route for
+// the receiver that uses them is an operator's policy, not a matcher-less
+// route the provider may claim, rewrite or remove.
+func TestLegacyMatchersAreMatchers(t *testing.T) {
+	for _, legacy := range []string{
+		`"match":{"team":"ops"}`,
+		`"match_re":{"service":"api|web"}`,
+		`"matchers":["severity=\"critical\""]`,
+		`"matchers":["not a matcher"]`,
+	} {
+		pt := tree(t, `{"receiver":"default","routes":[{"receiver":"pager",`+legacy+`,"group_wait":"5s"}]}`)
+		if !UpsertContactPointRoute(pt, "pager", nil) || len(rootRoutes(pt)) != 2 {
+			t.Fatalf("%s: operator route claimed: %v", legacy, rootRoutes(pt))
+		}
+		if op, _ := routeAt(rootRoutes(pt), 0); op["group_wait"] != "5s" || op["object_matchers"] != nil {
+			t.Fatalf("%s: operator route rewritten: %v", legacy, op)
+		}
+		if !RemoveContactPointRoute(pt, "pager") || len(rootRoutes(pt)) != 1 {
+			t.Fatalf("%s: routes = %v", legacy, rootRoutes(pt))
+		}
+	}
+
+	// A legacy route that matches exactly <name>="true" is the contact
+	// point's own; rewriting it moves the matcher to object_matchers, and a
+	// rename's clone doesn't carry the old name's legacy matcher along.
+	for _, legacy := range []string{`"match":{"oncall":"true"}`, `"matchers":["oncall=\"true\""]`, `"matchers":["oncall=true"]`} {
+		pt := tree(t, `{"receiver":"default","routes":[{"receiver":"oncall",`+legacy+`,"continue":true}]}`)
+		if _, ok := ContactPointRoute(pt, "oncall"); !ok {
+			t.Fatalf("%s: own legacy route not found", legacy)
+		}
+		if !UpsertContactPointRoute(pt, "oncall", []string{"weekends"}) || len(rootRoutes(pt)) != 1 {
+			t.Fatalf("%s: routes = %v", legacy, rootRoutes(pt))
+		}
+		route, _ := routeAt(rootRoutes(pt), 0)
+		if route["match"] != nil || route["matchers"] != nil || !RouteMatches(route, "oncall", []string{"weekends"}) {
+			t.Fatalf("%s: route = %v", legacy, route)
+		}
+		pt = tree(t, `{"receiver":"default","routes":[{"receiver":"oncall",`+legacy+`,"continue":true}]}`)
+		AddRenamedContactPointRoute(pt, "oncall", "pager", nil)
+		renamed, ok := ContactPointRoute(pt, "pager")
+		if !ok || renamed["match"] != nil || renamed["matchers"] != nil {
+			t.Fatalf("%s: renamed route = %v", legacy, renamed)
+		}
+	}
+}
