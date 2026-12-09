@@ -614,11 +614,15 @@ func TestImport_EventsRefusesWhatNoConfigSays(t *testing.T) {
 		r.Annotations["extraData"] = string(b)
 		return r
 	}
-	two := edit(func(e map[string]any) { qs := e["queries"].([]any); e["queries"] = append(qs, qs[0]) })
+	two := edit(func(e map[string]any) { qs, _ := e["queries"].([]any); e["queries"] = append(qs, qs[0]) })
 	if _, err := FromRules(two, nil, opts); err == nil || !strings.Contains(err.Error(), "several queries or a formula") {
 		t.Errorf("two queries: %v", err)
 	}
-	limit := edit(func(e map[string]any) { e["queries"].([]any)[0].(map[string]any)["limitToValue"] = 7 })
+	limit := edit(func(e map[string]any) {
+		qs, _ := e["queries"].([]any)
+		q, _ := qs[0].(map[string]any)
+		q["limitToValue"] = 7
+	})
 	if _, err := FromRules(limit, nil, opts); err == nil || !strings.Contains(err.Error(), "isn't one the provider writes") {
 		t.Errorf("limit 7: %v", err)
 	}
