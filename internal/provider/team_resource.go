@@ -87,7 +87,9 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A team: a named set of users with policies assigned to it. Shown under Teams in the Kloudfuse UI.\n\n" +
 			"`members` and `policies` are each managed only when set. Leave one out and Terraform reads it but never " +
-			"changes it, which suits teams whose members come from SSO group sync.",
+			"changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock " +
+			"Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI " +
+			"can't change the team's members or policy assignments either, even when they're left out here.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `name`.",
