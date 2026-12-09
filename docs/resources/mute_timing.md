@@ -40,7 +40,7 @@ resource "kloudfuse_mute_timing" "weekends" {
 
 ### Optional
 
-- `interval` (Block List) A time interval; the mute timing applies when any interval matches. Within an interval, every field that is set must match. No intervals means it always applies. (see [below for nested schema](#nestedblock--interval))
+- `interval` (Block List) A time interval; the mute timing applies when any interval matches. Within an interval, every field that is set must match, and an interval with no fields set matches at all times. With no intervals the mute timing never applies. (see [below for nested schema](#nestedblock--interval))
 
 ### Read-Only
 

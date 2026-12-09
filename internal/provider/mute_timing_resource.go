@@ -138,7 +138,8 @@ func (r *MuteTimingResource) Schema(ctx context.Context, req resource.SchemaRequ
 		Blocks: map[string]schema.Block{
 			"interval": schema.ListNestedBlock{
 				MarkdownDescription: "A time interval; the mute timing applies when any interval matches. Within an " +
-					"interval, every field that is set must match. No intervals means it always applies.",
+					"interval, every field that is set must match, and an interval with no fields set matches at all " +
+					"times. With no intervals the mute timing never applies.",
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"weekdays": schema.ListAttribute{
