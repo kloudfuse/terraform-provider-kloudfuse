@@ -296,13 +296,9 @@ func (a APM) Validate(s *Spec) []error {
 			add("apm.filters: %q isn't a valid label name (letters, digits and underscores, not starting with a digit)", k)
 		}
 	}
-	// The editor's query drops a label it can't match on while its extraData
-	// keeps it, which would match more than this service.
-	for _, k := range sortedFilterKeys(a.Service.Labels) {
-		if !validLabelName.MatchString(k) {
-			add("apm.service: label %q isn't a valid label name (letters, digits and underscores, not starting with a digit), so the alert couldn't match on it", k)
-		}
-	}
+	// A service label that isn't a valid label name (k8s.namespace) isn't
+	// refused: as in the editor, the query drops it (it can't match on it)
+	// and extraData keeps it, so the service the editor picks is unchanged.
 	if d.Type != TypeThreshold && d.Type != TypeAnomaly {
 		add("%s: APM alerts offer threshold and anomaly detection", d.Type)
 	}

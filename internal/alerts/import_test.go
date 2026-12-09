@@ -380,12 +380,15 @@ func TestAPM_Validate(t *testing.T) {
 	a, _ := s.Stream.(APM)
 	a.Service.Labels = map[string]string{"k8s.namespace": "prod"}
 	s.Stream = a
-	var all []string
-	for _, e := range s.Validate() {
-		all = append(all, e.Error())
+	// Accepted as the editor accepts it: the query drops the label, extraData keeps it.
+	if errs := s.Validate(); len(errs) != 0 {
+		t.Errorf("errors: %q", errs)
 	}
-	if !strings.Contains(strings.Join(all, "\n"), `apm.service: label "k8s.namespace" isn't a valid label name`) {
-		t.Errorf("errors: %q", all)
+	if q, _ := a.KPIExpr(60); strings.Contains(q, "k8s") {
+		t.Errorf("query matches on an invalid label name: %s", q)
+	}
+	if extra := a.ExtraAnnotations(&s)["extraData"]; !strings.Contains(extra, `"k8s.namespace":"prod"`) {
+		t.Errorf("extraData lost the label: %s", extra)
 	}
 	for kpi, uses := range map[string]bool{"latency-p50": true, "latency-p99": true, KPIApdex: true, "latency-avg": false,
 		"latency-min": false, "latency-max": false, KPIRequestsPerSecond: false, KPIErrorsPerSecond: false, KPIErrorPercent: false} {
