@@ -235,8 +235,10 @@ resource "kloudfuse_alert" "slow_pages" {
     limit     = { direction = "top", count = 10 }
   }
 
-  # Nanoseconds: 2.5 seconds.
+  # The p75 is per step-sized bucket (20s for a 15m window); min fires only
+  # when every bucket in the window is over 2.5 seconds (nanoseconds).
   condition {
+    reducer   = "min"
     operator  = "gt"
     threshold = 2500000000
   }

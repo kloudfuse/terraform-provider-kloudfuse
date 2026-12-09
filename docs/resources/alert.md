@@ -250,8 +250,10 @@ resource "kloudfuse_alert" "slow_pages" {
     limit     = { direction = "top", count = 10 }
   }
 
-  # Nanoseconds: 2.5 seconds.
+  # The p75 is per step-sized bucket (20s for a 15m window); min fires only
+  # when every bucket in the window is over 2.5 seconds (nanoseconds).
   condition {
+    reducer   = "min"
     operator  = "gt"
     threshold = 2500000000
   }
@@ -294,7 +296,9 @@ Refused at plan time for logs: a query holding a detection stage (`outlier`, `an
 - `no_data_state` (String) State when the query returns no data: `NoData`, `Alerting`, `OK`, `KeepLast`, or `EvaluateAsZero` (threshold and outliers only: missing points count as 0).
 - `notification_settings` (Attributes) Grafana's simplified routing: the alert notifies `receiver` directly and the notification policy tree is skipped, so while this is set the `contact_points` labels don't route it. The alert editor writes it for a rule that names a direct receiver; import reads it so the first apply keeps that routing. The warning rule inherits it, unless `warning.contact_points` names anything other than this receiver alone. (see [below for nested schema](#nestedatt--notification_settings))
 - `outliers` (Block, Optional) Outlier detection (DBSCAN): alert when a series departs from its peers. The condition has no threshold. (see [below for nested schema](#nestedblock--outliers))
-- `rum` (Block, Optional) The RUM stream: an aggregate of one application's RUM events of one type (a count, a distinct count, or a statistic of a numeric measure), per group, over the alert's window, as the RUM query builder composes it. Threshold detection only. Alerts started from a RUM performance chart (error, crash, slow-render or frozen-frame rate) aren't supported. (see [below for nested schema](#nestedblock--rum))
+- `rum` (Block, Optional) The RUM stream: an aggregate of one application's RUM events of one type (a count, a distinct count, or a statistic of a numeric measure), per group, as the RUM query builder composes it. Threshold detection only. Alerts started from a RUM performance chart (error, crash, slow-render or frozen-frame rate) aren't supported.
+
+The aggregate is per time bucket, not over the whole window: the rule runs as a range query over `window` at the step the alert editor picks for it (20s for a window up to 1h15m, longer for longer windows), and rum-query-service aggregates each step-sized bucket. `condition.reducer` then reduces the window's buckets to one value: for a count, use `sum` to alert on the number of events in the window (the default, `last`, reads only the latest bucket). (see [below for nested schema](#nestedblock--rum))
 - `runbook_url` (String) Link to the runbook.
 - `summary` (String) One-line summary shown first on the alert and in notifications.
 - `traces` (Block, Optional) The traces stream: an aggregate of the spans matching the filters (a count, or a duration statistic), per group, as the traces query builder composes it. Threshold detection only. To watch one APM service, filter on `service_name` (or `service_hash`).
@@ -462,7 +466,7 @@ Optional:
 - `group_by` (List of String) Fields to aggregate per value of, e.g. `["view.url_path"]`.
 - `limit` (Object) The top or bottom N values of each group-by field, ranked by the aggregate: `{ direction = "top" | "bottom", count = 5 | 10 | 25 | 50 }`. Unset: top 10, as the builder does. (see [below for nested schema](#nestedatt--rum--limit))
 - `measure` (String) The field the aggregate is of, e.g. `view.loading_time` (numeric) or `session.id` (for `distinctcount`). RUM durations are in nanoseconds.
-- `roll_up` (String) The bucket width (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`); `auto` (default) sizes it from the window.
+- `roll_up` (String) The builder's bucket width (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`; `auto`, the default, sizes it from the window), kept for the editors. It doesn't change what the alert evaluates: at evaluation rum-query-service replaces it with the rule's step.
 
 <a id="nestedblock--rum--filter"></a>
 ### Nested Schema for `rum.filter`

@@ -600,9 +600,14 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 			},
 			"rum": schema.SingleNestedBlock{
 				MarkdownDescription: "The RUM stream: an aggregate of one application's RUM events of one type (a count, a " +
-					"distinct count, or a statistic of a numeric measure), per group, over the alert's window, as the RUM query " +
-					"builder composes it. Threshold detection only. Alerts started from a RUM performance chart (error, crash, " +
-					"slow-render or frozen-frame rate) aren't supported.",
+					"distinct count, or a statistic of a numeric measure), per group, as the RUM query builder composes it. " +
+					"Threshold detection only. Alerts started from a RUM performance chart (error, crash, slow-render or " +
+					"frozen-frame rate) aren't supported.\n\n" +
+					"The aggregate is per time bucket, not over the whole window: the rule runs as a range query over " +
+					"`window` at the step the alert editor picks for it (20s for a window up to 1h15m, longer for " +
+					"longer windows), and rum-query-service aggregates each step-sized bucket. `condition.reducer` " +
+					"then reduces the window's buckets to one value: for a count, use `sum` to alert on the number of " +
+					"events in the window (the default, `last`, reads only the latest bucket).",
 				Attributes: map[string]schema.Attribute{
 					"application": schema.StringAttribute{
 						MarkdownDescription: "The RUM application's id, e.g. `data.kloudfuse_rum_application.web.id`. Unset: every application.",
@@ -636,8 +641,9 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 						Optional:       true,
 					},
 					"roll_up": schema.StringAttribute{
-						MarkdownDescription: "The bucket width (`" + strings.Join(alerts.RollUps, "`, `") + "`); `auto` (default) sizes it " +
-							"from the window.",
+						MarkdownDescription: "The builder's bucket width (`" + strings.Join(alerts.RollUps, "`, `") + "`; `auto`, the " +
+							"default, sizes it from the window), kept for the editors. It doesn't change what the alert " +
+							"evaluates: at evaluation rum-query-service replaces it with the rule's step.",
 						Optional:   true,
 						Validators: []validator.String{oneOf(alerts.RollUps)},
 					},
