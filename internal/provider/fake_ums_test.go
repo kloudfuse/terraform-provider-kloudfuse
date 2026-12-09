@@ -33,9 +33,17 @@ type fakeUMS struct {
 	users    map[string]string // lower(email) -> email as stored
 	// userInfo holds name and role for users who have signed in.
 	userInfo map[string]*client.User
-	mappings map[mappingKey]bool
-	sas      []*fakeSA
-	nextID   int64
+	// serverAdmins are Grafana server admins: GET /users/{email} reports
+	// them as Admin whatever their org role, as UMS GetUserRole does.
+	serverAdmins map[string]bool
+	// failUserGets makes the next n GET /users/{email} fail as UMS does when
+	// Grafana is unreachable: 404 "User not found", with the user list
+	// failing with 500 right after.
+	failUserGets int
+	failUserList int
+	mappings     map[mappingKey]bool
+	sas          []*fakeSA
+	nextID       int64
 	// qp holds per-entity query priority rows: entityType|name -> class -> stream.
 	qp            map[string]client.QuerySlots
 	classDefaults client.QuerySlots
@@ -89,13 +97,27 @@ type fakeUMS struct {
 	// when a rename fails or its response is lost, so confirming the outcome
 	// fails too.
 	failTeamGetsAfterRenameError int
-	failTeamGets                 int
-	// claimAfterFirstGet: the first GET for this team name answers 404 and
-	// then creates the team, as if another apply claimed the name.
+	// failTeamGets makes the next n GET /groups/{name} fail as UMS does when
+	// Grafana is unreachable: 404 "Group not found", with the team list
+	// (GET /groups) failing with 500 right after.
+	failTeamGets int
+	failTeamList int
+	// claimAfterFirstGet: the first GET for this team name answers 404 (and
+	// the team list, which the client checks next, agrees) and then the team
+	// is created, as if another apply claimed the name.
 	claimAfterFirstGet string
 	// loseSADeleteResponses makes the next n service-account deletes take
 	// effect but answer 503 (a lost response the client could retry).
 	loseSADeleteResponses int
+	claimAfterList        string
+	// afterTeamPut runs once (under the lock) after the next successful
+	// PUT /groups/{name}, to change the server mid-apply as SSO sync or a UI
+	// user could.
+	afterTeamPut func(f *fakeUMS)
+	// afterNext runs a hook once (under the lock) after the next request
+	// matching "METHOD /escaped/path", to change the server between
+	// Terraform's plan and apply.
+	afterNext map[string]func(f *fakeUMS)
 }
 
 type fakeTeam struct {
@@ -124,16 +146,18 @@ func newFakeUMS(t *testing.T) *fakeUMS {
 		teams:           map[string]*fakeTeam{},
 		users:           map[string]string{},
 		userInfo:        map[string]*client.User{},
+		serverAdmins:    map[string]bool{},
 		mappings:        map[mappingKey]bool{},
 		qp:              map[string]client.QuerySlots{},
 		folders:         map[string]*client.Folder{},
 		folderKFObjects: map[string]bool{},
 		folderPerms:     map[string][]client.FolderPermissionItem{},
 		dashboards:      map[string]*fakeDashboard{},
+		// The shipped defaults (UMS migration 000011).
 		classDefaults: client.QuerySlots{
-			client.QueryClassInteractive: {"*": qslot("medium", 60000)},
-			client.QueryClassMachine:     {"*": qslot("low", 120000)},
-			client.QueryClassScheduled:   {"*": qslot("low", 300000)},
+			client.QueryClassInteractive: {"*": qslot("medium", 180000)},
+			client.QueryClassMachine:     {"*": qslot("low", 90000)},
+			client.QueryClassScheduled:   {"*": qslot("high", 50000)},
 		},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
@@ -150,6 +174,13 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer func() {
+		key := r.Method + " " + r.URL.EscapedPath()
+		if fn := f.afterNext[key]; fn != nil {
+			delete(f.afterNext, key)
+			fn(f)
+		}
+	}()
 
 	if r.Method != http.MethodGet && r.Header.Get(client.HeaderManagedBy) != "terraform" {
 		f.writesWithoutHeader++
@@ -326,6 +357,28 @@ func (f *fakeUMS) servePolicies(w http.ResponseWriter, r *http.Request, seg []st
 }
 
 func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []string) {
+	if len(seg) == 0 && r.Method == http.MethodGet {
+		if f.failTeamList > 0 {
+			f.failTeamList--
+			http.Error(w, "Failed to get groups", http.StatusInternalServerError)
+			return
+		}
+		out := struct {
+			Groups []client.Team `json:"groups"`
+			Total  int           `json:"total"`
+		}{Groups: []client.Team{}}
+		for n, t := range f.teams {
+			out.Groups = append(out.Groups, client.Team{Name: n, Email: t.email, MemberCount: len(t.members)})
+		}
+		sort.Slice(out.Groups, func(i, j int) bool { return out.Groups[i].Name < out.Groups[j].Name })
+		out.Total = len(out.Groups)
+		_ = json.NewEncoder(w).Encode(out)
+		if n := f.claimAfterList; n != "" {
+			f.claimAfterList = ""
+			f.teams[n] = &fakeTeam{members: map[string]client.TeamMember{}}
+		}
+		return
+	}
 	if len(seg) == 0 {
 		if r.Method != http.MethodPost {
 			f.unexpected(w, r)
@@ -369,13 +422,14 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 
 	if len(seg) == 1 && r.Method == http.MethodGet && name == f.claimAfterFirstGet {
 		f.claimAfterFirstGet = ""
-		f.teams[name] = &fakeTeam{members: map[string]client.TeamMember{}}
+		f.claimAfterList = name
 		http.Error(w, "Group not found", http.StatusNotFound)
 		return
 	}
 	if len(seg) == 1 && r.Method == http.MethodGet && f.failTeamGets > 0 {
 		f.failTeamGets--
-		http.Error(w, "Failed to get group", http.StatusInternalServerError)
+		f.failTeamList++
+		http.Error(w, "Group not found", http.StatusNotFound)
 		return
 	}
 
@@ -424,6 +478,10 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 			f.failTeamGets = f.failTeamGetsAfterRenameError
 			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
 			return
+		}
+		if fn := f.afterTeamPut; fn != nil {
+			f.afterTeamPut = nil
+			fn(f)
 		}
 		_ = json.NewEncoder(w).Encode(client.Team{Name: req.Name, Email: team.email})
 
@@ -561,6 +619,24 @@ func (f *fakeUMS) userMappings(email string) []string {
 // PUT 500 for an unknown user (as UMS does), DELETE 403 for the built-in
 // admin; /users/{email}/policies reads mappings by email.
 func (f *fakeUMS) serveUsers(w http.ResponseWriter, r *http.Request, seg []string) {
+	if len(seg) == 0 && r.Method == http.MethodGet {
+		if f.failUserList > 0 {
+			f.failUserList--
+			http.Error(w, "Failed to get users", http.StatusInternalServerError)
+			return
+		}
+		out := struct {
+			Users []client.User `json:"users"`
+			Total int           `json:"total"`
+		}{Users: []client.User{}}
+		for _, u := range f.userInfo {
+			out.Users = append(out.Users, *u) // the org role, even for server admins
+		}
+		sort.Slice(out.Users, func(i, j int) bool { return out.Users[i].Email < out.Users[j].Email })
+		out.Total = len(out.Users)
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
 	if len(seg) == 0 {
 		f.unexpected(w, r)
 		return
@@ -599,11 +675,21 @@ func (f *fakeUMS) serveUsers(w http.ResponseWriter, r *http.Request, seg []strin
 	}
 	switch r.Method {
 	case http.MethodGet:
+		if f.failUserGets > 0 {
+			f.failUserGets--
+			f.failUserList++
+			http.Error(w, "User not found", http.StatusNotFound)
+			return
+		}
 		if !ok {
 			http.Error(w, "User not found", http.StatusNotFound)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(u)
+		out := *u
+		if f.serverAdmins[email] {
+			out.Role = client.RoleAdmin
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	case http.MethodPut:
 		if !ok {
 			http.Error(w, "Failed to update user", http.StatusInternalServerError)
@@ -722,7 +808,9 @@ func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, s
 				SAs []client.ServiceAccount `json:"service-accounts"`
 			}{SAs: []client.ServiceAccount{}}
 			for _, sa := range f.sas {
-				out.SAs = append(out.SAs, sa.ServiceAccount)
+				listed := sa.ServiceAccount
+				listed.Login = "" // UMS GetServiceAccounts leaves the login out
+				out.SAs = append(out.SAs, listed)
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case http.MethodPost:
@@ -747,7 +835,9 @@ func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, s
 			}}
 			f.sas = append(f.sas, sa)
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(sa.ServiceAccount)
+			created := sa.ServiceAccount
+			created.Login = "" // UMS CreateServiceAccount leaves it out too
+			_ = json.NewEncoder(w).Encode(created)
 		default:
 			f.unexpected(w, r)
 		}
