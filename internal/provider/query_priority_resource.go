@@ -97,7 +97,10 @@ func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaR
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Query priority and timeout set directly on a user, team or service account. The resource " +
 			"owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's " +
-			"own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`).",
+			"own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`).\n\n" +
+			"Creating the resource fails if the entity already has rows (set in the UI, say); import them instead. " +
+			"A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects " +
+			"them as an unknown user (unlike `kloudfuse_user` policies, which can be assigned in advance).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "`<entity_type>/<entity_name>`.",
@@ -179,7 +182,7 @@ func (r *QueryPriorityResource) Create(ctx context.Context, req resource.CreateR
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return !resp.Diagnostics.HasError()
 	}
-	r.apply(ctx, &plan, saved, &resp.Diagnostics)
+	r.apply(ctx, &plan, true, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -223,7 +226,7 @@ func (r *QueryPriorityResource) Update(ctx context.Context, req resource.UpdateR
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return !resp.Diagnostics.HasError()
 	}
-	r.apply(ctx, &plan, saved, &resp.Diagnostics)
+	r.apply(ctx, &plan, false, saved, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -266,8 +269,10 @@ func (r *QueryPriorityResource) ImportState(ctx context.Context, req resource.Im
 }
 
 // apply makes the entity's rows exactly the planned slots, then reads them
-// back into the model.
-func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityResourceModel, saved func() bool, diags *diag.Diagnostics) {
+// back into the model. On create it refuses an entity that already has rows
+// (set in the UI, or by another configuration) rather than overwriting
+// them, since the plan only showed additions.
+func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityResourceModel, create bool, saved func() bool, diags *diag.Diagnostics) {
 	entityType, name := entityTypes[plan.EntityType.ValueString()], plan.EntityName.ValueString()
 
 	// UMS checks service accounts exist with a substring search
@@ -288,6 +293,13 @@ func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityRe
 	have, err := r.client.GetQueryPriority(ctx, entityType, name)
 	if err != nil {
 		diags.AddError("Failed to read query priority", err.Error())
+		return
+	}
+	if create && len(slotsFromAPI(have)) > 0 {
+		id := plan.EntityType.ValueString() + "/" + name
+		diags.AddError("Query priority already exists",
+			fmt.Sprintf("The %s %q already has query priority rows. To manage them, import them with: "+
+				"terraform import <address> %q", plan.EntityType.ValueString(), name, id))
 		return
 	}
 	want := slotsFromSet(ctx, plan.Slots, diags)

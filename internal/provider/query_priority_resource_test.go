@@ -343,14 +343,14 @@ func TestQueryClassDefaultsResource_ReadBackFailureKeepsState(t *testing.T) {
 			},
 			{
 				// Tracked (tainted) despite the failure: Terraform plans a
-				// replace, not a create, and removing the extra row from config
-				// removes it from the server.
-				Config: cdConfig(ums.URL(), ``),
+				// replace, not a create, and the replacement adopts the rows
+				// the failed apply wrote, since they match the plan.
+				Config: cfg,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(cdAddr, plancheck.ResourceActionReplace),
 				}},
 				Check: expectStrings("defaults", ums.defaultRows,
-					"interactive/*=medium,60000", "machine/*=low,120000", "scheduled/*=low,300000"),
+					"interactive/*=medium,60000", "interactive/metrics=high,120000", "machine/*=low,120000", "scheduled/*=low,300000"),
 			},
 		},
 	})
@@ -395,13 +395,71 @@ func TestQueryClassDefaultsResource_LostPutResponseKeepsState(t *testing.T) {
 				ExpectError: regexp.MustCompile(`Failed to update class defaults`),
 			},
 			{
-				Config: cdConfig(ums.URL(), ``),
+				Config: cfg,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(cdAddr, plancheck.ResourceActionReplace),
 				}},
 				Check: expectStrings("defaults", ums.defaultRows,
-					"interactive/*=medium,60000", "machine/*=low,120000", "scheduled/*=low,300000"),
+					"interactive/*=medium,60000", "interactive/metrics=high,120000", "machine/*=low,120000", "scheduled/*=low,300000"),
 			},
 		},
+	})
+}
+
+// Create refuses an entity that already has rows (set in the UI, say)
+// instead of silently overwriting them, and suggests importing.
+func TestQueryPriorityResource_CreateExistingSuggestsImport(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.createTeam("payments", "")
+	ums.setQPRow(client.EntityTypeTeam, "payments", client.QueryClassInteractive, "*", qslot("blocked", 1000))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "team"
+  entity_name = "payments"
+  slots = [{ class = "interactive", stream = "*", priority = "high" }]
+}
+`,
+			ExpectError: regexp.MustCompile(`(?s)already has query priority rows.*terraform import <address> "team/payments"`),
+		}},
+	})
+	if r := ums.qpRows(client.EntityTypeTeam, "payments"); len(r) != 1 || r[0] != "interactive/*=blocked,1000" {
+		t.Errorf("rows = %v, want them untouched", r)
+	}
+}
+
+// Create refuses class defaults changed from the shipped values, unless they
+// already match the configuration.
+func TestQueryClassDefaultsResource_CreateCustomizedSuggestsImport(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) { f.classDefaults[client.QueryClassMachine]["*"] = qslot("low", 120000) })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [
+    { class = "interactive", stream = "*", priority = "medium", timeout_ms = 180000 },
+    { class = "machine", stream = "*", priority = "low", timeout_ms = 90000 },
+    { class = "scheduled", stream = "*", priority = "high", timeout_ms = 50000 },
+  ]
+}
+`,
+			ExpectError: regexp.MustCompile(`(?s)changed from the values Kloudfuse ships with.*terraform import <address> "class-defaults"`),
+		}, {
+			// Matching the customized values adopts them.
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [
+    { class = "interactive", stream = "*", priority = "medium", timeout_ms = 180000 },
+    { class = "machine", stream = "*", priority = "low", timeout_ms = 120000 },
+    { class = "scheduled", stream = "*", priority = "high", timeout_ms = 50000 },
+  ]
+}
+`,
+			Check: resource.TestCheckResourceAttr(cdAddr, "id", "class-defaults"),
+		}},
 	})
 }

@@ -109,10 +109,11 @@ func newFakeUMS(t *testing.T) *fakeUMS {
 		users:    map[string]string{},
 		mappings: map[mappingKey]bool{},
 		qp:       map[string]client.QuerySlots{},
+		// The shipped defaults (UMS migration 000011).
 		classDefaults: client.QuerySlots{
-			client.QueryClassInteractive: {"*": qslot("medium", 60000)},
-			client.QueryClassMachine:     {"*": qslot("low", 120000)},
-			client.QueryClassScheduled:   {"*": qslot("low", 300000)},
+			client.QueryClassInteractive: {"*": qslot("medium", 180000)},
+			client.QueryClassMachine:     {"*": qslot("low", 90000)},
+			client.QueryClassScheduled:   {"*": qslot("high", 50000)},
 		},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
