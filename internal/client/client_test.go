@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -243,6 +244,19 @@ func TestGetCapabilities(t *testing.T) {
 		var unsupported *ErrCapabilitiesUnsupported
 		if !errors.As(err, &unsupported) {
 			t.Fatalf("err = %v, want ErrCapabilitiesUnsupported", err)
+		}
+	})
+	t.Run("404 names the full URL", func(t *testing.T) {
+		srv := httptest.NewServer(http.NotFoundHandler())
+		defer srv.Close()
+		c, err := New(Config{URL: srv.URL + "/kfuse", HTTPClient: srv.Client(), MaxRetries: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.GetCapabilities(context.Background())
+		var unsupported *ErrCapabilitiesUnsupported
+		if !errors.As(err, &unsupported) || !strings.Contains(err.Error(), srv.URL+"/kfuse/config/graph/api") {
+			t.Fatalf("err = %v, want ErrCapabilitiesUnsupported naming the full URL", err)
 		}
 	})
 	t.Run("missing query (200 with errors)", func(t *testing.T) {
