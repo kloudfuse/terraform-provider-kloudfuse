@@ -45,7 +45,8 @@ resource "kloudfuse_service_account" "test" {
 					resource.TestCheckResourceAttr(saAddr, "id", "ci deploy"),
 					resource.TestCheckResourceAttr(saAddr, "role", "Admin"),
 					resource.TestCheckResourceAttr(saAddr, "disabled", "false"),
-					resource.TestCheckResourceAttrSet(saAddr, "login"),
+					// The list doesn't return the login; it comes from the by-name GET.
+					resource.TestCheckResourceAttr(saAddr, "login", "sa-1-ci-deploy"),
 					resource.TestCheckResourceAttrSet(saAddr, "grafana_id"),
 					expectStrings("mappings", func() []string { return ums.saMappings("ci deploy") }, "logs-read"),
 				),
@@ -174,6 +175,8 @@ func TestServiceAccountResource_NameValidation(t *testing.T) {
 		"leading":  {" ci", `must not start or end with whitespace`},
 		"trailing": {"ci ", `must not start or end with whitespace`},
 		"nbsp":     {"\u00a0x", `must not start or end with whitespace`},
+		"dot":      {".", `value must be none of`},
+		"dot dot":  {"..", `value must be none of`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{
@@ -514,6 +517,9 @@ func TestServiceAccountTokenResource_ImportIDStrict(t *testing.T) {
 		"extra slash":   "ci/deploy/extra",
 		"leading space": " ci/deploy",
 		"empty token":   "ci/",
+		"dot token":     "ci/.",
+		"dot-dot token": "ci/..",
+		"dot-dot sa":    "../deploy",
 	} {
 		t.Run(name, func(t *testing.T) {
 			ums := newFakeUMS(t)
@@ -626,4 +632,62 @@ resource "kloudfuse_service_account_token" "test" {
 			})
 		})
 	}
+}
+
+// role and policies left out of config are planned from state. A change on
+// the server after the last refresh (made in the UI, say) is neither undone
+// by an update of another attribute nor reported as an inconsistent result;
+// the next refresh shows it.
+func TestServiceAccountResource_UnconfiguredChangedBeforeApply(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.setPolicy(client.Policy{Name: "ui-policy", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs"}}}})
+	cfg := func(disabled string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_service_account" "test" {
+  name     = "bot"
+  disabled = ` + disabled + `
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("false"), Check: resource.TestCheckResourceAttr(saAddr, "role", client.RoleViewer)},
+			{
+				// The plan's refresh reads the policies last; change the
+				// server right after it, before the apply.
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) {
+						f.afterNext = map[string]func(*fakeUMS){"GET /rbac/service-accounts/bot/policies": func(f *fakeUMS) {
+							for _, sa := range f.sas {
+								if sa.Name == "bot" {
+									sa.Role = client.RoleEditor
+								}
+							}
+							f.mappings[mappingKey{"ui-policy", client.EntityTypeServiceAccount, "bot"}] = true
+						}}
+					})
+				},
+				Config: cfg("true"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					func(*terraform.State) error {
+						sa, _ := ums.sa("bot")
+						if sa.Role != client.RoleEditor || !sa.IsDisabled {
+							return fmt.Errorf("server has role=%s disabled=%v, want Editor/true", sa.Role, sa.IsDisabled)
+						}
+						return nil
+					},
+					expectStrings("mappings untouched", func() []string { return ums.saMappings("bot") }, "ui-policy"),
+				),
+			},
+			{
+				Config: cfg("true"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(saAddr, "role", client.RoleEditor),
+					resource.TestCheckResourceAttr(saAddr, "policies.#", "1"),
+				),
+			},
+		},
+	})
 }

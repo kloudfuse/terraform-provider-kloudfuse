@@ -19,6 +19,29 @@ type fakeRateControl struct {
 	rules map[string][]client.RateControlLabelRule
 	// ops logs each write, "<field> <stream>", in order.
 	ops []string
+	// dropped logs, after each write, the label rules that route to a class
+	// the stream's policy lacks, whose traffic the ingester drops
+	// (RequestRateLimitStrategy.Action answers Drop for an unknown class
+	// once a policy with an ingestion rate exists).
+	dropped []string
+}
+
+// noteDrops records the stream's rules that route to a class its policy
+// lacks, after a write.
+func (s *fakeRateControl) noteDrops(stream string) {
+	p := s.policies[stream]
+	if p == nil || p.IngestionRate == 0 {
+		return
+	}
+	has := map[string]bool{client.RateControlDefaultClass: true}
+	for _, c := range p.CustomClasses {
+		has[c.Name] = true
+	}
+	for _, r := range s.rules[stream] {
+		if !has[r.ClassName] {
+			s.dropped = append(s.dropped, fmt.Sprintf("after %s: %s rules route to missing class %q", s.ops[len(s.ops)-1], stream, r.ClassName))
+		}
+	}
 }
 
 func (f *fakeUMS) rateControl() *fakeRateControl {
@@ -95,6 +118,7 @@ func init() {
 		s := f.rateControl()
 		s.policies[p.StreamType] = &p
 		s.ops = append(s.ops, "addOrUpdateRateControlPolicy "+p.StreamType)
+		s.noteDrops(p.StreamType)
 		return p, nil
 	})
 	registerConfigOp("addOrUpdateRateControlClassLabelRules", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
@@ -130,6 +154,7 @@ func init() {
 		s := f.rateControl()
 		s.rules[in.StreamType] = in.LabelRules
 		s.ops = append(s.ops, "addOrUpdateRateControlClassLabelRules "+in.StreamType)
+		s.noteDrops(in.StreamType)
 		return map[string]any{"streamType": in.StreamType, "labelRules": in.LabelRules}, nil
 	})
 	registerConfigOp("deleteRateControlPolicy", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
@@ -141,6 +166,7 @@ func init() {
 		_, had := s.policies[st]
 		delete(s.policies, st)
 		s.ops = append(s.ops, "deleteRateControlPolicy "+st)
+		s.noteDrops(st)
 		return had, nil
 	})
 	registerConfigOp("deleteRateControlClassLabelRules", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
@@ -152,6 +178,7 @@ func init() {
 		_, had := s.rules[st]
 		delete(s.rules, st)
 		s.ops = append(s.ops, "deleteRateControlClassLabelRules "+st)
+		s.noteDrops(st)
 		return had, nil
 	})
 }

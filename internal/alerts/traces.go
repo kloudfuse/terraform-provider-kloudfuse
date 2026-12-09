@@ -726,7 +726,7 @@ func rollupWindowToSeconds(token string) int64 {
 
 // builderExpr is the traces builder's JSON for t, as an ordered object.
 func (t Traces) builderExpr() *jsObject {
-	cs := chips(t.Filters)
+	cs := chips(joinRegexAlternatives(t.Filters))
 	o := newJSObject()
 	measure := any(nil)
 	if t.Measure != "" {
@@ -789,7 +789,7 @@ func (t Traces) builderExpr() *jsObject {
 
 // readBuilderFilters is the filters the query reads from the builder JSON.
 func (t Traces) readBuilderFilters() []*traceFilter {
-	cs := chips(t.Filters)
+	cs := chips(joinRegexAlternatives(t.Filters))
 	objs := builderFilters(cs)
 	if t.ErrorsOnly {
 		objs = errorsOnlyFilters(cs)
@@ -912,8 +912,8 @@ func (t Traces) Validate(s *Spec) []error {
 	}
 	// Written unescaped into the query, as the editor writes them.
 	for _, name := range append([]string{t.Measure}, t.GroupBy...) {
-		if strings.ContainsAny(name, "\"\\\n\r") {
-			add("traces: %q can't be a measure or group-by: the query names it unquoted-escaped, so a quote, backslash or line break would break it", name)
+		if unsafeQueryName(name) {
+			add("traces: %q can't be a measure or group-by: the query names it unescaped, so a quote, backslash or control character would break it", name)
 		}
 	}
 	for _, g := range t.GroupBy {
@@ -1030,7 +1030,11 @@ func readTraces(s *Spec, ann map[string]string, expr string) error {
 		case f.operator == "regex" && f.isExclude:
 			t.Filters = append(t.Filters, Filter{Attribute: f.name, Operator: FilterNotRegex, Values: []string{value}})
 		case f.operator == "regex":
-			t.Filters = append(t.Filters, Filter{Attribute: f.name, Operator: FilterRegex, Values: []string{value}})
+			values := []string{value}
+			if alts := splitRegexAlternatives(value); alts != nil {
+				values = alts
+			}
+			t.Filters = append(t.Filters, Filter{Attribute: f.name, Operator: FilterRegex, Values: values})
 		case f.isExclude:
 			t.Filters = append(t.Filters, Filter{Attribute: f.name, Operator: FilterNeq, Values: []string{value}})
 		default:

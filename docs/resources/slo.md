@@ -56,7 +56,7 @@ resource "kloudfuse_slo" "ingest_success" {
 ### Required
 
 - `name` (String) Name: letters, digits and underscores, as the SLO editor requires. Changing it replaces the SLO.
-- `objective` (Number) The objective, as a percentage, for example `99.9`.
+- `objective` (Number) The objective, as a percentage above 0 and below 100, for example `99.9`.
 - `type` (String) `Availability` (the share of requests without errors) or `Latency` (the share faster than `latency_threshold`) for an APM `service`, or `Custom` (good over total events, from the two SLI queries). Changing it replaces the SLO.
 
 ### Optional
@@ -64,13 +64,13 @@ resource "kloudfuse_slo" "ingest_success" {
 - `annotations` (Map of String) Annotations added to the SLO's alert rules. Keys are letters, digits and underscores, not starting with a digit. `Kloudfuse_Source` is reserved: the provider sets it, as the editor does.
 - `contact_points` (Set of String) Contact points the SLO's alerts notify, by name, for example `kloudfuse_contact_point.oncall.name`.
 - `description` (String) Description.
-- `folder` (String) Uid of the folder to file the SLO in. Kloudfuse creates the SLO's alert folder inside it (named after the service, or `customSLO`). Unset, the alert folder is at the root.
+- `folder` (String) Uid of the folder to file the SLO in. Kloudfuse creates the SLO's alert folder inside it (named after the service, or `customSLO`). Unset, the alert folder is at the root. Needs folder mapping: where it's off, Kloudfuse files the alert folder at the root whatever is set, and the provider refuses `folder`.
 - `good_events_query` (String) For `Custom`: the PromQL query for good events. Write each range as `[{{.time_window}}]`, exactly, which Kloudfuse replaces with the window it evaluates (as the SLO editor does with a range you type).
 - `labels` (Map of String) Labels added to the SLO's alert rules. Keys are lowercase letters, digits and underscores, not starting with a digit (the form the editor saves them in). `category`, `slo_id`, `slo_name`, `slo_service`, `slo_window` and keys starting with `kf_` or `__` are reserved.
 - `latency_threshold` (Number) For `Latency`: the duration, in milliseconds, above which a request counts as bad.
 - `matchers` (String) For `Availability` and `Latency`: extra filters on the service's spans, as the editor writes them, for example `span_name="POST /checkout"`.
 - `service` (Object) For `Availability` and `Latency`: the APM service, usually a `kloudfuse_apm_service` data source (`service = data.kloudfuse_apm_service.checkout`). Its `name` and `hash` are used. Changing it replaces the SLO. (see [below for nested schema](#nestedatt--service))
-- `time_window` (Number) The window, in days: `7` (the default) or `30`, or `1` where short windows are enabled. Changing it replaces the SLO.
+- `time_window` (Number) The window, in days: `7` (the default) or `30`, or `1` where short windows are enabled (Kloudfuse would store `1` as `7` elsewhere, so the provider refuses it there). Changing it replaces the SLO.
 - `total_events_query` (String) For `Custom`: the PromQL query for total events, with each range as `[{{.time_window}}]`.
 
 ### Read-Only

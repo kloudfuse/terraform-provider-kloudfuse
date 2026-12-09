@@ -54,7 +54,14 @@ func (r *ScheduledViewResource) Schema(ctx context.Context, req resource.SchemaR
 		MarkdownDescription: "A scheduled view, as Logs > Scheduled Views creates it: Kloudfuse evaluates a FuseQL " +
 			"aggregation continuously, from `start_time` on, and stores the result as a view that queries can read " +
 			"much faster than the raw logs (`view=<view_name>`). A view's query can't be edited: changing " +
-			"`view_name`, `query` or `start_time` replaces the view, and its stored results start over.",
+			"`view_name`, `query` or `start_time` replaces the view, which evaluates again from `start_time`.\n\n" +
+			"Destroying a view deletes only its definition. The results it already stored stay in Kloudfuse's " +
+			"views table until that table's retention removes them, but can't be queried once the view is gone. A " +
+			"replacement that keeps `view_name` (a new `query` or `start_time`) creates a view of the same name, and " +
+			"queries of a view read the stored rows by name: rows the old query stored show alongside the new " +
+			"view's for the time they cover. Give the view a new `view_name` along with a new query to keep the " +
+			"two apart. To guard a view whose results take long to rebuild against an accidental destroy or " +
+			"replacement, add `lifecycle { prevent_destroy = true }`.",
 		Attributes: map[string]schema.Attribute{
 			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
@@ -160,7 +167,7 @@ func (r *ScheduledViewResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_scheduled_view", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_scheduled_view", req, &resp.Diagnostics)
 }
 
 func (r *ScheduledViewResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -279,7 +286,11 @@ func (r *ScheduledViewResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 	if v == nil || v.Name == "" {
-		resp.State.RemoveResource(ctx)
+		if goneFromState(ctx, r.client, client.ManagedTypeScheduledView, state.ID.ValueString(), "scheduled view",
+			"logs-query-service answers the same for a scheduled view the token can't see (its folder's "+
+				"permissions).", &resp.Diagnostics) {
+			resp.State.RemoveResource(ctx)
+		}
 		return
 	}
 	state.applyScheduledView(v)
