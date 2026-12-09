@@ -319,8 +319,8 @@ func (r *ServiceAccountResource) applyPolicies(ctx context.Context,
 }
 
 // readInto fills the model from the server. It returns false (without an
-// error) if the account doesn't exist. Reads only use the list and the
-// policy-mapping endpoints, which match names exactly.
+// error) if the account doesn't exist. The account is found with the list
+// and the policy-mapping endpoints, which match names exactly.
 func (r *ServiceAccountResource) readInto(ctx context.Context, name string, m *ServiceAccountResourceModel, diags *diag.Diagnostics) bool {
 	sa, err := r.client.FindServiceAccount(ctx, name)
 	if err != nil {
@@ -339,10 +339,31 @@ func (r *ServiceAccountResource) readInto(ctx context.Context, name string, m *S
 	m.Name = types.StringValue(sa.Name)
 	m.Role = types.StringValue(sa.Role)
 	m.Disabled = types.BoolValue(sa.IsDisabled)
-	m.Login = types.StringValue(sa.Login)
+	m.Login = types.StringValue(r.login(ctx, sa, m, diags))
 	m.GrafanaID = types.Int64Value(sa.LocalGrafanaID)
 	m.Policies = stringSet(policies, diags)
 	return true
+}
+
+// login returns the account's Grafana login. The list endpoint doesn't
+// return it (UMS GetServiceAccounts leaves it out), so it comes from the
+// by-name GET, used only if it resolves to this account (it matches names
+// loosely, bugzilla#1831). The login never changes for an account (a new
+// name replaces the account), so a known one is kept without asking again.
+func (r *ServiceAccountResource) login(ctx context.Context, sa *client.ServiceAccount, m *ServiceAccountResourceModel, diags *diag.Diagnostics) string {
+	if prior := m.Login.ValueString(); prior != "" && m.GrafanaID.ValueInt64() == sa.LocalGrafanaID {
+		return prior
+	}
+	got, err := r.client.GetServiceAccountByName(ctx, sa.Name)
+	if err != nil {
+		diags.AddWarning("Couldn't read the service account's login",
+			fmt.Sprintf("Reading %q by name failed, so login is left empty for now: %s", sa.Name, err))
+		return ""
+	}
+	if got.LocalGrafanaID != sa.LocalGrafanaID {
+		return "" // resolves to another account; CheckResolves reports it on writes
+	}
+	return got.Login
 }
 
 func stringOrNull(s types.String) types.String {

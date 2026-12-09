@@ -539,7 +539,9 @@ func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, s
 				SAs []client.ServiceAccount `json:"service-accounts"`
 			}{SAs: []client.ServiceAccount{}}
 			for _, sa := range f.sas {
-				out.SAs = append(out.SAs, sa.ServiceAccount)
+				listed := sa.ServiceAccount
+				listed.Login = "" // UMS GetServiceAccounts leaves the login out
+				out.SAs = append(out.SAs, listed)
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case http.MethodPost:
@@ -564,7 +566,9 @@ func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, s
 			}}
 			f.sas = append(f.sas, sa)
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(sa.ServiceAccount)
+			created := sa.ServiceAccount
+			created.Login = "" // UMS CreateServiceAccount leaves it out too
+			_ = json.NewEncoder(w).Encode(created)
 		default:
 			f.unexpected(w, r)
 		}

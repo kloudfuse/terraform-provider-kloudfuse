@@ -45,7 +45,8 @@ resource "kloudfuse_service_account" "test" {
 					resource.TestCheckResourceAttr(saAddr, "id", "ci deploy"),
 					resource.TestCheckResourceAttr(saAddr, "role", "Admin"),
 					resource.TestCheckResourceAttr(saAddr, "disabled", "false"),
-					resource.TestCheckResourceAttrSet(saAddr, "login"),
+					// The list doesn't return the login; it comes from the by-name GET.
+					resource.TestCheckResourceAttr(saAddr, "login", "sa-1-ci-deploy"),
 					resource.TestCheckResourceAttrSet(saAddr, "grafana_id"),
 					expectStrings("mappings", func() []string { return ums.saMappings("ci deploy") }, "logs-read"),
 				),
