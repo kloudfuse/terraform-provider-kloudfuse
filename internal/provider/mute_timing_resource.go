@@ -265,7 +265,15 @@ func (r *MuteTimingResource) Update(ctx context.Context, req resource.UpdateRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.UpdateMuteTiming(ctx, plan.toAPI()); err != nil {
+	mt := plan.toAPI()
+	// The current provenance picks the write's headers (see the client).
+	cur, err := r.client.GetMuteTiming(ctx, mt.Name)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to update mute timing", err.Error())
+		return
+	}
+	mt.Provenance = cur.Provenance
+	if err := r.client.UpdateMuteTiming(ctx, mt); err != nil {
 		resp.Diagnostics.AddError("Failed to update mute timing", err.Error())
 		return
 	}
@@ -281,6 +289,14 @@ func (r *MuteTimingResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 	name := state.Name.ValueString()
+	cur, err := r.client.GetMuteTiming(ctx, name)
+	if client.IsNotFound(err) {
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to delete mute timing", err.Error())
+		return
+	}
 	// Grafana refuses to delete a mute timing a route still names, so take it
 	// off every route first, as the UI does, remembering which routes had it.
 	var detached []string
@@ -294,7 +310,7 @@ func (r *MuteTimingResource) Delete(ctx context.Context, req resource.DeleteRequ
 		resp.Diagnostics.AddError("Failed to remove the mute timing from notification routes", err.Error())
 		return
 	}
-	if err := r.client.DeleteMuteTiming(ctx, name); err != nil && !client.IsNotFound(err) {
+	if err := r.client.DeleteMuteTiming(ctx, name, cur.Provenance); err != nil && !client.IsNotFound(err) {
 		detail := fmt.Sprintf("%s. If alert rules use it (Grafana's simplified routing), remove it from them first.", err)
 		// Put it back on the routes it was taken off, so suppression keeps
 		// working while the mute timing still exists. Routes with an identical

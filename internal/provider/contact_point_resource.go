@@ -398,6 +398,7 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 					resp.Diagnostics.AddError("Failed to update contact point integration", rollback(err))
 					return
 				}
+				ci.Provenance = cur.Provenance
 				// A rollback candidate before the write: a failure after Grafana
 				// applied it (lost response) must still be undone. Renaming an
 				// integration that wasn't renamed back to its own name is harmless.

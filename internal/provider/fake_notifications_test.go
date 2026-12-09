@@ -22,7 +22,12 @@ import (
 //     be deleted;
 //   - a policy tree naming an unknown receiver or mute timing is refused;
 //   - mute timing ranges are stored in Alertmanager's text form, not as sent
-//     (see amCanonical).
+//     (see amCanonical);
+//   - provenance: a write with X-Disable-Provenance stores none, one without
+//     stores "api"; a contact point can't change provenance unless it has
+//     none (500, contactpoints.go UpdateContactPoint), and a mute timing
+//     can't move from a provenance to none on update or delete (403,
+//     ValidateProvenanceRelaxed).
 type fakeNotifications struct {
 	integrations []*client.ContactPointIntegration
 	tree         client.PolicyTree
@@ -244,6 +249,7 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 			return
 		}
 		n.keepSecrets(&ci, nil)
+		ci.Provenance = requestedProvenance(r)
 		n.integrations = append(n.integrations, &ci)
 		writeJSON(w, http.StatusAccepted, n.redacted(&ci))
 	case len(seg) == 1 && r.Method == http.MethodPut:
@@ -263,6 +269,12 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid body"})
 			return
 		}
+		if want := requestedProvenance(r); stored.Provenance != want && stored.Provenance != "" {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"message": fmt.Sprintf("cannot change provenance from '%s' to '%s'", stored.Provenance, want)})
+			return
+		}
+		ci.Provenance = requestedProvenance(r)
 		n.keepSecrets(&ci, stored)
 		lose := n.loseContactPointPutResponse
 		n.loseContactPointPutResponse = false
@@ -416,7 +428,7 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 			writeJSON(w, http.StatusConflict, map[string]string{"message": "a mute timing with this name already exists"})
 			return
 		}
-		mt.Version = "v1"
+		mt.Version, mt.Provenance = "v1", requestedProvenance(r)
 		n.muteTimings[mt.Name] = amCanonical(mt)
 		writeJSON(w, http.StatusCreated, mt)
 	case len(seg) == 1 && r.Method == http.MethodGet:
@@ -427,8 +439,14 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 		}
 		writeJSON(w, http.StatusOK, mt)
 	case len(seg) == 1 && r.Method == http.MethodPut:
-		if _, ok := n.muteTimings[seg[0]]; !ok {
+		cur, ok := n.muteTimings[seg[0]]
+		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"message": "mute timing not found"})
+			return
+		}
+		if cur.Provenance != "" && requestedProvenance(r) == "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"message": "Resource with provenance status '" +
+				cur.Provenance + "' cannot be managed via API that handles resources with provenance status 'none'"})
 			return
 		}
 		var mt client.MuteTiming
@@ -436,12 +454,18 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid mute timing"})
 			return
 		}
-		mt.Name, mt.Version = seg[0], "v2"
+		mt.Name, mt.Version, mt.Provenance = seg[0], "v2", requestedProvenance(r)
 		n.muteTimings[seg[0]] = amCanonical(mt)
 		writeJSON(w, http.StatusAccepted, mt)
 	case len(seg) == 1 && r.Method == http.MethodDelete:
-		if _, ok := n.muteTimings[seg[0]]; !ok {
+		cur, ok := n.muteTimings[seg[0]]
+		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"message": "mute timing not found"})
+			return
+		}
+		if cur.Provenance != "" && requestedProvenance(r) == "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"message": "Resource with provenance status '" +
+				cur.Provenance + "' cannot be managed via API that handles resources with provenance status 'none'"})
 			return
 		}
 		if n.refuseMuteDelete {
@@ -510,6 +534,15 @@ func amCanonical(mt client.MuteTiming) client.MuteTiming {
 		out.TimeIntervals = append(out.TimeIntervals, ti)
 	}
 	return out
+}
+
+// requestedProvenance is the provenance Grafana's provisioning API writes
+// for the request (determineProvenance).
+func requestedProvenance(r *http.Request) string {
+	if _, disabled := r.Header["X-Disable-Provenance"]; disabled {
+		return ""
+	}
+	return "api"
 }
 
 // templateUID derives a uid from the title, as Grafana does (its exact

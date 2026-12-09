@@ -569,6 +569,84 @@ resource "kloudfuse_contact_point" "test" {
 	})
 }
 
+// Objects provisioned through the API (provenance "api") and then imported
+// can be updated and destroyed: Grafana refuses to move them to provenance
+// none, so those writes go without X-Disable-Provenance and keep "api".
+func TestNotifications_ImportedAPIProvenance(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withNotif(func(n *fakeNotifications) {
+		n.integrations = append(n.integrations, &client.ContactPointIntegration{
+			UID: "api-made", Name: "api-hook", Type: "webhook", Provenance: "api",
+			Settings: map[string]any{"httpMethod": "POST", "url": "https://hooks.test/kept"},
+		})
+		client.UpsertContactPointRoute(n.tree, "api-hook", nil)
+		n.muteTimings["api-mute"] = client.MuteTiming{Name: "api-mute", Provenance: "api",
+			TimeIntervals: []client.TimeInterval{{Weekdays: []string{"monday"}}}}
+	})
+	cfg := func(method, day string) string {
+		return providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "api-hook"
+}
+import {
+  to = kloudfuse_mute_timing.test
+  id = "api-mute"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "api-hook"
+  integration {
+    type     = "webhook"
+    settings = jsonencode({ httpMethod = "` + method + `" })
+  }
+}
+resource "kloudfuse_mute_timing" "test" {
+  name = "api-mute"
+  interval {
+    weekdays = ["` + day + `"]
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			var cps int
+			var mt bool
+			ums.withNotif(func(n *fakeNotifications) {
+				_, mt = n.muteTimings["api-mute"]
+				for _, ci := range n.integrations {
+					if ci.Name == "api-hook" {
+						cps++
+					}
+				}
+			})
+			if cps != 0 || mt {
+				return fmt.Errorf("left behind: %d integrations, mute timing %v", cps, mt)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("PUT", "tuesday"),
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("api-hook")
+					var mt client.MuteTiming
+					ums.withNotif(func(n *fakeNotifications) { mt = n.muteTimings["api-mute"] })
+					if len(ints) != 1 || ints[0].Settings["httpMethod"] != "PUT" || ints[0].Provenance != "api" ||
+						ints[0].Settings["url"] != "https://hooks.test/kept" {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					if mt.TimeIntervals[0].Weekdays[0] != "tuesday" || mt.Provenance != "api" {
+						return fmt.Errorf("mute timing = %+v", mt)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
 func TestContactPoint_ExistingNameRefused(t *testing.T) {
 	ums := newFakeUMS(t)
 	resource.UnitTest(t, resource.TestCase{

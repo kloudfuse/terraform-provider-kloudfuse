@@ -19,7 +19,11 @@ import (
 //
 // Writes send X-Disable-Provenance, as firebird does, so the objects stay
 // editable in the UI (the "Managed by Terraform" lock, not Grafana
-// provenance, is what protects Terraform's objects).
+// provenance, is what protects Terraform's objects). An object that already
+// has a provenance (provisioned through the API or from files, then
+// imported) is written without it: Grafana refuses to move a contact point
+// or mute timing from a provenance to none, so the write keeps the stored
+// provenance instead, as PutPolicyTree does for the tree.
 
 const (
 	headerDisableProvenance = "X-Disable-Provenance"
@@ -27,6 +31,16 @@ const (
 )
 
 var disableProvenance = map[string]string{headerDisableProvenance: "true"}
+
+// provenanceHeaders: X-Disable-Provenance unless the object already has a
+// provenance. Without the header Grafana writes provenance "api", which it
+// accepts over a stored "api" (a "file" object stays read-only to the API).
+func provenanceHeaders(stored string) map[string]string {
+	if stored == "" || stored == "none" {
+		return disableProvenance
+	}
+	return nil
+}
 
 // ContactPointIntegration is one integration (Grafana's "embedded contact
 // point"). A contact point is all the integrations that share a name.
@@ -36,6 +50,9 @@ type ContactPointIntegration struct {
 	Type                  string         `json:"type"`
 	Settings              map[string]any `json:"settings"`
 	DisableResolveMessage bool           `json:"disableResolveMessage"`
+	// Provenance is read only; on an update it picks the headers (see
+	// provenanceHeaders) and isn't sent.
+	Provenance string `json:"provenance,omitempty"`
 }
 
 // RedactedValue is what Grafana returns in place of a secret setting.
@@ -60,6 +77,7 @@ func (c *Client) ListContactPointIntegrations(ctx context.Context, name string) 
 // CreateContactPointIntegration creates an integration. ci.UID should be set
 // by the caller, so a create whose response is lost can be found again.
 func (c *Client) CreateContactPointIntegration(ctx context.Context, ci ContactPointIntegration) (*ContactPointIntegration, error) {
+	ci.Provenance = ""
 	var out ContactPointIntegration
 	if err := c.DoWithHeaders(ctx, "POST", provisioningBase+"/contact-points", disableProvenance, ci, &out); err != nil {
 		return nil, err
@@ -72,10 +90,12 @@ func (c *Client) CreateContactPointIntegration(ctx context.Context, ci ContactPo
 
 // UpdateContactPointIntegration replaces an integration. A changed name
 // renames the receiver; Grafana repoints routes at the new receiver name but
-// leaves their label matchers alone.
+// leaves their label matchers alone. ci.Provenance is the integration's
+// current provenance, as read.
 func (c *Client) UpdateContactPointIntegration(ctx context.Context, uid string, ci ContactPointIntegration) error {
-	ci.UID = uid
-	return c.DoWithHeaders(ctx, "PUT", provisioningBase+"/contact-points/"+url.PathEscape(uid), disableProvenance, ci, nil)
+	headers := provenanceHeaders(ci.Provenance)
+	ci.UID, ci.Provenance = uid, ""
+	return c.DoWithHeaders(ctx, "PUT", provisioningBase+"/contact-points/"+url.PathEscape(uid), headers, ci, nil)
 }
 
 // DeleteContactPointIntegration deletes an integration.
@@ -759,6 +779,9 @@ type MuteTiming struct {
 	Name          string         `json:"name"`
 	TimeIntervals []TimeInterval `json:"time_intervals"`
 	Version       string         `json:"version,omitempty"`
+	// Provenance is read only; on an update it picks the headers (see
+	// provenanceHeaders) and isn't sent.
+	Provenance string `json:"provenance,omitempty"`
 }
 
 func muteTimingPath(name string) string {
@@ -776,18 +799,20 @@ func (c *Client) GetMuteTiming(ctx context.Context, name string) (*MuteTiming, e
 
 // CreateMuteTiming creates a mute timing.
 func (c *Client) CreateMuteTiming(ctx context.Context, mt MuteTiming) error {
-	mt.Version = ""
+	mt.Version, mt.Provenance = "", ""
 	return c.DoWithHeaders(ctx, "POST", provisioningBase+"/mute-timings", disableProvenance, mt, nil)
 }
 
-// UpdateMuteTiming replaces a mute timing's intervals.
+// UpdateMuteTiming replaces a mute timing's intervals. mt.Provenance is the
+// mute timing's current provenance, as read.
 func (c *Client) UpdateMuteTiming(ctx context.Context, mt MuteTiming) error {
-	mt.Version = "" // last write wins, like the UI
-	return c.DoWithHeaders(ctx, "PUT", muteTimingPath(mt.Name), disableProvenance, mt, nil)
+	headers := provenanceHeaders(mt.Provenance)
+	mt.Version, mt.Provenance = "", "" // last write wins, like the UI
+	return c.DoWithHeaders(ctx, "PUT", muteTimingPath(mt.Name), headers, mt, nil)
 }
 
-// DeleteMuteTiming deletes a mute timing. Grafana refuses while a route
-// still uses it.
-func (c *Client) DeleteMuteTiming(ctx context.Context, name string) error {
-	return c.DoWithHeaders(ctx, "DELETE", muteTimingPath(name), disableProvenance, nil, nil)
+// DeleteMuteTiming deletes a mute timing whose current provenance is
+// provenance. Grafana refuses while a route still uses it.
+func (c *Client) DeleteMuteTiming(ctx context.Context, name, provenance string) error {
+	return c.DoWithHeaders(ctx, "DELETE", muteTimingPath(name), provenanceHeaders(provenance), nil, nil)
 }
