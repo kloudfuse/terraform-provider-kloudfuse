@@ -1,4 +1,5 @@
-# Declare once per install. Creating it replaces the rules already there,
+# Declare once per install. Creating it is refused while rules already exist
+# (import them instead: terraform import kloudfuse_remap_config.this default),
 # and destroying it clears them.
 resource "kloudfuse_remap_config" "this" {
   rules = [
