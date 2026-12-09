@@ -769,3 +769,27 @@ resource "kloudfuse_team" "test" {
 		},
 	})
 }
+
+// UMS answers 404 on GET /groups/{name} when Grafana is unreachable. A
+// refresh during such a blip must fail, not drop the team from state (which
+// would make the next apply hit "Team already exists").
+func TestTeamResource_LookupBlipDoesNotDropTeam(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name = "ops"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failTeamGets = 1 }) },
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`confirming that with the team list failed`),
+			},
+			{Config: cfg, Check: resource.TestCheckResourceAttr(teamAddr, "id", "ops")},
+		},
+	})
+}
