@@ -329,8 +329,8 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 // (SSO sync adding a member, say), returning the fresh read would fail the
 // apply with "inconsistent result after apply". Terraform doesn't manage
 // them, so the next refresh shows the change instead.
-func keepPlannedIfUnconfigured(ctx context.Context, config tfsdk.Config, p path.Path, got *types.Set, planned types.Set, diags *diag.Diagnostics) {
-	var cfg types.Set
+func keepPlannedIfUnconfigured[T attr.Value](ctx context.Context, config tfsdk.Config, p path.Path, got *T, planned T, diags *diag.Diagnostics) {
+	var cfg T
 	diags.Append(config.GetAttribute(ctx, p, &cfg)...)
 	if cfg.IsNull() && !planned.IsUnknown() {
 		*got = planned
