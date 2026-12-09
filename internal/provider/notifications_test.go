@@ -577,7 +577,7 @@ func TestNotifications_ImportedAPIProvenance(t *testing.T) {
 	ums.withNotif(func(n *fakeNotifications) {
 		n.integrations = append(n.integrations, &client.ContactPointIntegration{
 			UID: "api-made", Name: "api-hook", Type: "webhook", Provenance: "api",
-			Settings: map[string]any{"httpMethod": "POST", "url": "https://hooks.test/kept"},
+			Settings: map[string]any{"httpMethod": "POST", "password": "kept"},
 		})
 		client.UpsertContactPointRoute(n.tree, "api-hook", nil)
 		n.muteTimings["api-mute"] = client.MuteTiming{Name: "api-mute", Provenance: "api",
@@ -634,7 +634,7 @@ resource "kloudfuse_mute_timing" "test" {
 					var mt client.MuteTiming
 					ums.withNotif(func(n *fakeNotifications) { mt = n.muteTimings["api-mute"] })
 					if len(ints) != 1 || ints[0].Settings["httpMethod"] != "PUT" || ints[0].Provenance != "api" ||
-						ints[0].Settings["url"] != "https://hooks.test/kept" {
+						ints[0].Settings["password"] != "kept" {
 						return fmt.Errorf("integrations = %+v", ints)
 					}
 					if mt.TimeIntervals[0].Weekdays[0] != "tuesday" || mt.Provenance != "api" {
@@ -643,6 +643,41 @@ resource "kloudfuse_mute_timing" "test" {
 					return nil
 				},
 			},
+		},
+	})
+}
+
+// A secret in settings instead of secure_settings is refused at plan time:
+// Grafana returns it redacted, so it would never match and would sit in
+// state in plain text. A key that is secret for another type isn't.
+func TestContactPoint_SecretInSettingsRefused(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(typ, settings string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "oncall"
+  integration {
+    type     = "` + typ + `"
+    settings = jsonencode(` + settings + `)
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      cfg("slack", `{ recipient = "#a", url = "https://hooks.slack.test/x", token = "t" }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`token, url: secret for a slack integration[\s\S]*secure_settings`),
+			},
+			{
+				Config:      cfg("PagerDuty", `{ integrationKey = "k" }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`integrationKey: secret for a PagerDuty integration`),
+			},
+			// A webhook's url isn't a secret in Grafana: allowed, and no drift.
+			{Config: cfg("webhook", `{ url = "https://hooks.test/plain" }`)},
 		},
 	})
 }

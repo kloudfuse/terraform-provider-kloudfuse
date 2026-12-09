@@ -69,7 +69,7 @@ Optional:
 
 - `disable_resolve_message` (Boolean) Don't send a message when the alert resolves.
 - `secure_settings` (Map of String, Sensitive) Secret settings (webhook URLs, tokens, passwords), merged into `settings` when written. Grafana never returns them, so changes made outside Terraform aren't detected. Removing a key here leaves the stored secret in place.
-- `settings` (String) Non-secret settings as a JSON object (use `jsonencode`), in Grafana's format for the notifier type. Only the keys set here are compared on read, so defaults Grafana adds don't show as drift.
+- `settings` (String) Non-secret settings as a JSON object (use `jsonencode`), in Grafana's format for the notifier type. Only the keys set here are compared on read, so defaults Grafana adds don't show as drift. A setting Grafana treats as secret (e.g. Slack's `url` or `token`, PagerDuty's `integrationKey`) is refused here: put it in `secure_settings`.
 
 Read-Only:
 

@@ -31,7 +31,48 @@ var (
 	_ resource.ResourceWithConfigure   = &ContactPointResource{}
 	_ resource.ResourceWithImportState = &ContactPointResource{}
 	_ resource.ResourceWithModifyPlan  = &ContactPointResource{}
+
+	_ resource.ResourceWithValidateConfig = &ContactPointResource{}
 )
+
+// secretSettingKeys are the top-level settings Grafana treats as secret, by
+// integration type (lowercase), from the Secure fields of grafana/alerting's
+// receivers/<type>/v1 schemas (the version Grafana 12.4 uses). Grafana
+// returns them as [REDACTED], so in `settings` they could never be compared
+// and would sit in state in plain text: they belong in secure_settings.
+var secretSettingKeys = map[string][]string{
+	"prometheus-alertmanager": {"basicAuthPassword"},
+	"dingding":                {"url"},
+	"discord":                 {"url"},
+	"googlechat":              {"url"},
+	"jira":                    {"user", "password", "api_token"},
+	"kafka":                   {"password"},
+	"line":                    {"token"},
+	"mqtt":                    {"password"},
+	"oncall":                  {"password", "authorization_credentials"},
+	"opsgenie":                {"apiKey"},
+	"pagerduty":               {"integrationKey"},
+	"pushover":                {"apiToken", "userKey"},
+	"sensugo":                 {"apikey"},
+	"slack":                   {"token", "url"},
+	"sns":                     {"access_key", "secret_key"},
+	"telegram":                {"bottoken"},
+	"threema":                 {"api_secret"},
+	"victorops":               {"url"},
+	"webex":                   {"bot_token"},
+	"webhook":                 {"password", "authorization_credentials", "secret"},
+	"wecom":                   {"url", "secret"},
+}
+
+// isSecretSetting reports whether key is a secret setting of the type.
+func isSecretSetting(typ, key string) bool {
+	for _, k := range secretSettingKeys[strings.ToLower(typ)] {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
 
 // NewContactPointResource returns the kloudfuse_contact_point resource.
 func NewContactPointResource() resource.Resource { return &ContactPointResource{} }
@@ -118,7 +159,9 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 						"settings": schema.StringAttribute{
 							MarkdownDescription: "Non-secret settings as a JSON object (use `jsonencode`), in Grafana's " +
 								"format for the notifier type. Only the keys set here are compared on read, so " +
-								"defaults Grafana adds don't show as drift.",
+								"defaults Grafana adds don't show as drift. A setting Grafana treats as secret " +
+								"(e.g. Slack's `url` or `token`, PagerDuty's `integrationKey`) is refused here: put it " +
+								"in `secure_settings`.",
 							Optional:   true,
 							Computed:   true,
 							Default:    stringdefault.StaticString("{}"),
@@ -172,6 +215,41 @@ func (r *ContactPointResource) ModifyPlan(ctx context.Context, req resource.Modi
 			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx,
 				path.Root("integration").AtListIndex(i).AtName("uid"), types.StringUnknown())...)
 		}
+	}
+}
+
+// ValidateConfig refuses a known secret in `settings` (see
+// secretSettingKeys): it would show as a change on every plan, and sit in
+// state in plain text.
+func (r *ContactPointResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var integrations []IntegrationModel
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("integration"), &integrations)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for i, m := range integrations {
+		if m.Type.IsNull() || m.Type.IsUnknown() || m.Settings.IsNull() || m.Settings.IsUnknown() {
+			continue
+		}
+		var settings map[string]any
+		if json.Unmarshal([]byte(m.Settings.ValueString()), &settings) != nil {
+			continue // jsonObject reports it
+		}
+		var keys []string
+		for k := range settings {
+			if isSecretSetting(m.Type.ValueString(), k) {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		sort.Strings(keys)
+		resp.Diagnostics.AddAttributeError(path.Root("integration").AtListIndex(i).AtName("settings"),
+			"Secret setting in settings",
+			fmt.Sprintf("%s: secret for a %s integration. Grafana returns secrets redacted, so in `settings` they "+
+				"show as a change on every plan and are kept in state in plain text. Move them to `secure_settings`.",
+				strings.Join(keys, ", "), m.Type.ValueString()))
 	}
 }
 

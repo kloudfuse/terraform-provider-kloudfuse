@@ -14,7 +14,8 @@ import (
 // alert rule, mute timing and (k8s-style) template APIs, as reached through
 // UMS's /grafana proxy, with the behaviours the provider depends on:
 //
-//   - secret settings come back as [REDACTED], and writing [REDACTED] keeps
+//   - secret settings (secretSettingKeys, per type, from Grafana's schemas)
+//     come back as [REDACTED], and writing [REDACTED] keeps
 //     the stored value;
 //   - renaming a receiver repoints routes at the new name but keeps their
 //     label matchers;
@@ -69,8 +70,6 @@ type fakeNotifications struct {
 	// header of the last PUT ("" when absent).
 	rulePutManagedBy map[string]string
 }
-
-var fakeSecretKeys = map[string]bool{"url": true, "token": true, "password": true, "integrationKey": true, "apiKey": true}
 
 func newFakeNotifications() *fakeNotifications {
 	n := &fakeNotifications{
@@ -159,7 +158,7 @@ func (n *fakeNotifications) redacted(ci *client.ContactPointIntegration) client.
 	out := *ci
 	out.Settings = map[string]any{}
 	for k, v := range ci.Settings {
-		if fakeSecretKeys[k] {
+		if isSecretSetting(ci.Type, k) {
 			v = client.RedactedValue
 		}
 		out.Settings[k] = v
@@ -194,7 +193,7 @@ func (n *fakeNotifications) keepSecrets(in *client.ContactPointIntegration, stor
 			}
 			continue
 		}
-		if fakeSecretKeys[k] {
+		if isSecretSetting(in.Type, k) {
 			n.secretsWritten[in.Name+"/"+k] = fmt.Sprint(v)
 		}
 	}
