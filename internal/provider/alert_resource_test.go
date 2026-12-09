@@ -1215,6 +1215,7 @@ resource "kloudfuse_alert" "test" {
 		},
 	})
 }
+
 // A warning rule added in the alert editor, with a uid of its own, is this
 // alert's: the next apply replaces it instead of refusing the group.
 func TestAlert_UIWarningChildIsOwned(t *testing.T) {
