@@ -555,7 +555,7 @@ func TestLookupTable_FileRemovedReplaceFails(t *testing.T) {
 				Config: lookupTableConfig(ums.URL(),
 					strings.Replace(lookupTableBody(csv, ""), `{ name = "zone_count", type = "INT" }`, `{ name = "zone_count", type = "LONG" }`, 1)),
 				ExpectError: regexp.MustCompile(`Lookup table file not found`),
-				Check: checkLookupTable(ums, "regions", func(*fakeLookupTable, map[string]any) error { return nil }),
+				Check:       checkLookupTable(ums, "regions", func(*fakeLookupTable, map[string]any) error { return nil }),
 			},
 			{
 				// The table is still there.

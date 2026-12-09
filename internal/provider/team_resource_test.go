@@ -739,3 +739,77 @@ resource "kloudfuse_team" "test" {
 		})
 	}
 }
+
+// Members and policies left out of config are planned from state. If the
+// server changes them between plan and apply (SSO sync adds a member), the
+// apply keeps the planned value instead of failing with "inconsistent result
+// after apply", and the next refresh picks up the change.
+func TestTeamResource_UnmanagedChangedDuringApply(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("sso-user@example.com")
+	ums.setPolicy(client.Policy{Name: "ui-policy", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs"}}}})
+	cfg := func(email string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name  = "sso-team"
+  email = "` + email + `"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("a@example.com")},
+			{
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) {
+						f.afterTeamPut = func(f *fakeUMS) {
+							f.teams["sso-team"].members["sso-user@example.com"] = client.TeamMember{
+								Email: "sso-user@example.com", Login: "sso-user@example.com", Role: client.TeamRoleMember}
+							f.mappings[mappingKey{"ui-policy", client.EntityTypeTeam, "sso-team"}] = true
+						}
+					})
+				},
+				Config: cfg("b@example.com"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "email", "b@example.com"),
+					resource.TestCheckResourceAttr(teamAddr, "members.#", "0"),
+					resource.TestCheckResourceAttr(teamAddr, "policies.#", "0"),
+				),
+			},
+			{
+				Config: cfg("b@example.com"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(teamAddr, "members.#", "1"),
+					resource.TestCheckResourceAttr(teamAddr, "policies.#", "1"),
+					expectStrings("members untouched", func() []string { return ums.teamMembers("sso-team") }, "sso-user@example.com"),
+				),
+			},
+		},
+	})
+}
+
+// UMS answers 404 on GET /groups/{name} when Grafana is unreachable. A
+// refresh during such a blip must fail, not drop the team from state (which
+// would make the next apply hit "Team already exists").
+func TestTeamResource_LookupBlipDoesNotDropTeam(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name = "ops"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failTeamGets = 1 }) },
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`confirming that with the team list failed`),
+			},
+			{Config: cfg, Check: resource.TestCheckResourceAttr(teamAddr, "id", "ops")},
+		},
+	})
+}

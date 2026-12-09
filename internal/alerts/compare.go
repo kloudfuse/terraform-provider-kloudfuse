@@ -13,8 +13,9 @@ import (
 // Diff lists the spec-controlled fields where actual (a rule as Grafana
 // returns it) differs from expected (as BuildRules writes it). Fields
 // Grafana assigns or defaults (id, orgID, updated, provenance,
-// keep_firing_for, missingSeriesEvalsToResolve, notification_settings, keys
-// it adds to a query model) and the created stamp are ignored.
+// keep_firing_for, keys it adds to a query model) and the created stamp are
+// ignored; missingSeriesEvalsToResolve is compared with Grafana's default
+// filled in.
 func Diff(expected, actual Rule) []string {
 	var out []string
 	add := func(field string, want, got any) {
@@ -46,6 +47,12 @@ func Diff(expected, actual Rule) []string {
 	}
 	if expected.IsPaused != actual.IsPaused {
 		add("isPaused", expected.IsPaused, actual.IsPaused)
+	}
+	if em, am := EffectiveMissingSeriesEvals(expected.MissingSeriesEvalsToResolve), EffectiveMissingSeriesEvals(actual.MissingSeriesEvalsToResolve); em != am {
+		add("missingSeriesEvalsToResolve", em, am)
+	}
+	if !reflect.DeepEqual(normalizeJSON(expected.NotificationSettings), normalizeJSON(actual.NotificationSettings)) {
+		add("notification_settings", expected.NotificationSettings, actual.NotificationSettings)
 	}
 	if !sameStrings(expected.Labels, actual.Labels) {
 		add("labels", expected.Labels, actual.Labels)
@@ -92,6 +99,15 @@ func Diff(expected, actual Rule) []string {
 		}
 	}
 	return out
+}
+
+// EffectiveMissingSeriesEvals is the value Grafana applies: unset and 0
+// mean its default.
+func EffectiveMissingSeriesEvals(v *int64) int64 {
+	if v == nil || *v <= 0 {
+		return DefaultMissingSeriesEvalsToResolve
+	}
+	return *v
 }
 
 func compact(v any) string {
