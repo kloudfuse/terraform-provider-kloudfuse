@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -745,6 +747,167 @@ resource "kloudfuse_contact_point" "test" {
 			},
 			// A webhook's url isn't a secret in Grafana: allowed, and no drift.
 			{Config: cfg("webhook", `{ url = "https://hooks.test/plain" }`)},
+		},
+	})
+}
+
+// seedIntegrations adds a UI-made contact point with its route.
+func seedIntegrations(ums *fakeUMS, name string, ints ...client.ContactPointIntegration) {
+	ums.withNotif(func(n *fakeNotifications) {
+		for i := range ints {
+			ci := ints[i]
+			ci.Name = name
+			n.integrations = append(n.integrations, &ci)
+		}
+		client.UpsertContactPointRoute(n.tree, name, nil)
+	})
+}
+
+// Blocks pair with integrations by uid, then type and settings, never by
+// position: removing the first of two same-type integrations whose secrets
+// aren't in the configuration deletes that one, and doesn't write the second
+// one's settings onto the first (whose stored secret would then go with them).
+func TestContactPoint_PairsSameTypeIntegrationsBySettings(t *testing.T) {
+	ums := newFakeUMS(t)
+	seedIntegrations(ums, "hooks",
+		client.ContactPointIntegration{UID: "w1", Type: "webhook", Settings: map[string]any{"url": "https://a.test", "password": "secret-a"}},
+		client.ContactPointIntegration{UID: "w2", Type: "webhook", Settings: map[string]any{"url": "https://b.test", "password": "secret-b"}},
+	)
+	block := func(url string) string {
+		return `
+  integration {
+    type     = "webhook"
+    settings = jsonencode({ url = "` + url + `" })
+  }`
+	}
+	cfg := func(blocks ...string) string {
+		return providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "hooks"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "hooks"` + strings.Join(blocks, "") + `
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg(block("https://a.test"), block("https://b.test"))},
+			{
+				Config: cfg(block("https://b.test")),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectKnownValue(cpAddr, tfjsonpath.New("integration").AtSliceIndex(0).AtMapKey("uid"),
+						knownvalue.StringExact("w2")),
+				}},
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("hooks")
+					if len(ints) != 1 || ints[0].UID != "w2" || ints[0].Settings["password"] != "secret-b" ||
+						ints[0].Settings["url"] != "https://b.test" {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// A configuration listing the integrations in another order than Grafana
+// (or an import) does updates them in place: nothing is deleted and
+// recreated, and secrets not in the configuration survive.
+func TestContactPoint_ReorderedBlocksUpdateInPlace(t *testing.T) {
+	ums := newFakeUMS(t)
+	seedIntegrations(ums, "team",
+		client.ContactPointIntegration{UID: "e1", Type: "email", Settings: map[string]any{"addresses": "a@example.com"}},
+		client.ContactPointIntegration{UID: "s1", Type: "slack", Settings: map[string]any{"recipient": "#a", "url": "https://hooks.slack.test/kept"}},
+	)
+	cfg := providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "team"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "team"
+  integration {
+    type     = "slack"
+    settings = jsonencode({ recipient = "#a" })
+  }
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "a@example.com" })
+  }
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectKnownValue(cpAddr, tfjsonpath.New("integration").AtSliceIndex(0).AtMapKey("uid"),
+						knownvalue.StringExact("s1")),
+					plancheck.ExpectKnownValue(cpAddr, tfjsonpath.New("integration").AtSliceIndex(1).AtMapKey("uid"),
+						knownvalue.StringExact("e1")),
+				}},
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("team")
+					got := map[string]client.ContactPointIntegration{}
+					for _, ci := range ints {
+						got[ci.UID] = ci
+					}
+					if len(ints) != 2 || got["s1"].Settings["url"] != "https://hooks.slack.test/kept" || got["e1"].Type != "email" {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// uid in the configuration ties a block to one integration, even when type
+// and settings can't tell two apart; a uid of another type is refused.
+func TestContactPoint_ConfiguredUID(t *testing.T) {
+	ums := newFakeUMS(t)
+	seedIntegrations(ums, "hooks",
+		client.ContactPointIntegration{UID: "w1", Type: "webhook", Settings: map[string]any{"password": "secret-a"}},
+		client.ContactPointIntegration{UID: "w2", Type: "webhook", Settings: map[string]any{"password": "secret-b"}},
+	)
+	cfg := func(uid, typ string) string {
+		return providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "hooks"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "hooks"
+  integration {
+    uid  = "` + uid + `"
+    type = "` + typ + `"
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      cfg("w2", "email"),
+				ExpectError: regexp.MustCompile(`Integration type can't change`),
+			},
+			{
+				Config: cfg("w2", "webhook"),
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("hooks")
+					if len(ints) != 1 || ints[0].UID != "w2" || ints[0].Settings["password"] != "secret-b" {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					return nil
+				},
+			},
 		},
 	})
 }

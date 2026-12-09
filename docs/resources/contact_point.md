@@ -4,11 +4,14 @@ page_title: "kloudfuse_contact_point Resource - kloudfuse"
 subcategory: ""
 description: |-
   A contact point: one or more integrations (Slack, PagerDuty, email, webhook and the other Grafana notifiers) sharing a name. As in the Kloudfuse UI, the contact point owns a route at the root of the notification policy tree that matches the label <name>="true", so an alert rule notifies it by carrying that label. Renaming relabels the alert rules that select it, as the UI does. A contact point that alert rules still select can't be destroyed.
+  Integration blocks are matched to the existing integrations by uid when it is set, otherwise by type (preferring the integration whose settings match), never by position: reordering the blocks updates the integrations in place, and changing a block's type replaces that integration (Grafana can't change an integration's type). Two integrations of the same type with the same non-secret settings can't be told apart that way; give their blocks a uid (or their secrets in secure_settings).
 ---
 
 # kloudfuse_contact_point (Resource)
 
 A contact point: one or more integrations (Slack, PagerDuty, email, webhook and the other Grafana notifiers) sharing a name. As in the Kloudfuse UI, the contact point owns a route at the root of the notification policy tree that matches the label `<name>="true"`, so an alert rule notifies it by carrying that label. Renaming relabels the alert rules that select it, as the UI does. A contact point that alert rules still select can't be destroyed.
+
+Integration blocks are matched to the existing integrations by `uid` when it is set, otherwise by type (preferring the integration whose settings match), never by position: reordering the blocks updates the integrations in place, and changing a block's type replaces that integration (Grafana can't change an integration's type). Two integrations of the same type with the same non-secret settings can't be told apart that way; give their blocks a `uid` (or their secrets in `secure_settings`).
 
 ## Example Usage
 
@@ -70,10 +73,7 @@ Optional:
 - `disable_resolve_message` (Boolean) Don't send a message when the alert resolves.
 - `secure_settings` (Map of String, Sensitive) Secret settings (webhook URLs, tokens, passwords), merged into `settings` when written. Grafana never returns them, so changes made outside Terraform aren't detected. Removing a key here leaves the stored secret in place.
 - `settings` (String) Non-secret settings as a JSON object (use `jsonencode`), in Grafana's format for the notifier type. Only the keys set here are compared on read, so defaults Grafana adds don't show as drift. A setting Grafana treats as secret (e.g. Slack's `url` or `token`, PagerDuty's `integrationKey`) is refused here: put it in `secure_settings`.
-
-Read-Only:
-
-- `uid` (String) Grafana's uid for the integration.
+- `uid` (String) Grafana's uid for the integration. Optional: set it to tie the block to one existing integration (useful for two integrations of the same type whose secrets aren't in the configuration), or to choose a new integration's uid. When it isn't set, blocks are matched to the existing integrations by type, preferring one whose settings match, not by position; see the resource description.
 
 ## Import
 
