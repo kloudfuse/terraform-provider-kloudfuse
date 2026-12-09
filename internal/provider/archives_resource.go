@@ -321,7 +321,7 @@ func (r *ArchivesResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_archives", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_archives", req, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
