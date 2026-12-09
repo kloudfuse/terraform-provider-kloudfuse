@@ -154,7 +154,11 @@ resource "kloudfuse_alert" "backoffs" {
     group_by = ["host"]
   }
 
+  # Events are counted per step-sized bucket (20s for a 15m window): sum
+  # adds the window's buckets up, so this fires on more than 20 back-offs
+  # on a host in 15 minutes.
   condition {
+    reducer   = "sum"
     operator  = "gt"
     threshold = 20
   }

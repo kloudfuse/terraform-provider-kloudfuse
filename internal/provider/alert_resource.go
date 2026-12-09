@@ -454,8 +454,13 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 			},
 			"events": schema.SingleNestedBlock{
 				MarkdownDescription: "The events stream: a count of the events matching the filters (or a distinct count " +
-					"of a field), per group, over the alert's window, as the events query builder composes it. Threshold " +
-					"detection only.",
+					"of a field), per group, as the events query builder composes it. Threshold detection only.\n\n" +
+					"The count is per time bucket, not over the whole window: the rule runs as a range query over " +
+					"`window` at the step the alert editor picks for it (20s for a window up to 1h15m, longer for " +
+					"longer windows), and events-query-service counts each step-sized bucket. `condition.reducer` " +
+					"then reduces the window's buckets to one value: use `sum` to alert on the number of events in " +
+					"the window. The default, `last`, reads only the latest bucket. (With `count_unique`, `sum` " +
+					"counts a value once for every bucket it appears in.)",
 				Attributes: map[string]schema.Attribute{
 					"group_by": schema.ListAttribute{
 						MarkdownDescription: "Fields to count per value of, e.g. `[\"host\"]`; none counts all matching events together.",
@@ -473,8 +478,9 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 						Optional:       true,
 					},
 					"roll_up": schema.StringAttribute{
-						MarkdownDescription: "The builder's \"roll up every\" (`" + strings.Join(alerts.RollUps, "`, `") + "`). The alert " +
-							"counts over its whole window either way; this is kept for the editors.",
+						MarkdownDescription: "The builder's \"roll up every\" (`" + strings.Join(alerts.RollUps, "`, `") + "`), kept " +
+							"for the editors. It doesn't change what the alert evaluates: at evaluation the events query " +
+							"service buckets by the rule's step instead.",
 						Optional:   true,
 						Validators: []validator.String{oneOf(alerts.RollUps)},
 					},

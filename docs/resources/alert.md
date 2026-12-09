@@ -169,7 +169,11 @@ resource "kloudfuse_alert" "backoffs" {
     group_by = ["host"]
   }
 
+  # Events are counted per step-sized bucket (20s for a 15m window): sum
+  # adds the window's buckets up, so this fires on more than 20 back-offs
+  # on a host in 15 minutes.
   condition {
+    reducer   = "sum"
     operator  = "gt"
     threshold = 20
   }
@@ -197,7 +201,9 @@ resource "kloudfuse_alert" "backoffs" {
 - `contact_points` (Set of String) Names of the contact points to notify. Each becomes the label `<name>="true"`.
 - `description` (String) Longer description of the alert.
 - `evaluate_every` (String) How often the alert is evaluated (the rule group's interval): `1m`, `5m`, `10m`, `15m`, `30m`, `1h`.
-- `events` (Block, Optional) The events stream: a count of the events matching the filters (or a distinct count of a field), per group, over the alert's window, as the events query builder composes it. Threshold detection only. (see [below for nested schema](#nestedblock--events))
+- `events` (Block, Optional) The events stream: a count of the events matching the filters (or a distinct count of a field), per group, as the events query builder composes it. Threshold detection only.
+
+The count is per time bucket, not over the whole window: the rule runs as a range query over `window` at the step the alert editor picks for it (20s for a window up to 1h15m, longer for longer windows), and events-query-service counts each step-sized bucket. `condition.reducer` then reduces the window's buckets to one value: use `sum` to alert on the number of events in the window. The default, `last`, reads only the latest bucket. (With `count_unique`, `sum` counts a value once for every bucket it appears in.) (see [below for nested schema](#nestedblock--events))
 - `exec_err_state` (String) State when the query fails: `Error`, `Alerting`, `OK` or `KeepLast`.
 - `forecast` (Block, Optional) Forecast detection: alert when the projected value crosses the threshold within `duration`. (see [below for nested schema](#nestedblock--forecast))
 - `is_paused` (Boolean) Pause evaluation (the warning rule pauses with it).
@@ -285,7 +291,7 @@ Optional:
 - `filter` (Block List) A filter. Filters AND together; the values of one filter OR (for `!=` and `!~`, exclude them all). Operators: `=`, `!=`, `=~`, `!~`, `*~`, `**`, `~*`, `exists`, `not_exists`, `search`, `not_search`. `exists` and `not_exists` test that the attribute is present and take no values; `search` and `not_search` match text anywhere in the message and name no attribute: each of their values is its own search, so several `search` values must all match (they AND, like separate search chips in the editor) and `not_search` excludes each. `*~`, `**` and `~*` are starts with, contains and ends with. (see [below for nested schema](#nestedblock--events--filter))
 - `group_by` (List of String) Fields to count per value of, e.g. `["host"]`; none counts all matching events together.
 - `limit` (Object) The top or bottom N groups: `{ direction = "top" | "bottom", count = 5 | 10 | 25 | 50 }`. Defaults to the top 5, as the builder does. (see [below for nested schema](#nestedatt--events--limit))
-- `roll_up` (String) The builder's "roll up every" (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`). The alert counts over its whole window either way; this is kept for the editors.
+- `roll_up` (String) The builder's "roll up every" (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`), kept for the editors. It doesn't change what the alert evaluates: at evaluation the events query service buckets by the rule's step instead.
 
 <a id="nestedblock--events--filter"></a>
 ### Nested Schema for `events.filter`
