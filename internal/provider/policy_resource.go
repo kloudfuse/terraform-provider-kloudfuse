@@ -183,7 +183,7 @@ func (r *PolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_policy", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_policy", req, &resp.Diagnostics)
 }
 
 func (r *PolicyResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -225,7 +225,10 @@ func (r *PolicyResource) Create(ctx context.Context, req resource.CreateRequest,
 	// The policy exists now. Save it to state before reading it back, so a
 	// failed read leaves it tracked (Terraform marks it tainted and replaces
 	// it next time) instead of orphaned and blocking the next create with 409.
+	// managed is known false until the lock is set, so the early state has no
+	// unknown value left in it.
 	plan.ID = types.StringValue(p.Name)
+	plan.Managed = types.BoolValue(false)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return

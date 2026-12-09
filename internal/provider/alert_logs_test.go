@@ -345,6 +345,9 @@ func TestAlertLogs_ValidationErrors(t *testing.T) {
   condition { threshold = 1 }`, `Conflicting stream blocks`},
 		{`logs {}
   condition { threshold = 1 }`, `Set the logs query`},
+		{`logs { query = "x | timeslice 1m | count by (_timeslice) # prod" }
+  outliers {}
+  condition {}`, `ends in a comment`},
 	}
 	var steps []resource.TestStep
 	for _, c := range cases {
@@ -355,6 +358,18 @@ func TestAlertLogs_ValidationErrors(t *testing.T) {
   `+c.body), PlanOnly: true, ExpectError: regexp.MustCompile(c.want),
 		})
 	}
+	// The default band, which import puts in state, is accepted.
+	steps = append(steps, resource.TestStep{
+		Config: alertConfig(ums.URL(), `
+  title  = "T"
+  folder = "f1"
+  logs { query = "x | timeslice 1m | count by (_timeslice)" }
+  anomaly {
+    algorithm = "basic"
+    band      = "both"
+  }
+  condition { threshold = 1 }`), PlanOnly: true, ExpectNonEmptyPlan: true,
+	})
 	resource.UnitTest(t, resource.TestCase{ProtoV6ProviderFactories: testProtoV6ProviderFactories, Steps: steps})
 }
 

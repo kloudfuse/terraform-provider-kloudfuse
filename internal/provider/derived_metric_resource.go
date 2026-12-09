@@ -165,7 +165,7 @@ func (r *DerivedMetricResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_derived_metric", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_derived_metric", req, &resp.Diagnostics)
 }
 
 func (r *DerivedMetricResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -199,17 +199,24 @@ func (r *DerivedMetricResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	plan.ID = types.StringValue(name)
-	want := plan.Enabled.ValueBool()
-	plan.Enabled = types.BoolValue(dm.Enabled)
-	if dm.Enabled != want {
-		// A failure is only a warning, saved as the state the metric is in:
-		// an error would taint the new metric, and the next apply would
-		// replace it instead of retrying the pause in place.
+	if want := plan.Enabled.ValueBool(); dm.Enabled != want {
+		// The server creates metrics enabled. A failed pause is an error, and
+		// the metric, evaluated against a plan that paused it, is deleted
+		// again; only if that fails too is it saved as it is (tainted), for
+		// the next apply to replace.
 		if _, err := r.client.SetDerivedMetricEnabled(ctx, name, want); err != nil {
-			resp.Diagnostics.AddWarning("Failed to pause the derived metric",
-				fmt.Sprintf("Derived metric %q was created, but couldn't be paused, so it is evaluated. The next apply retries. Error: %s", name, err))
-		} else {
-			plan.Enabled = types.BoolValue(want)
+			detail := fmt.Sprintf("Derived metric %q was created (the server creates metrics enabled), but couldn't be paused: %s.", name, err)
+			delErr := r.client.DeleteDerivedMetric(ctx, name)
+			if delErr == nil {
+				resp.Diagnostics.AddError("Failed to pause the new derived metric", detail+" The metric was deleted again; the next apply creates it.")
+				return
+			}
+			resp.Diagnostics.AddError("Failed to pause the new derived metric", fmt.Sprintf("%s It couldn't be deleted again either "+
+				"(%s), so it's saved in state as it is, and the next apply replaces it.", detail, delErr))
+			plan.Enabled = types.BoolValue(dm.Enabled)
+			plan.Managed = types.BoolValue(false)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+			return
 		}
 	}
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeDerivedMetric, name, &resp.Diagnostics)

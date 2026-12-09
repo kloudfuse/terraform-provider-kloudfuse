@@ -3,20 +3,21 @@
 page_title: "kloudfuse_remap_config Resource - kloudfuse"
 subcategory: ""
 description: |-
-  The remap config: the install's single, ordered list of rules the ingester uses to normalize raw agent payloads, as the Remap screen edits it. A rule says, for the agents its conditions select, which payload paths become the log message, source, timestamp and labels. There is one per install, so declare this resource once. It owns every rule: creating it replaces the rules already there (the plan can't show them; the apply warns how many it replaced), and destroying it clears the remap config, so the ingester falls back to its built-in defaults. Needs the logs stream.
+  The remap config: the install's single, ordered list of rules the ingester uses to normalize raw agent payloads, as the Remap screen edits it. A rule says, for the agents its conditions select, which payload paths become the log message, source, timestamp and labels. There is one per install, so declare this resource once. It owns every rule: creating it is refused while the remap config has rules, or while another configuration holds its lock (import it instead), and destroying it clears the remap config, so the ingester falls back to its built-in defaults. Needs the logs stream.
   Also needs the remap config database: the Helm value global.logs.remap.configDb.enabled set to true. Without it the ingester uses the remap rules in the chart's values, rules stored here would have no effect, and Kloudfuse reports this resource as unavailable.
 ---
 
 # kloudfuse_remap_config (Resource)
 
-The remap config: the install's single, ordered list of rules the ingester uses to normalize raw agent payloads, as the Remap screen edits it. A rule says, for the agents its conditions select, which payload paths become the log message, source, timestamp and labels. There is one per install, so declare this resource once. It owns every rule: creating it replaces the rules already there (the plan can't show them; the apply warns how many it replaced), and destroying it clears the remap config, so the ingester falls back to its built-in defaults. Needs the logs stream.
+The remap config: the install's single, ordered list of rules the ingester uses to normalize raw agent payloads, as the Remap screen edits it. A rule says, for the agents its conditions select, which payload paths become the log message, source, timestamp and labels. There is one per install, so declare this resource once. It owns every rule: creating it is refused while the remap config has rules, or while another configuration holds its lock (import it instead), and destroying it clears the remap config, so the ingester falls back to its built-in defaults. Needs the logs stream.
 
 Also needs the remap config database: the Helm value `global.logs.remap.configDb.enabled` set to `true`. Without it the ingester uses the remap rules in the chart's values, rules stored here would have no effect, and Kloudfuse reports this resource as unavailable.
 
 ## Example Usage
 
 ```terraform
-# Declare once per install. Creating it replaces the rules already there,
+# Declare once per install. Creating it is refused while rules already exist
+# (import them instead: terraform import kloudfuse_remap_config.this default),
 # and destroying it clears them. Needs the remap config database
 # (Helm value global.logs.remap.configDb.enabled = true); without it the
 # ingester uses the chart's YAML rules and Kloudfuse reports this resource
@@ -54,7 +55,7 @@ resource "kloudfuse_remap_config" "this" {
 
 ### Required
 
-- `rules` (Attributes List) The rules, in order; order matters. An empty list leaves the remap config without rules. Two enabled rules can't have the same set of conditions (the second could never match). Kloudfuse gives each rule an id, which isn't kept in state: it changes on every apply. (see [below for nested schema](#nestedatt--rules))
+- `rules` (Attributes List) The rules, in order; order matters. Matching isn't first-match: every enabled rule whose conditions select an agent applies to that agent's logs, and their args are merged in order. The path lists are combined, a later rule's paths tried before an earlier one's, except `kf_msg` (the first rule's paths first) and `kf_additional_tags` (accumulated in order). An empty list leaves the remap config without rules. Two enabled rules can't have the same set of conditions (Kloudfuse refuses it). Kloudfuse gives each rule an id, which isn't kept in state: it changes on every apply. (see [below for nested schema](#nestedatt--rules))
 
 ### Read-Only
 
@@ -67,7 +68,7 @@ resource "kloudfuse_remap_config" "this" {
 Required:
 
 - `args` (String) The rule's args, as a JSON object; use `jsonencode`. How Kloudfuse formats and orders the JSON it returns never shows as drift; reformatting args in your own configuration shows an in-place update ("whitespace changes") that rewrites the same rules. The ingester reads lists of payload paths (JSONPath, for example `$.log`), tried in order: `kf_msg`, `kf_source` and `kf_timestamp` for the message, source and timestamp, `kf_additional_tags` for extra labels, `agentTsFormats` for timestamp layouts, and `kf_cloud_*` / `kf_k8s_*` for cloud and Kubernetes metadata (for example `kf_k8s_namespace`). Other keys are stored but ignored by the ingester; the Remap screen keeps its own state in `kf_ui_*` keys.
-- `conditions` (Attributes List) Conditions, ANDed, that select what the rule applies to; an empty list matches everything. The Remap screen writes one per rule: `__kf_agent` `==` the agent (`datadog`, `filebeat`, `fluent-bit`, `fluentd`, `gcp`, `kinesis`, `otlp`). The ingester evaluates only `__kf_agent` conditions: a rule's other conditions are stored, but it applies to every log from the agents it selects. (see [below for nested schema](#nestedatt--rules--conditions))
+- `conditions` (Attributes List) Conditions, ANDed, that select what the rule applies to; an empty list matches every agent. The Remap screen writes one per rule: `__kf_agent` `==` the agent (`datadog`, `filebeat`, `fluent-bit`, `fluentd`, `gcp`, `kinesis`, `otlp`). The ingester evaluates only `__kf_agent` conditions, and skips a rule that has conditions but none on `__kf_agent`. A rule's other conditions are stored but not evaluated: such a rule applies to every log of its agent if its one `__kf_agent` condition is an `==`, and is skipped otherwise. (see [below for nested schema](#nestedatt--rules--conditions))
 
 Optional:
 

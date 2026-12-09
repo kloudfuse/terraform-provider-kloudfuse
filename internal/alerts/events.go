@@ -354,10 +354,14 @@ func validateFilters(path string, filters []Filter, operators []string) []error 
 // builder query.
 func readEvents(s *Spec, ann map[string]string, expr string) error {
 	var extra struct {
-		Queries []json.RawMessage `json:"queries"`
+		Queries  []json.RawMessage `json:"queries"`
+		Formulas []any             `json:"formulas"`
 	}
 	if json.Unmarshal([]byte(ann["extraData"]), &extra) != nil || len(extra.Queries) == 0 {
 		return errors.New("it has no readable events extraData annotation, the only record of its query the editors reopen it from")
+	}
+	if len(extra.Queries) > 1 || len(extra.Formulas) > 0 {
+		return errors.New("its query has several queries or a formula, which this provider doesn't write")
 	}
 	var q struct {
 		AdvancedGroupBys []struct {
@@ -457,6 +461,11 @@ func readEvents(s *Spec, ann map[string]string, expr string) error {
 	}
 	if e.Limit.Count == 0 {
 		e.Limit.Count = 5
+	}
+	// Only what a configuration can say: an unusual editor rule would
+	// otherwise import into state no valid configuration matches.
+	if errs := e.Validate(&Spec{Detection: Detection{Type: TypeThreshold}}); len(errs) > 0 {
+		return fmt.Errorf("its query isn't one the provider writes: %w", errs[0])
 	}
 	s.Stream = e
 	s.QueryTimestamp = QueryTimestamp(expr)

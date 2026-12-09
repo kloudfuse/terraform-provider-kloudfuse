@@ -151,3 +151,27 @@ func (c *Client) DeleteIngestKey(ctx context.Context, id string) error {
 	return c.ConfigGraphQL(ctx, `mutation($id: ID!) { deleteAuthKeyLabel(id: $id) }`,
 		map[string]any{"id": id}, "deleteAuthKeyLabel", nil)
 }
+
+// AddIngestKeyToken adds a token to the key (addAuthKeyToken). The secret is
+// chosen by the caller and never returned; the result carries the new
+// token's id.
+func (c *Client) AddIngestKeyToken(ctx context.Context, keyID, name, secret string, expiresAt *string) (*IngestKeyToken, error) {
+	in := map[string]any{"name": name, "token": secret}
+	if expiresAt != nil {
+		in["expiresAt"] = *expiresAt
+	}
+	var t *IngestKeyToken
+	err := c.ConfigGraphQL(ctx, `mutation($authKeyId: ID!, $input: AddAuthKeyTokenInput!) { addAuthKeyToken(authKeyId: $authKeyId, input: $input) { id name expiresAt } }`,
+		map[string]any{"authKeyId": keyID, "input": in}, "addAuthKeyToken", &t)
+	if err == nil && (t == nil || t.ID == "") {
+		err = errors.New("addAuthKeyToken returned no token")
+	}
+	return t, err
+}
+
+// DeleteIngestKeyToken deletes one of the key's tokens (deleteAuthKeyToken).
+// A token that's already gone isn't an error.
+func (c *Client) DeleteIngestKeyToken(ctx context.Context, keyID, tokenID string) error {
+	return c.ConfigGraphQL(ctx, `mutation($authKeyId: ID!, $tokenId: ID!) { deleteAuthKeyToken(authKeyId: $authKeyId, tokenId: $tokenId) }`,
+		map[string]any{"authKeyId": keyID, "tokenId": tokenID}, "deleteAuthKeyToken", nil)
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -183,36 +185,96 @@ func TestIngestKey_Lifecycle(t *testing.T) {
 				ExpectNonEmptyPlan: true,
 			},
 			{
-				// A new token name replaces the key, with a new token.
+				// A new token name rotates the token in place: a new token is
+				// added, then the old one deleted; the key stays.
 				Config: ingestKeyConfig(ums.URL(), `
   display_name = "otel-collector-prod"
   labels       = { env = "prod" }
   token_name   = "otel-v2"
 `),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(ingestKeyAddr, plancheck.ResourceActionDestroyBeforeCreate)}},
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(ingestKeyAddr, plancheck.ResourceActionUpdate),
+					plancheck.ExpectUnknownValue(ingestKeyAddr, tfjsonpath.New("token")),
+				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(ingestKeyAddr, "token_name", "otel-v2"),
 					resource.TestCheckNoResourceAttr(ingestKeyAddr, "token_expires_at"),
 					resource.TestCheckResourceAttr(ingestKeyAddr, "enabled", "true"),
 					checkIngestKey(ums, func(k *fakeIngestKey, f *fakeIngestKeys, st map[string]string) error {
-						if k.key.ID == firstID || st["token"] == firstToken || f.keys[firstID] != nil || f.creates != 2 {
-							return fmt.Errorf("not replaced (creates %d)", f.creates)
+						if k.key.ID != firstID || st["token"] == firstToken || f.creates != 1 {
+							return fmt.Errorf("not rotated in place (creates %d)", f.creates)
 						}
-						if k.tokens[0].hash != ingestHash(st["token"]) || k.tokens[0].ExpiresAt != nil {
-							return fmt.Errorf("new token doesn't match state")
+						if len(k.tokens) != 1 || k.tokens[0].Name != "otel-v2" || k.tokens[0].ID != st["token_id"] ||
+							k.tokens[0].hash != ingestHash(st["token"]) || k.tokens[0].ExpiresAt != nil {
+							return fmt.Errorf("tokens = %+v, want only the new one, matching state", k.tokens)
 						}
 						return nil
 					}),
 					func(*terraform.State) error {
-						ums.mu.Lock()
-						defer ums.mu.Unlock()
-						if ums.markers[client.ManagedTypeIngestKey+"/"+firstID] {
-							return fmt.Errorf("the replaced key's marker is left")
+						if !ums.isMarked(client.ManagedTypeIngestKey, firstID) {
+							return fmt.Errorf("ingest key %s not locked", firstID)
 						}
 						return nil
 					},
 				),
 			},
+			{Config: ingestKeyConfig(ums.URL(), `
+  display_name = "otel-collector-prod"
+  labels       = { env = "prod" }
+  token_name   = "otel-v2"
+`), PlanOnly: true},
+		},
+	})
+}
+
+// A rotation whose old token can't be deleted is an error; the new token is
+// in state, and the next apply deletes the old one.
+func TestIngestKey_RotationRetriesDelete(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return ingestKeyConfig(ums.URL(), "display_name = \"otel\"\n token_name = \""+name+"\"")
+	}
+	tokens := func(want ...string) resource.TestCheckFunc {
+		return checkIngestKey(ums, func(k *fakeIngestKey, _ *fakeIngestKeys, st map[string]string) error {
+			var got []string
+			for _, t := range k.tokens {
+				got = append(got, t.Name)
+			}
+			if !slices.Equal(got, want) {
+				return fmt.Errorf("tokens = %v, want %v", got, want)
+			}
+			if last := k.tokens[len(k.tokens)-1]; last.ID != st["token_id"] || last.hash != ingestHash(st["token"]) {
+				return fmt.Errorf("state's token isn't the newest")
+			}
+			return nil
+		})
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("v1"), Check: tokens("v1")},
+			{
+				PreConfig:   func() { ums.withConfig(func() { ums.failConfigOps = map[string]int{"deleteAuthKeyToken": 1} }) },
+				Config:      cfg("v2"),
+				ExpectError: regexp.MustCompile(`(?s)Failed to delete the ingest key's previous token.*next apply deletes it`),
+			},
+			{
+				// The plan updates the key to delete the old token.
+				Config: cfg("v2"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(ingestKeyAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: tokens("v2"),
+			},
+			{Config: cfg("v2"), PlanOnly: true},
+			{
+				// A failed add keeps the old token, and the next plan retries.
+				PreConfig:   func() { ums.withConfig(func() { ums.failConfigOps = map[string]int{"addAuthKeyToken": 1} }) },
+				Config:      cfg("v3"),
+				ExpectError: regexp.MustCompile(`(?s)Failed to add the ingest key's new token.*keeps its current token`),
+			},
+			{Config: cfg("v3"), PlanOnly: true, ExpectNonEmptyPlan: true},
+			{Config: cfg("v3"), Check: tokens("v3")},
 		},
 	})
 }
@@ -607,8 +669,8 @@ resource "kloudfuse_ingest_key" "test" {
 	})
 }
 
-// A replacement creates a new token: one that would already be expired is
-// refused at plan, before the replacement destroys the working key.
+// A rotation creates a new token: one that would already be expired is
+// refused at plan.
 func TestIngestKey_ReplacementWithPastExpiry(t *testing.T) {
 	ums := newFakeUMS(t)
 	expires := time.Now().Add(30 * 24 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339)
@@ -621,7 +683,7 @@ func TestIngestKey_ReplacementWithPastExpiry(t *testing.T) {
 				ExpectError: regexp.MustCompile(`token_expires_at is in the past`),
 			},
 			{
-				// The key wasn't destroyed: the original configuration plans no change.
+				// Nothing changed: the original configuration plans no change.
 				Config:   ingestKeyConfig(ums.URL(), "display_name = \"otel\"\n token_expires_at = \""+expires+"\""),
 				PlanOnly: true,
 			},
