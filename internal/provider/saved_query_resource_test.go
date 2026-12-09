@@ -351,12 +351,89 @@ func TestSavedQuery_DeletedOutsideTerraform(t *testing.T) {
 		Steps: []resource.TestStep{
 			{Config: cfg},
 			{
+				// An admin detached it, then deleted it in the UI.
 				PreConfig: func() {
 					ums.withBeffe(func(b *fakeBeffe) { b.workbooks = map[string]*client.SavedQuery{} })
+					ums.mu.Lock()
+					defer ums.mu.Unlock()
+					for k := range ums.markers {
+						if strings.HasPrefix(k, client.ManagedTypeSavedQuery+"/") {
+							delete(ums.markers, k)
+						}
+					}
 				},
 				Config:             cfg,
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+// beffe answers 404 for a workbook in a folder the token can no longer see:
+// while it's still marked it wasn't deleted, so it stays in state (no
+// duplicate created on the next apply).
+func TestSavedQuery_FolderAccessLost(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := savedQueryConfig(ums.URL(), `
+  name   = "Hidden"
+  query  = "*"
+  folder = "f1"
+`)
+	var id string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: func(s *terraform.State) (err error) { id, err = savedQueryID(s); return err }},
+			{
+				PreConfig:   func() { ums.withBeffe(func(b *fakeBeffe) { b.hidden = map[string]bool{id: true} }) },
+				Config:      cfg,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`still marked Managed by Terraform`),
+			},
+			{PreConfig: func() { ums.withBeffe(func(b *fakeBeffe) { b.hidden = nil }) }, Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// With folder mapping or RBAC off, beffe ignores folderUid: refused (and the
+// created saved query removed) rather than a diff on every plan.
+func TestSavedQuery_FolderMappingOff(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withBeffe(func(b *fakeBeffe) { b.folderMappingOff = true })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: savedQueryConfig(ums.URL(), `
+  name   = "Filed"
+  query  = "*"
+  folder = "f1"
+`),
+				ExpectError: regexp.MustCompile(`Saved query folder not supported`),
+			},
+			{
+				// Without folder it works; adding one later is refused too.
+				Config: savedQueryConfig(ums.URL(), `
+  name  = "Filed"
+  query = "*"
+`),
+				Check: func(*terraform.State) (err error) {
+					ums.withBeffe(func(b *fakeBeffe) {
+						if len(b.workbooks) != 1 {
+							err = fmt.Errorf("%d workbooks stored, want 1 (the refused create removed)", len(b.workbooks))
+						}
+					})
+					return err
+				},
+			},
+			{
+				Config: savedQueryConfig(ums.URL(), `
+  name   = "Filed"
+  query  = "*"
+  folder = "f1"
+`),
+				ExpectError: regexp.MustCompile(`Saved query folder not supported`),
 			},
 		},
 	})

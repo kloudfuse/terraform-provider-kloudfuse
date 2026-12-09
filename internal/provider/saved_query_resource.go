@@ -71,7 +71,8 @@ func (r *SavedQueryResource) Schema(ctx context.Context, req resource.SchemaRequ
 			},
 			"folder": schema.StringAttribute{
 				MarkdownDescription: "Uid of the folder the saved query is filed in, for example " +
-					"`kloudfuse_folder.sre.uid`. Unset, it is outside any folder, visible to everyone.",
+					"`kloudfuse_folder.sre.uid`. Unset, it is outside any folder, visible to everyone. Needs folder " +
+					"mapping and RBAC: where either is off, Kloudfuse ignores the folder, and the provider refuses it.",
 				Optional:   true,
 				Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
@@ -215,6 +216,15 @@ func (r *SavedQueryResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 	plan.ID = types.StringValue(created.ID)
+	if msg := r.folderIgnored(ctx, created.ID, plan.Folder); msg != "" {
+		if err := r.client.DeleteSavedQuery(ctx, created.ID); err != nil && !client.IsNotFound(err) {
+			msg += fmt.Sprintf(" Deleting the saved query it created (%s) failed too, so delete it in the UI: %s", created.ID, err)
+		} else {
+			msg += " The saved query it created was deleted."
+		}
+		resp.Diagnostics.AddAttributeError(path.Root("folder"), "Saved query folder not supported", msg)
+		return
+	}
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeSavedQuery, created.ID, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -227,6 +237,23 @@ func (r *SavedQueryResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	q, err := r.client.GetSavedQuery(ctx, state.ID.ValueString())
 	if client.IsNotFound(err) {
+		// beffe answers 404 too for a workbook in a folder the caller can no
+		// longer see. A marked one can't have been deleted outside Terraform
+		// (beffe refuses that, and an admin's detach removes the marker), so
+		// it's still there: keep it rather than create a duplicate.
+		marked, merr := r.client.IsManagedObject(ctx, client.ManagedTypeSavedQuery, state.ID.ValueString())
+		if merr != nil {
+			resp.Diagnostics.AddError("Failed to read saved query",
+				fmt.Sprintf("Saved query %s wasn't found, and its Managed by Terraform marker couldn't be checked: %s", state.ID.ValueString(), merr))
+			return
+		}
+		if marked {
+			resp.Diagnostics.AddError("Saved query not visible",
+				fmt.Sprintf("Saved query %s wasn't found, but it is still marked Managed by Terraform, so it wasn't deleted: "+
+					"most likely its folder is no longer visible to this token. Restore the token's access to the folder; "+
+					"if the saved query is really gone, remove it with terraform state rm.", state.ID.ValueString()))
+			return
+		}
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -286,9 +313,31 @@ func (r *SavedQueryResource) Update(ctx context.Context, req resource.UpdateRequ
 		resp.Diagnostics.AddError("Failed to update saved query", err.Error())
 		return
 	}
+	if !plan.Folder.Equal(state.Folder) {
+		if msg := r.folderIgnored(ctx, id, plan.Folder); msg != "" {
+			resp.Diagnostics.AddAttributeError(path.Root("folder"), "Saved query folder not supported", msg)
+			return
+		}
+	}
 	plan.ID = state.ID
 	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeSavedQuery, id, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// folderIgnored reads back the saved query id after a write that set folder,
+// and explains why when it isn't in that folder (beffe ignores folderUid with
+// folder mapping or RBAC off), or returns "". There's no capability to check
+// first, so the write tells.
+func (r *SavedQueryResource) folderIgnored(ctx context.Context, id string, folder types.String) string {
+	if folder.IsNull() || folder.IsUnknown() || folder.ValueString() == "" {
+		return ""
+	}
+	q, err := r.client.GetSavedQuery(ctx, id)
+	if err != nil || q.FolderUID != nil && *q.FolderUID != "" {
+		return "" // filed, or not known: the next refresh shows where
+	}
+	return fmt.Sprintf("Kloudfuse didn't file the saved query in folder %q: folder mapping or RBAC is off on this install, "+
+		"and it ignores folder. Remove folder from the configuration.", folder.ValueString())
 }
 
 func (r *SavedQueryResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
