@@ -245,6 +245,9 @@ func (l Logs) Validate(s *Spec) []error {
 			errs = append(errs, fmt.Errorf("anomaly.algorithm: logs alerts offer the basic and agile algorithms"))
 		}
 	}
+	if d.Type != TypeThreshold && d.Type != "" && !stageSurvives(l.Query) {
+		errs = append(errs, fmt.Errorf("logs.query: the query ends in a comment (or an unclosed quote), which would hide the %s stage appended after it; remove the comment", d.Type))
+	}
 	if holdsDetectionStage(l.Query) {
 		errs = append(errs, fmt.Errorf("logs.query: the query holds a detection stage (outlier, anomaly or predict); give the base query and choose detection with an outliers, forecast or anomaly block"))
 	}
