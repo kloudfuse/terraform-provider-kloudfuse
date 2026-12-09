@@ -3,12 +3,12 @@
 page_title: "kloudfuse_dashboard Resource - kloudfuse"
 subcategory: ""
 description: |-
-  A dashboard, from its Grafana JSON model: the same JSON grafana_dashboard takes, and what the Kloudfuse UI exports. Any JSON is accepted as is, including Kloudfuse panels (FuseQL, events, RUM) that only the Kloudfuse UI renders. Changes Grafana makes on save (id, version, key order and formatting) never show as drift; only real edits, in the UI or elsewhere, do. Reformatting config_json in your own configuration shows an in-place update ("whitespace changes") that re-saves the same content. Set uid inside the JSON to keep a stable uid (and links); changing it creates a new dashboard.
+  A dashboard, from its Grafana JSON model: the same JSON grafana_dashboard takes, and what the Kloudfuse UI exports. Any JSON is accepted as is, including Kloudfuse panels (FuseQL, events, RUM) that only the Kloudfuse UI renders. Changes Grafana makes on save (id, version, key order, formatting, number spelling such as 10.0 for 10, or any other rewrite such as a schemaVersion migration) never show as drift; only edits made after the save, in the UI or elsewhere, do. Reformatting config_json in your own configuration shows an in-place update ("whitespace changes") that re-saves the same content. Set uid inside the JSON to keep a stable uid (and links); changing it creates a new dashboard.
 ---
 
 # kloudfuse_dashboard (Resource)
 
-A dashboard, from its Grafana JSON model: the same JSON `grafana_dashboard` takes, and what the Kloudfuse UI exports. Any JSON is accepted as is, including Kloudfuse panels (FuseQL, events, RUM) that only the Kloudfuse UI renders. Changes Grafana makes on save (`id`, `version`, key order and formatting) never show as drift; only real edits, in the UI or elsewhere, do. Reformatting `config_json` in your own configuration shows an in-place update ("whitespace changes") that re-saves the same content. Set `uid` inside the JSON to keep a stable uid (and links); changing it creates a new dashboard.
+A dashboard, from its Grafana JSON model: the same JSON `grafana_dashboard` takes, and what the Kloudfuse UI exports. Any JSON is accepted as is, including Kloudfuse panels (FuseQL, events, RUM) that only the Kloudfuse UI renders. Changes Grafana makes on save (`id`, `version`, key order, formatting, number spelling such as `10.0` for `10`, or any other rewrite such as a `schemaVersion` migration) never show as drift; only edits made after the save, in the UI or elsewhere, do. Reformatting `config_json` in your own configuration shows an in-place update ("whitespace changes") that re-saves the same content. Set `uid` inside the JSON to keep a stable uid (and links); changing it creates a new dashboard.
 
 ## Example Usage
 
@@ -60,7 +60,7 @@ resource "kloudfuse_dashboard" "errors" {
 
 - `id` (String) Same as `uid`.
 - `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
-- `uid` (String) The dashboard's uid: the one in `config_json`, or generated.
+- `uid` (String) The dashboard's uid: the one in `config_json`, or one the provider generates.
 - `url` (String) Path of the dashboard page.
 - `version` (Number) Grafana's version number, incremented on each save.
 

@@ -88,7 +88,9 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A team: a named set of users with policies assigned to it. Shown under Teams in the Kloudfuse UI.\n\n" +
 			"`members` and `policies` are each managed only when set. Leave one out and Terraform reads it but never " +
-			"changes it, which suits teams whose members come from SSO group sync.",
+			"changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock " +
+			"Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI " +
+			"can't change the team's members or policy assignments either, even when they're left out here.",
 		Attributes: map[string]schema.Attribute{
 			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
@@ -98,7 +100,9 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Unique team name: letters, digits, spaces and `_ - ( ) . \\ : @ & # ,`, at most 128 characters. " +
-					"Renaming updates the team in place and moves its policy assignments to the new name.",
+					"Renaming updates the team in place and moves its policy assignments to the new name. It fails while the team " +
+					"has query priority rows, except those of a `kloudfuse_query_priority` whose `entity_name` references this " +
+					"attribute, which Terraform replaces around the rename.",
 				Required: true,
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 128),
@@ -150,7 +154,7 @@ func (r *TeamResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 	if req.Plan.Raw.IsNull() {
 		return // destroy: always allowed
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_team", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_team", req, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() || req.State.Raw.IsNull() {
 		return
 	}
@@ -203,6 +207,7 @@ func (r *TeamResource) Create(ctx context.Context, req resource.CreateRequest, r
 	partial.ID = types.StringValue(name)
 	partial.Members = nullIfUnknown(plan.Members)
 	partial.Policies = nullIfUnknown(plan.Policies)
+	partial.Managed = types.BoolValue(false) // not locked yet
 	resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -319,12 +324,29 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	planned := plan
 	r.readInto(ctx, newName, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeGroup, newName, &resp.Diagnostics)
+	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("members"), &plan.Members, planned.Members, &resp.Diagnostics)
+	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("policies"), &plan.Policies, planned.Policies, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// keepPlannedIfUnconfigured puts the planned value back into an attribute
+// left out of config. Such attributes are planned from state
+// (UseStateForUnknown), so if the server changed them between plan and apply
+// (SSO sync adding a member, say), returning the fresh read would fail the
+// apply with "inconsistent result after apply". Terraform doesn't manage
+// them, so the next refresh shows the change instead.
+func keepPlannedIfUnconfigured[T attr.Value](ctx context.Context, config tfsdk.Config, p path.Path, got *T, planned T, diags *diag.Diagnostics) {
+	var cfg T
+	diags.Append(config.GetAttribute(ctx, p, &cfg)...)
+	if cfg.IsNull() && !planned.IsUnknown() {
+		*got = planned
+	}
 }
 
 // rename renames a team, keeping exactly its policy assignments. UMS renames
@@ -353,6 +375,28 @@ func (r *TeamResource) rename(ctx context.Context, oldName, newName, email strin
 		return false
 	} else if !client.IsNotFound(err) {
 		diags.AddError("Failed to check the new team name", err.Error())
+		return false
+	}
+
+	// UMS keys query-priority rows by team name and doesn't move them on
+	// rename. Unlike policy mappings they can't be moved safely: writing
+	// rows needs the team to exist under that name, so they could only be
+	// copied after the rename and the old-name rows would then be
+	// undeletable (the PUT to a name no team has is a 404), left for a later
+	// team of that name to inherit; deleting them first instead would run
+	// the team without them (unblocking a blocked row) until the copy. So
+	// refuse. A kloudfuse_query_priority that references this team's name is
+	// replaced in the same apply, and Terraform destroys it (removing its
+	// rows) before renaming the team, so this only stops rows set elsewhere.
+	if rows, err := r.client.GetQueryPriority(ctx, client.EntityTypeTeam, oldName); err != nil {
+		diags.AddError("Failed to read team query priority before rename", err.Error())
+		return false
+	} else if n := countSlots(rows); n > 0 {
+		diags.AddAttributeError(path.Root("name"), "Team has query priority rows",
+			fmt.Sprintf("Can't rename %q to %q: the team has %d query priority row(s), which Kloudfuse would leave under "+
+				"the old name, where they can no longer be removed and a later team named %q would inherit them. Remove "+
+				"them first (or point the kloudfuse_query_priority that manages them at kloudfuse_team.<name>.name, so "+
+				"Terraform replaces it around the rename), then rename and set them again.", oldName, newName, n, oldName))
 		return false
 	}
 
@@ -633,6 +677,16 @@ func (r *TeamResource) readInto(ctx context.Context, name string, m *TeamResourc
 	m.Email = types.StringValue(t.Email)
 	m.Members = stringSet(emails, diags)
 	m.Policies = stringSet(policies, diags)
+}
+
+// countSlots counts the rows in a query-priority response (UMS lists every
+// class, empty or not).
+func countSlots(s client.QuerySlots) int {
+	n := 0
+	for _, streams := range s {
+		n += len(streams)
+	}
+	return n
 }
 
 func nullIfUnknown(s types.Set) types.Set {
