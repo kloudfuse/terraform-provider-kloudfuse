@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -708,4 +711,138 @@ func TestRateControlPolicy_DuplicateLabelMatcher(t *testing.T) {
 			},
 		},
 	})
+}
+
+// Removing or renaming a class that has label rules removes those rules
+// before the policy is saved: the ingester drops traffic routed to a class
+// the policy lacks, so no write may leave such a rule.
+func TestRateControlPolicy_RenameClassDropsNothing(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(second string) string {
+		return rcConfig(ums.URL(), `
+  stream_type    = "METRICS"
+  ingestion_rate = 1000
+  burst          = 100
+  default_class  = { rate = 500 }
+  custom_class = [
+    {
+      name       = "batch"
+      rate       = 100
+      label_rule = [{ labels = { namespace = "batch-.*" } }]
+    },
+    {
+      name       = "`+second+`"
+      rate       = 100
+      label_rule = [{ labels = { service = "chatty" } }]
+    },
+  ]
+`)
+	}
+	writes := func(want ...string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			var ops, dropped []string
+			ums.withConfig(func() {
+				ops, dropped = ums.rateControl().ops, ums.rateControl().dropped
+				ums.rateControl().ops = nil
+			})
+			if len(dropped) > 0 {
+				return fmt.Errorf("traffic dropped: %v", dropped)
+			}
+			if !slices.Equal(ops, want) {
+				return fmt.Errorf("writes = %v, want %v", ops, want)
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// Rules from the UI for a class no policy has yet: they are
+				// removed before the policy is saved.
+				PreConfig: func() {
+					ums.withConfig(func() {
+						ums.rateControl().rules["METRICS"] = []client.RateControlLabelRule{
+							{ClassName: "old", Labels: []client.RateControlLabelSel{{Key: "team", Value: "x"}}},
+							{ClassName: "batch", Labels: []client.RateControlLabelSel{{Key: "namespace", Value: "batch-.*"}}},
+						}
+					})
+				},
+				Config: cfg("noisy"),
+				Check: writes("addOrUpdateRateControlClassLabelRules METRICS", "addOrUpdateRateControlPolicy METRICS",
+					"addOrUpdateRateControlClassLabelRules METRICS"),
+			},
+			{
+				// A rename: the old class's rules go first.
+				Config: cfg("loud"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					writes("addOrUpdateRateControlClassLabelRules METRICS", "addOrUpdateRateControlPolicy METRICS",
+						"addOrUpdateRateControlClassLabelRules METRICS"),
+					checkRC(ums, "METRICS", func(_ *client.RateControlPolicy, rules []client.RateControlLabelRule, _ bool) error {
+						if got := rcRuleSummary(rules); got != "batch{namespace=batch-.*} loud{service=chatty}" {
+							return fmt.Errorf("rules = %s", got)
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				// No class removed: the policy, then the rules, as before.
+				Config: rcConfig(ums.URL(), `
+  stream_type    = "METRICS"
+  ingestion_rate = 1000
+  burst          = 100
+  default_class  = { rate = 500 }
+  custom_class = [
+    {
+      name       = "batch"
+      rate       = 100
+      label_rule = [{ labels = { namespace = "batch-.*" } }]
+    },
+    {
+      name       = "loud"
+      rate       = 100
+      label_rule = [{ labels = { service = "chatty" } }]
+    },
+    {
+      name       = "new"
+      rate       = 100
+      label_rule = [{ labels = { service = "fresh" } }]
+    },
+  ]
+`),
+				Check: writes("addOrUpdateRateControlPolicy METRICS", "addOrUpdateRateControlClassLabelRules METRICS"),
+			},
+		},
+	})
+}
+
+func TestRateControlPolicy_ZeroWarnings(t *testing.T) {
+	rule := types.ListValueMust(rcRuleType, []attr.Value{types.ObjectValueMust(rcRuleAttrTypes, map[string]attr.Value{
+		"labels": types.MapValueMust(types.StringType, map[string]attr.Value{"a": types.StringValue("b")}),
+	})})
+	class := func(name string, rate int64, rules types.List) rcClassModel {
+		return rcClassModel{Name: types.StringValue(name), Rate: types.Int64Value(rate), Action: types.StringValue("DROP"), LabelRule: rules}
+	}
+	summaries := func(burst, def int64, classes ...rcClassModel) []string {
+		var diags diag.Diagnostics
+		m := RateControlPolicyResourceModel{Burst: types.Int64Value(burst)}
+		rcWarnZeroRates(&m, rcDefaultModel{Rate: types.Int64Value(def)}, classes, &diags)
+		if diags.HasError() {
+			t.Fatalf("errors: %v", diags)
+		}
+		var out []string
+		for _, d := range diags.Warnings() {
+			out = append(out, d.Summary())
+		}
+		return out
+	}
+	if got := summaries(10, 5, class("a", 1, rule), class("spare", 0, types.ListNull(rcRuleType))); len(got) != 0 {
+		t.Errorf("unexpected warnings %v", got)
+	}
+	got := summaries(0, 0, class("a", 0, rule))
+	want := []string{"burst = 0 is a bucket of 1, not unlimited", "The default class's rate is 0", "A custom class's rate is 0"}
+	if !slices.Equal(got, want) {
+		t.Errorf("warnings = %v, want %v", got, want)
+	}
 }

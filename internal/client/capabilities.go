@@ -81,7 +81,13 @@ func (c *Client) GetCapabilities(ctx context.Context) (*Capabilities, error) {
 	// A read, though sent as POST (GraphQL): retried like a GET.
 	if err := c.DoReadPost(ctx, capabilitiesPath, body, &out); err != nil {
 		if IsNotFound(err) {
-			return nil, &ErrCapabilitiesUnsupported{Detail: "config-mgmt-service has no GraphQL endpoint at " + capabilitiesPath}
+			// A wrong provider url also ends here, so name the full URL.
+			target, rerr := c.resolve(capabilitiesPath, nil)
+			if rerr != nil {
+				target = capabilitiesPath
+			}
+			return nil, &ErrCapabilitiesUnsupported{Detail: "POST " + target + " returned 404 Not Found: either config-mgmt-service " +
+				"has no GraphQL endpoint (a release without Terraform support) or the provider url doesn't point at a Kloudfuse install"}
 		}
 		// gqlgen answers a query for an unknown field with 422 and the
 		// GraphQL error in the body.

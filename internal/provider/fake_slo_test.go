@@ -13,7 +13,13 @@ import (
 // The fake's SLO side: trace-query-service's getSLO, createSLO, editSLO and
 // deleteSLO at /v1/trace/query, with its lock (a marked SLO written without
 // the managed-by header is refused) and its folders (an SLO's alert folder is
-// created inside the folder it's given).
+// created inside the folder it's given, with folder mapping on).
+//
+// As trace-query-service (CreateSlo, EditSlo, GetSLO): createSLO and editSLO
+// answer alertFolder as the alert folder's title and no folderUid, which only
+// getSLO fills in; a window other than 30 (or 1 with short windows on) is
+// stored as 7; editSLO checks the window only when one is sent; an unknown id
+// is a NOT_FOUND error; with SLOs disabled getSLO answers an empty SLO.
 
 type fakeSLO struct {
 	slos   map[string]*client.SLO
@@ -21,6 +27,14 @@ type fakeSLO struct {
 	// lastInput is the sloParams literal of the last create or edit.
 	lastInput map[string]any
 	writes    int
+	// shortWindows is AllowShortSLOWindows (off by default, as there).
+	shortWindows bool
+	// folderMappingOff ignores folderUid, filing alert folders at the root.
+	folderMappingOff bool
+	// disabled is SLOEnabled = false.
+	disabled bool
+	// getErr, when set, is getSLO's error message (an INTERNAL error).
+	getErr string
 }
 
 func (f *fakeUMS) sloState() *fakeSLO {
@@ -80,7 +94,7 @@ func sloParamsLiteral(q string) string {
 }
 
 func sloFromParams(id string, p map[string]any) *client.SLO {
-	slo := &client.SLO{ID: id, Labels: map[string]any{}, Annotations: map[string]any{}, ContactPoints: []string{}, TimeWindow: 7}
+	slo := &client.SLO{ID: id, Labels: map[string]any{}, Annotations: map[string]any{}, ContactPoints: []string{}}
 	str := func(k string) *string {
 		if v, ok := p[k].(string); ok {
 			return &v
@@ -117,13 +131,21 @@ func sloFromParams(id string, p map[string]any) *client.SLO {
 	return slo
 }
 
+// sloAlertFolderTitle is the title CreateSLOAlert gives an SLO's alert folder.
+func sloAlertFolderTitle(slo *client.SLO) string {
+	if slo.Service != nil {
+		return slo.Service.Name + "-" + slo.Service.Hash
+	}
+	return "customSLO"
+}
+
 // sloAlertFolder is the alert folder Kloudfuse makes for an SLO inside parent
 // (or at the root): one per service, reused.
 func (f *fakeUMS) sloAlertFolder(slo *client.SLO, parent string) string {
-	title := "customSLO"
-	if slo.Service != nil {
-		title = slo.Service.Name + "-" + slo.Service.Hash
+	if f.sloState().folderMappingOff {
+		parent = ""
 	}
+	title := sloAlertFolderTitle(slo)
 	for uid, fl := range f.folders {
 		if fl.Title == title && fl.ParentUID == parent {
 			return uid
@@ -137,13 +159,16 @@ func (f *fakeUMS) sloAlertFolder(slo *client.SLO, parent string) string {
 
 func (f *fakeUMS) serveSLOQuery(w http.ResponseWriter, r *http.Request, q string) {
 	s := f.sloState()
-	gqlErr := func(msg string) {
-		writeJSON(w, http.StatusOK, map[string]any{"data": nil, "errors": []map[string]string{{"message": msg}}})
+	gqlErrType := func(msg, typ string) {
+		writeJSON(w, http.StatusOK, map[string]any{"data": nil, "errors": []map[string]any{
+			{"message": msg, "extensions": map[string]string{"errorType": typ}}}})
 	}
+	gqlErr := func(msg string) { gqlErrType(msg, "BAD_REQUEST") }
 	id := ""
 	if m := sloArgRE.FindStringSubmatch(q); m != nil {
 		_ = json.Unmarshal([]byte(m[1]), &id)
 	}
+	notFound := func() { gqlErrType("SLO "+id+" not found", "NOT_FOUND") }
 	terraform := r.Header.Get(client.HeaderManagedBy) == "terraform"
 	locked := func() bool {
 		if f.markers[client.ManagedTypeSLO+"/"+id] && !terraform {
@@ -164,11 +189,25 @@ func (f *fakeUMS) serveSLOQuery(w http.ResponseWriter, r *http.Request, q string
 	reply := func(field string, slo *client.SLO) {
 		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{field: slo}})
 	}
+	// A write answers the SLO as saved: alertFolder is the title, no folderUid.
+	replyWrite := func(field string, slo *client.SLO) {
+		out := *slo
+		out.FolderUID = nil
+		reply(field, &out)
+	}
 	switch {
 	case strings.Contains(q, "getSLO("):
+		if s.disabled {
+			reply("getSLO", &client.SLO{})
+			return
+		}
+		if s.getErr != "" {
+			gqlErrType(s.getErr, "INTERNAL")
+			return
+		}
 		slo := s.slos[id]
 		if slo == nil {
-			gqlErr("SLO " + id + " not found")
+			notFound()
 			return
 		}
 		reply("getSLO", slo)
@@ -180,18 +219,21 @@ func (f *fakeUMS) serveSLOQuery(w http.ResponseWriter, r *http.Request, q string
 		s.nextID++
 		s.writes++
 		slo := sloFromParams(fmt.Sprintf("slo-%d", s.nextID), p)
+		if slo.TimeWindow != 30 && (slo.TimeWindow != 1 || !s.shortWindows) {
+			slo.TimeWindow = 7
+		}
 		parent, _ := p["folderUid"].(string)
 		uid := f.sloAlertFolder(slo, parent)
-		slo.FolderUID, slo.AlertFolder = &uid, uid
+		slo.FolderUID, slo.AlertFolder = &uid, sloAlertFolderTitle(slo)
 		s.slos[slo.ID] = slo
-		reply("createSLO", slo)
+		replyWrite("createSLO", slo)
 	case strings.Contains(q, "editSLO("):
 		if locked() {
 			return
 		}
 		cur := s.slos[id]
 		if cur == nil {
-			gqlErr("SLO " + id + " not found")
+			notFound()
 			return
 		}
 		p, ok := params()
@@ -199,24 +241,24 @@ func (f *fakeUMS) serveSLOQuery(w http.ResponseWriter, r *http.Request, q string
 			return
 		}
 		next := sloFromParams(id, p)
-		if next.Name != cur.Name || next.TimeWindow != cur.TimeWindow || (next.Service == nil) != (cur.Service == nil) ||
+		if next.Name != cur.Name || (next.TimeWindow != 0 && next.TimeWindow != cur.TimeWindow) || (next.Service == nil) != (cur.Service == nil) ||
 			next.Service != nil && next.Service.Hash != cur.Service.Hash {
 			gqlErr("Name, service and timeWindow cannot be changed for existing SLO " + id)
 			return
 		}
-		next.Type = cur.Type
+		next.Type, next.TimeWindow = cur.Type, cur.TimeWindow
 		parent, _ := p["folderUid"].(string)
 		uid := f.sloAlertFolder(next, parent)
-		next.FolderUID, next.AlertFolder = &uid, uid
+		next.FolderUID, next.AlertFolder = &uid, sloAlertFolderTitle(next)
 		s.writes++
 		s.slos[id] = next
-		reply("editSLO", next)
+		replyWrite("editSLO", next)
 	case strings.Contains(q, "deleteSLO("):
 		if locked() {
 			return
 		}
 		if s.slos[id] == nil {
-			gqlErr("SLO " + id + " not found")
+			notFound()
 			return
 		}
 		delete(s.slos, id)

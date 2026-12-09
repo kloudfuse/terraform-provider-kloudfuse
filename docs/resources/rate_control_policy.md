@@ -62,7 +62,7 @@ resource "kloudfuse_rate_control_policy" "logs" {
 
 ### Required
 
-- `burst` (Number) How far a spike may exceed the cap: a bucket capacity in the stream's unit (samples, lines, spans or events, not per second). `0` allows no burst.
+- `burst` (Number) How far a spike may exceed the cap: a bucket capacity in the stream's unit (samples, lines, spans or events, not per second). The ingester divides it evenly between its replicas, then gives each class a share in proportion to the class's rate (in whole percent of `ingestion_rate`), and never less than 1. Traffic is charged to the bucket per series (the samples it carries) or per event, and per batch for Kinesis and Heroku logs, so a charge larger than a class's bucket is always dropped. `0` doesn't turn bursting off: every bucket is then 1, which drops every such charge (the plan warns).
 - `default_class` (Attributes) The class of traffic no label rule routes elsewhere. Kloudfuse names it `default`. (see [below for nested schema](#nestedatt--default_class))
 - `ingestion_rate` (Number) The stream's ingestion cap, per second, in the stream's unit (for example samples per second for `METRICS`). At least 1, and at least the sum of the class rates.
 - `stream_type` (String) The stream: `METRICS`, `EVENTS`, `LOGS`, `TRACES`, `RUM` or `AGENT`. Changing it replaces the policy.
@@ -82,7 +82,7 @@ resource "kloudfuse_rate_control_policy" "logs" {
 
 Required:
 
-- `rate` (Number) The class's rate, per second, in the stream's unit.
+- `rate` (Number) The class's rate, per second, in the stream's unit. `0` drops all of the class's traffic: here, everything no label rule routes elsewhere (the plan warns).
 
 Optional:
 
@@ -95,7 +95,7 @@ Optional:
 Required:
 
 - `name` (String) The class's name, unique in the policy. `default` is reserved.
-- `rate` (Number) The class's rate, per second, in the stream's unit.
+- `rate` (Number) The class's rate, per second, in the stream's unit. `0` drops all traffic the class's label rules match (the plan warns when it has any).
 
 Optional:
 

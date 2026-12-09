@@ -245,9 +245,9 @@ func TestRemapConfig_Lifecycle(t *testing.T) {
 	})
 }
 
-// TestRemapConfig_AdoptsExisting: creating the resource replaces rules
-// already there (and warns).
-func TestRemapConfig_AdoptsExisting(t *testing.T) {
+// TestRemapConfig_RefusesExisting: creating the resource refuses to replace
+// rules already there, or another configuration's lock, and points to import.
+func TestRemapConfig_RefusesExisting(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.withConfig(func() {
 		s := ums.remapState()
@@ -255,18 +255,44 @@ func TestRemapConfig_AdoptsExisting(t *testing.T) {
 		s.rules = []fakeRemapRule{{ID: "ui-1", Enabled: true, Args: map[string]any{"kf_msg": []any{"$.x"}},
 			Conditions: []client.RemapCondition{{Matcher: "__kf_agent", Op: "==", Value: "otlp"}}}}
 	})
+	unchanged := func() error {
+		var err error
+		ums.withConfig(func() {
+			if s := ums.remapState(); s.writes != 0 {
+				err = fmt.Errorf("%d writes from a refused create:\n%s", s.writes, remapSummary(s))
+			}
+		})
+		return err
+	}
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{{
-			Config: remapConfig(ums.URL(), remapFluentBit),
-			Check: checkRemap(ums, func(s *fakeRemap) error {
-				if got := remapSummary(s); !strings.HasPrefix(got, "fluent-bit:") || len(s.rules) != 1 {
-					return fmt.Errorf("rules:\n%s", got)
-				}
-				return nil
-			}),
+			Config:      remapConfig(ums.URL(), remapFluentBit),
+			ExpectError: regexp.MustCompile(`(?s)has 1 rule\(s\).*terraform import\s+<address>\s+default`),
 		}},
 	})
+	if err := unchanged(); err != nil {
+		t.Fatal(err)
+	}
+
+	// No rules, but another configuration's lock.
+	ums.withConfig(func() { ums.remapState().rules = nil })
+	ums.mu.Lock()
+	if ums.markers == nil {
+		ums.markers = map[string]bool{}
+	}
+	ums.markers[client.ManagedTypeRemapConfig+"/"+client.RemapConfigMarkerName] = true
+	ums.mu.Unlock()
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      remapConfig(ums.URL(), remapFluentBit),
+			ExpectError: regexp.MustCompile(`(?s)already managed by Terraform.*terraform import\s+<address>\s+default`),
+		}},
+	})
+	if err := unchanged(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRemapConfig_Validation(t *testing.T) {
@@ -540,6 +566,12 @@ resource "kloudfuse_remap_config" "test" {
 `
 	}
 	n := fmt.Sprint(len(original) + 1)
+	var steps []resource.TestStep
+	if len(original) > 0 {
+		// Create refuses to replace existing rules: import them first.
+		steps = append(steps, resource.TestStep{Config: cfg(true, "$.tf_acc_message"), ResourceName: remapAddr,
+			ImportState: true, ImportStateId: "default", ImportStatePersist: true})
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
@@ -554,8 +586,8 @@ resource "kloudfuse_remap_config" "test" {
 			}
 			return restoreErr
 		},
-		Steps: []resource.TestStep{
-			{
+		Steps: append(steps,
+			resource.TestStep{
 				Config: cfg(true, "$.tf_acc_message"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(remapAddr, "managed", "true"),
@@ -581,11 +613,11 @@ resource "kloudfuse_remap_config" "test" {
 					},
 				),
 			},
-			{Config: cfg(true, "$.tf_acc_message"), PlanOnly: true},
-			{Config: cfg(true, "$.tf_acc_msg"), Check: resource.TestCheckResourceAttr(remapAddr, "rules."+fmt.Sprint(len(original))+".args", `{"kf_msg":["$.tf_acc_msg"]}`)},
-			{Config: cfg(false, "$.tf_acc_msg"), Check: resource.TestCheckResourceAttr(remapAddr, "rules."+fmt.Sprint(len(original))+".enabled", "false")},
-			{ResourceName: remapAddr, ImportState: true, ImportStateId: "default", ImportStateVerify: true},
-		},
+			resource.TestStep{Config: cfg(true, "$.tf_acc_message"), PlanOnly: true},
+			resource.TestStep{Config: cfg(true, "$.tf_acc_msg"), Check: resource.TestCheckResourceAttr(remapAddr, "rules."+fmt.Sprint(len(original))+".args", `{"kf_msg":["$.tf_acc_msg"]}`)},
+			resource.TestStep{Config: cfg(false, "$.tf_acc_msg"), Check: resource.TestCheckResourceAttr(remapAddr, "rules."+fmt.Sprint(len(original))+".enabled", "false")},
+			resource.TestStep{ResourceName: remapAddr, ImportState: true, ImportStateId: "default", ImportStateVerify: true},
+		),
 	})
 }
 

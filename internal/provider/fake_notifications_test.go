@@ -14,13 +14,21 @@ import (
 // alert rule, mute timing and (k8s-style) template APIs, as reached through
 // UMS's /grafana proxy, with the behaviours the provider depends on:
 //
-//   - secret settings come back as [REDACTED], and writing [REDACTED] keeps
+//   - secret settings (secretSettingKeys, per type, from Grafana's schemas)
+//     come back as [REDACTED], and writing [REDACTED] keeps
 //     the stored value;
 //   - renaming a receiver repoints routes at the new name but keeps their
 //     label matchers;
 //   - a receiver a route still names, or a mute timing a route uses, can't
 //     be deleted;
-//   - a policy tree naming an unknown receiver or mute timing is refused.
+//   - a policy tree naming an unknown receiver or mute timing is refused;
+//   - mute timing ranges are stored in Alertmanager's text form, not as sent
+//     (see amCanonical);
+//   - provenance: a write with X-Disable-Provenance stores none, one without
+//     stores "api"; a contact point can't change provenance unless it has
+//     none (500, contactpoints.go UpdateContactPoint), and a mute timing
+//     can't move from a provenance to none on update or delete (403,
+//     ValidateProvenanceRelaxed).
 type fakeNotifications struct {
 	integrations []*client.ContactPointIntegration
 	tree         client.PolicyTree
@@ -65,8 +73,6 @@ type fakeNotifications struct {
 	// alertState is the alert-rule side (fake_alerts_test.go).
 	alertState *fakeAlerts
 }
-
-var fakeSecretKeys = map[string]bool{"url": true, "token": true, "password": true, "integrationKey": true, "apiKey": true}
 
 func newFakeNotifications() *fakeNotifications {
 	n := &fakeNotifications{
@@ -164,7 +170,7 @@ func (n *fakeNotifications) redacted(ci *client.ContactPointIntegration) client.
 	out := *ci
 	out.Settings = map[string]any{}
 	for k, v := range ci.Settings {
-		if fakeSecretKeys[k] {
+		if isSecretSetting(ci.Type, k) {
 			v = client.RedactedValue
 		}
 		out.Settings[k] = v
@@ -199,7 +205,7 @@ func (n *fakeNotifications) keepSecrets(in *client.ContactPointIntegration, stor
 			}
 			continue
 		}
-		if fakeSecretKeys[k] {
+		if isSecretSetting(in.Type, k) {
 			n.secretsWritten[in.Name+"/"+k] = fmt.Sprint(v)
 		}
 	}
@@ -254,6 +260,7 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 			return
 		}
 		n.keepSecrets(&ci, nil)
+		ci.Provenance = requestedProvenance(r)
 		n.integrations = append(n.integrations, &ci)
 		writeJSON(w, http.StatusAccepted, n.redacted(&ci))
 	case len(seg) == 1 && r.Method == http.MethodPut:
@@ -273,6 +280,12 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid body"})
 			return
 		}
+		if want := requestedProvenance(r); stored.Provenance != want && stored.Provenance != "" {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"message": fmt.Sprintf("cannot change provenance from '%s' to '%s'", stored.Provenance, want)})
+			return
+		}
+		ci.Provenance = requestedProvenance(r)
 		n.keepSecrets(&ci, stored)
 		lose := n.loseContactPointPutResponse
 		n.loseContactPointPutResponse = false
@@ -426,8 +439,8 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 			writeJSON(w, http.StatusConflict, map[string]string{"message": "a mute timing with this name already exists"})
 			return
 		}
-		mt.Version = "v1"
-		n.muteTimings[mt.Name] = mt
+		mt.Version, mt.Provenance = "v1", requestedProvenance(r)
+		n.muteTimings[mt.Name] = amCanonical(mt)
 		writeJSON(w, http.StatusCreated, mt)
 	case len(seg) == 1 && r.Method == http.MethodGet:
 		mt, ok := n.muteTimings[seg[0]]
@@ -437,8 +450,14 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 		}
 		writeJSON(w, http.StatusOK, mt)
 	case len(seg) == 1 && r.Method == http.MethodPut:
-		if _, ok := n.muteTimings[seg[0]]; !ok {
+		cur, ok := n.muteTimings[seg[0]]
+		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"message": "mute timing not found"})
+			return
+		}
+		if cur.Provenance != "" && requestedProvenance(r) == "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"message": "Resource with provenance status '" +
+				cur.Provenance + "' cannot be managed via API that handles resources with provenance status 'none'"})
 			return
 		}
 		var mt client.MuteTiming
@@ -446,12 +465,18 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invalid mute timing"})
 			return
 		}
-		mt.Name, mt.Version = seg[0], "v2"
-		n.muteTimings[seg[0]] = mt
+		mt.Name, mt.Version, mt.Provenance = seg[0], "v2", requestedProvenance(r)
+		n.muteTimings[seg[0]] = amCanonical(mt)
 		writeJSON(w, http.StatusAccepted, mt)
 	case len(seg) == 1 && r.Method == http.MethodDelete:
-		if _, ok := n.muteTimings[seg[0]]; !ok {
+		cur, ok := n.muteTimings[seg[0]]
+		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"message": "mute timing not found"})
+			return
+		}
+		if cur.Provenance != "" && requestedProvenance(r) == "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"message": "Resource with provenance status '" +
+				cur.Provenance + "' cannot be managed via API that handles resources with provenance status 'none'"})
 			return
 		}
 		if n.refuseMuteDelete {
@@ -470,6 +495,65 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 	default:
 		http.Error(w, "unexpected", http.StatusNotFound)
 	}
+}
+
+// amCanonical stores a mute timing as Grafana does: it parses each range
+// with Alertmanager's timeinterval package and keeps the parsed value, so a
+// read returns that package's marshalled text. Weekdays are lowercased names
+// (WeekdayRange.MarshalText); months, days and years go through
+// InclusiveRange.MarshalText, which writes numbers ("january:march" -> "1:3");
+// a range whose ends are equal is written once.
+func amCanonical(mt client.MuteTiming) client.MuteTiming {
+	months := []string{"", "january", "february", "march", "april", "may", "june", "july", "august",
+		"september", "october", "november", "december"}
+	conv := func(in []string, member func(string) string) []string {
+		var out []string
+		for _, r := range in {
+			ends := strings.Split(strings.ToLower(r), ":")
+			for i := range ends {
+				ends[i] = member(ends[i])
+			}
+			if len(ends) == 2 && ends[0] == ends[1] {
+				ends = ends[:1]
+			}
+			out = append(out, strings.Join(ends, ":"))
+		}
+		return out
+	}
+	number := func(s string) string {
+		var n int
+		if _, err := fmt.Sscanf(s, "%d", &n); err != nil {
+			return s
+		}
+		return fmt.Sprint(n)
+	}
+	month := func(s string) string {
+		for i, m := range months {
+			if i > 0 && m == s {
+				return fmt.Sprint(i)
+			}
+		}
+		return number(s)
+	}
+	out := mt
+	out.TimeIntervals = nil
+	for _, ti := range mt.TimeIntervals {
+		ti.Weekdays = conv(ti.Weekdays, func(s string) string { return s })
+		ti.Months = conv(ti.Months, month)
+		ti.DaysOfMonth = conv(ti.DaysOfMonth, number)
+		ti.Years = conv(ti.Years, number)
+		out.TimeIntervals = append(out.TimeIntervals, ti)
+	}
+	return out
+}
+
+// requestedProvenance is the provenance Grafana's provisioning API writes
+// for the request (determineProvenance).
+func requestedProvenance(r *http.Request) string {
+	if _, disabled := r.Header["X-Disable-Provenance"]; disabled {
+		return ""
+	}
+	return "api"
 }
 
 // templateUID derives a uid from the title, as Grafana does (its exact
