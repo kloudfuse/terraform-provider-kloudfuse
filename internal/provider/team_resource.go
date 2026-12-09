@@ -313,11 +313,28 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	planned := plan
 	r.readInto(ctx, newName, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("members"), &plan.Members, planned.Members, &resp.Diagnostics)
+	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("policies"), &plan.Policies, planned.Policies, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// keepPlannedIfUnconfigured puts the planned value back into an attribute
+// left out of config. Such attributes are planned from state
+// (UseStateForUnknown), so if the server changed them between plan and apply
+// (SSO sync adding a member, say), returning the fresh read would fail the
+// apply with "inconsistent result after apply". Terraform doesn't manage
+// them, so the next refresh shows the change instead.
+func keepPlannedIfUnconfigured(ctx context.Context, config tfsdk.Config, p path.Path, got *types.Set, planned types.Set, diags *diag.Diagnostics) {
+	var cfg types.Set
+	diags.Append(config.GetAttribute(ctx, p, &cfg)...)
+	if cfg.IsNull() && !planned.IsUnknown() {
+		*got = planned
+	}
 }
 
 // rename renames a team, keeping exactly its policy assignments. UMS renames

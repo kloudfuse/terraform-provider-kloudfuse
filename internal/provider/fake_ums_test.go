@@ -50,6 +50,10 @@ type fakeUMS struct {
 	// claimAfterFirstGet: the first GET for this team name answers 404 and
 	// then creates the team, as if another apply claimed the name.
 	claimAfterFirstGet string
+	// afterTeamPut runs once (under the lock) after the next successful
+	// PUT /groups/{name}, to change the server mid-apply as SSO sync or a UI
+	// user could.
+	afterTeamPut func(f *fakeUMS)
 }
 
 type fakeTeam struct {
@@ -304,6 +308,10 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 			f.failTeamGets = f.failTeamGetsAfterRenameError
 			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
 			return
+		}
+		if fn := f.afterTeamPut; fn != nil {
+			f.afterTeamPut = nil
+			fn(f)
 		}
 		_ = json.NewEncoder(w).Encode(client.Team{Name: req.Name, Email: team.email})
 
