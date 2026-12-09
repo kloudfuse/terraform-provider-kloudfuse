@@ -254,14 +254,14 @@ func (r *UserResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 // as success. UMS answers 500 rather than 404 for an unknown user, so check
 // first, and re-check after an error (a lost response may hide a success).
 func (r *UserResource) deleteUser(ctx context.Context, email string, diags *diag.Diagnostics) bool {
-	if _, err := r.client.GetUser(ctx, email); client.IsNotFound(err) {
-		return true
-	} else if err != nil {
+	if gone, err := r.client.UserGone(ctx, email); err != nil {
 		diags.AddError("Failed to read user", err.Error())
 		return false
+	} else if gone {
+		return true
 	}
 	if err := r.client.DeleteUser(ctx, email); err != nil {
-		if _, gerr := r.client.GetUser(ctx, email); client.IsNotFound(gerr) {
+		if gone, gerr := r.client.UserGone(ctx, email); gerr == nil && gone {
 			return true
 		}
 		diags.AddError("Failed to remove user", err.Error())

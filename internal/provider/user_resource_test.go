@@ -502,6 +502,43 @@ func TestUserResource_ImportDotSegment(t *testing.T) {
 	}
 }
 
+// UMS answers 404 on GET /users/{email} when Grafana is unreachable. With
+// delete_on_destroy, such a blip must fail the destroy, not pass for "user
+// already gone" and remove the policies while the user still exists.
+func TestUserResource_DestroyDuringLookupBlip(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	cfg := userConfig(ums.URL(), `
+  policies          = [kloudfuse_policy.logs.name]
+  delete_on_destroy = true
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				// The plan's refresh takes the first failed lookup (and reads
+				// the user as not signed in yet); destroy gets the second.
+				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failUserGets = 2 }) },
+				Config:      providerConfig(ums.URL()) + twoPolicies, // destroy the user only
+				ExpectError: regexp.MustCompile(`(?s)confirming that with the user list\s+failed`),
+			},
+			{
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) { f.failUserGets, f.failUserList = 0, 0 })
+					if ums.userState("alice@example.com") == nil {
+						t.Error("user removed")
+					}
+					if m := ums.userMappings("alice@example.com"); len(m) != 1 {
+						t.Errorf("policies removed although the user still exists: %v", m)
+					}
+				},
+				Config: cfg,
+			},
+		},
+	})
+}
+
 // UMS reports a Grafana server admin as Admin whatever their org role, so
 // another role can never be applied; say so instead of failing with an
 // inconsistent result.

@@ -36,6 +36,11 @@ type fakeUMS struct {
 	// serverAdmins are Grafana server admins: GET /users/{email} reports
 	// them as Admin whatever their org role, as UMS GetUserRole does.
 	serverAdmins map[string]bool
+	// failUserGets makes the next n GET /users/{email} fail as UMS does when
+	// Grafana is unreachable: 404 "User not found", with the user list
+	// failing with 500 right after.
+	failUserGets int
+	failUserList int
 	mappings     map[mappingKey]bool
 	sas          []*fakeSA
 	nextID       int64
@@ -550,6 +555,24 @@ func (f *fakeUMS) userMappings(email string) []string {
 // PUT 500 for an unknown user (as UMS does), DELETE 403 for the built-in
 // admin; /users/{email}/policies reads mappings by email.
 func (f *fakeUMS) serveUsers(w http.ResponseWriter, r *http.Request, seg []string) {
+	if len(seg) == 0 && r.Method == http.MethodGet {
+		if f.failUserList > 0 {
+			f.failUserList--
+			http.Error(w, "Failed to get users", http.StatusInternalServerError)
+			return
+		}
+		out := struct {
+			Users []client.User `json:"users"`
+			Total int           `json:"total"`
+		}{Users: []client.User{}}
+		for _, u := range f.userInfo {
+			out.Users = append(out.Users, *u) // the org role, even for server admins
+		}
+		sort.Slice(out.Users, func(i, j int) bool { return out.Users[i].Email < out.Users[j].Email })
+		out.Total = len(out.Users)
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
 	if len(seg) == 0 {
 		f.unexpected(w, r)
 		return
@@ -579,6 +602,12 @@ func (f *fakeUMS) serveUsers(w http.ResponseWriter, r *http.Request, seg []strin
 	u, ok := f.userInfo[email]
 	switch r.Method {
 	case http.MethodGet:
+		if f.failUserGets > 0 {
+			f.failUserGets--
+			f.failUserList++
+			http.Error(w, "User not found", http.StatusNotFound)
+			return
+		}
 		if !ok {
 			http.Error(w, "User not found", http.StatusNotFound)
 			return
