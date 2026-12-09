@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -72,6 +73,20 @@ type AlertResourceModel struct {
 	IsPaused      types.Bool           `tfsdk:"is_paused"`
 	InSync        types.Bool           `tfsdk:"in_sync"`
 	Managed       types.Bool           `tfsdk:"managed"`
+
+	NotificationSettings        *AlertNotificationSettingsModel `tfsdk:"notification_settings"`
+	MissingSeriesEvalsToResolve types.Int64                     `tfsdk:"missing_series_evals_to_resolve"`
+}
+
+// AlertNotificationSettingsModel is Grafana's simplified routing.
+type AlertNotificationSettingsModel struct {
+	Receiver            types.String `tfsdk:"receiver"`
+	GroupBy             types.List   `tfsdk:"group_by"`
+	GroupWait           types.String `tfsdk:"group_wait"`
+	GroupInterval       types.String `tfsdk:"group_interval"`
+	RepeatInterval      types.String `tfsdk:"repeat_interval"`
+	MuteTimeIntervals   types.List   `tfsdk:"mute_time_intervals"`
+	ActiveTimeIntervals types.List   `tfsdk:"active_time_intervals"`
 }
 
 // AlertLogsModel is the logs stream block.
@@ -239,10 +254,60 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
 			},
+			"notification_settings": schema.SingleNestedAttribute{
+				MarkdownDescription: "Grafana's simplified routing: the alert notifies `receiver` directly and the " +
+					"notification policy tree is skipped, so while this is set the `contact_points` labels don't route " +
+					"it. The alert editor writes it for a rule that names a direct receiver; import reads it so the " +
+					"first apply keeps that routing. The warning rule inherits it, unless `warning.contact_points` " +
+					"names anything other than this receiver alone.",
+				Optional: true,
+				Attributes: map[string]schema.Attribute{
+					"receiver": schema.StringAttribute{
+						MarkdownDescription: "Name of the contact point to notify.",
+						Required:            true,
+						Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+					},
+					"group_by": schema.ListAttribute{
+						MarkdownDescription: "Labels to group notifications by.",
+						ElementType:         types.StringType,
+						Optional:            true,
+					},
+					"group_wait": schema.StringAttribute{
+						MarkdownDescription: "How long to wait before the first notification of a group, e.g. `30s`.",
+						Optional:            true,
+					},
+					"group_interval": schema.StringAttribute{
+						MarkdownDescription: "How long to wait before notifying about new alerts in a group, e.g. `5m`.",
+						Optional:            true,
+					},
+					"repeat_interval": schema.StringAttribute{
+						MarkdownDescription: "How long to wait before repeating a notification, e.g. `4h`.",
+						Optional:            true,
+					},
+					"mute_time_intervals": schema.ListAttribute{
+						MarkdownDescription: "Names of mute timings during which notifications are muted.",
+						ElementType:         types.StringType,
+						Optional:            true,
+					},
+					"active_time_intervals": schema.ListAttribute{
+						MarkdownDescription: "Names of mute timings outside of which notifications are muted.",
+						ElementType:         types.StringType,
+						Optional:            true,
+					},
+				},
+			},
+			"missing_series_evals_to_resolve": schema.Int64Attribute{
+				MarkdownDescription: "How many consecutive evaluations a series must be missing before its alert " +
+					"resolves (the editor's \"Missing series evaluations to resolve\"). Grafana's default, 2, when not set.",
+				Optional:   true,
+				Validators: []validator.Int64{int64validator.AtLeast(1)},
+			},
 			"in_sync": schema.BoolAttribute{
 				MarkdownDescription: "Whether the rules in Grafana are the ones this configuration writes. Reads " +
 					"`false` when the query, detection, condition or warning tier was changed outside Terraform " +
-					"(for example in the alert editor); the next apply writes them back.",
+					"(for example in the alert editor); the next apply writes them back. An alert imported from the " +
+					"alert editor always reads `false` at first: the first apply moves it and its warning rule into " +
+					"the rule group `tf_<uid>`.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.Bool{planManagedTrue{}},
 			},
@@ -326,7 +391,7 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 					},
 					"interval": schema.StringAttribute{
 						MarkdownDescription: "Seasonal only: the spacing of the points fitted. Hourly: `5m`, `10m` " +
-							"(default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `1h30m`.",
+							"(default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `90m`.",
 						Optional: true,
 					},
 				},
@@ -535,6 +600,19 @@ func (m *AlertResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) 
 		s.Condition = alerts.Condition{Reducer: strVal(c.Reducer), Operator: strVal(c.Operator),
 			Threshold: floatPtr(c.Threshold), Recovery: floatPtr(c.RecoveryThreshold)}
 	}
+	if n := m.NotificationSettings; n != nil {
+		vals = append(vals, n.Receiver, n.GroupBy, n.GroupWait, n.GroupInterval, n.RepeatInterval, n.MuteTimeIntervals, n.ActiveTimeIntervals)
+		s.NotificationSettings = &alerts.NotificationSettings{
+			Receiver: strVal(n.Receiver), GroupBy: listStrings(ctx, n.GroupBy, diags),
+			GroupWait: strVal(n.GroupWait), GroupInterval: strVal(n.GroupInterval), RepeatInterval: strVal(n.RepeatInterval),
+			MuteTimeIntervals: listStrings(ctx, n.MuteTimeIntervals, diags), ActiveTimeIntervals: listStrings(ctx, n.ActiveTimeIntervals, diags),
+		}
+	}
+	vals = append(vals, m.MissingSeriesEvalsToResolve)
+	if v := m.MissingSeriesEvalsToResolve; !v.IsNull() && !v.IsUnknown() {
+		n := v.ValueInt64()
+		s.MissingSeriesEvalsToResolve = &n
+	}
 	if w := m.Warning; w != nil {
 		vals = append(vals, w.Threshold, w.RecoveryThreshold, w.ContactPoints)
 		s.Warning = &alerts.Warning{Threshold: w.Threshold.ValueFloat64(), Recovery: floatPtr(w.RecoveryThreshold),
@@ -542,6 +620,28 @@ func (m *AlertResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) 
 		sort.Strings(s.Warning.ContactPoints)
 	}
 	return s, !unknown(vals...)
+}
+
+// listStrings returns a list's known elements; nil when null or unknown.
+func listStrings(ctx context.Context, l types.List, diags *diag.Diagnostics) []string {
+	if l.IsNull() || unknown(l) {
+		return nil
+	}
+	var out []string
+	diags.Append(l.ElementsAs(ctx, &out, false)...)
+	return out
+}
+
+// optionalList is a list of ss, null when empty.
+func optionalList(ss []string) types.List {
+	if len(ss) == 0 {
+		return types.ListNull(types.StringType)
+	}
+	vals := make([]attr.Value, len(ss))
+	for i, v := range ss {
+		vals[i] = types.StringValue(v)
+	}
+	return types.ListValueMust(types.StringType, vals)
 }
 
 func optionalString(s string) types.String {
@@ -582,6 +682,18 @@ func (m *AlertResourceModel) fromSpec(s alerts.Spec) {
 	m.Labels = stringMapOf(s.Labels)
 	m.Summary, m.Description, m.RunbookURL = optionalString(s.Summary), optionalString(s.Description), optionalString(s.RunbookURL)
 	m.IsPaused = types.BoolValue(s.IsPaused)
+	m.NotificationSettings = nil
+	if n := s.NotificationSettings; n != nil {
+		m.NotificationSettings = &AlertNotificationSettingsModel{
+			Receiver: types.StringValue(n.Receiver), GroupBy: optionalList(n.GroupBy),
+			GroupWait: optionalString(n.GroupWait), GroupInterval: optionalString(n.GroupInterval), RepeatInterval: optionalString(n.RepeatInterval),
+			MuteTimeIntervals: optionalList(n.MuteTimeIntervals), ActiveTimeIntervals: optionalList(n.ActiveTimeIntervals),
+		}
+	}
+	m.MissingSeriesEvalsToResolve = types.Int64Null()
+	if v := s.MissingSeriesEvalsToResolve; v != nil {
+		m.MissingSeriesEvalsToResolve = types.Int64Value(*v)
+	}
 	m.Metrics, m.Logs = nil, nil
 	switch q := s.Stream.(type) {
 	case alerts.Metrics:
@@ -887,13 +999,23 @@ func (r *AlertResource) checkUIDsFree(ctx context.Context, op string, diags *dia
 }
 
 // checkGroupOwned adds an error when the alert's group, tf_<uid> in
-// folderUID, holds a rule other than owned.
+// folderUID, holds a rule other than owned. A rule there whose
+// parentRuleUid is uid is this alert's warning (one added in the alert
+// editor has a uid of its own), and is owned too: the write replaces it.
 func (r *AlertResource) checkGroupOwned(ctx context.Context, op, folderUID, uid string, owned []string, diags *diag.Diagnostics) bool {
 	group := alerts.GroupName(uid)
 	g, err := r.client.GetRulerGroup(ctx, folderUID, group)
 	if err != nil {
 		diags.AddError("Failed to "+op+" alert", err.Error())
 		return false
+	}
+	if g != nil {
+		owned = append([]string(nil), owned...)
+		for _, rule := range g.Rules {
+			if rule.Annotations["parentRuleUid"] == uid {
+				owned = append(owned, rule.GrafanaAlert.UID)
+			}
+		}
 	}
 	if foreign := foreignRules(g, owned...); len(foreign) > 0 {
 		diags.AddError("Rule group already in use",
@@ -1039,9 +1161,17 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		resp.State.RemoveResource(ctx)
 		return
 	}
+	importing := state.Title.IsNull()
+	// Enforced only on import: an alert already managed that a newer editor
+	// saved reads as out of sync, and the next apply writes this version
+	// back, rather than failing every plan in the workspace.
 	if err := alerts.CheckVersion(*main); err != nil {
-		resp.Diagnostics.AddError("Unsupported alert rule", err.Error())
-		return
+		if importing {
+			resp.Diagnostics.AddError("Unsupported alert rule", err.Error())
+			return
+		}
+		resp.Diagnostics.AddWarning("Alert saved by a newer alert editor", err.Error()+
+			". It reads as changed outside Terraform; the next apply writes it back as this provider writes it.")
 	}
 	var group struct {
 		Interval int64         `json:"interval"`
@@ -1051,7 +1181,6 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		resp.Diagnostics.AddError("Failed to read the alert's rule group", err.Error())
 		return
 	}
-	importing := state.Title.IsNull()
 
 	var warning *alerts.Rule
 	if importing {
@@ -1124,7 +1253,13 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		drift = append(drift, fmt.Sprintf("rule group interval: want %ds, have %ds", want, group.Interval))
 	}
 	state.InSync = types.BoolValue(len(drift) == 0)
-	if len(drift) > 0 {
+	switch {
+	case len(drift) > 0 && importing:
+		resp.Diagnostics.AddWarning("Imported alert will be rewritten by the next apply",
+			fmt.Sprintf("Alert %q isn't stored exactly as this provider writes it (%s). The first apply rewrites it, "+
+				"moving it and its warning rule into the rule group %q; an alert made in the alert editor always "+
+				"differs at least in its rule group.", uid, strings.Join(drift, "; "), alerts.GroupName(uid)))
+	case len(drift) > 0:
 		resp.Diagnostics.AddWarning("Alert changed outside Terraform",
 			fmt.Sprintf("Alert %q differs from its configuration (%s). The next apply writes it back.", uid, strings.Join(drift, "; ")))
 	}
@@ -1144,6 +1279,9 @@ func (r *AlertResource) mergeDrift(state *AlertResourceModel, server alerts.Spec
 		// FromRules failed before reading labels: split them here.
 		labels = map[string]string{}
 		for k, v := range main.Labels {
+			if k == "kfuse_policy" || k == "kfuse_policy_group" {
+				continue
+			}
 			if v == "true" {
 				cps = append(cps, k)
 			} else {

@@ -22,6 +22,37 @@ type Rule struct {
 	IsPaused     bool              `json:"isPaused"`
 	Labels       map[string]string `json:"labels"`
 	Annotations  map[string]string `json:"annotations"`
+	// The two below are written only when set, as firebird does: Grafana
+	// treats a missing key as its default.
+	MissingSeriesEvalsToResolve *int64                `json:"missingSeriesEvalsToResolve,omitempty"`
+	NotificationSettings        *NotificationSettings `json:"notification_settings,omitempty"`
+}
+
+// NotificationSettings is Grafana's simplified routing: the rule notifies
+// Receiver directly and the notification policy tree isn't consulted.
+type NotificationSettings struct {
+	Receiver            string   `json:"receiver"`
+	GroupBy             []string `json:"group_by,omitempty"`
+	GroupWait           string   `json:"group_wait,omitempty"`
+	GroupInterval       string   `json:"group_interval,omitempty"`
+	RepeatInterval      string   `json:"repeat_interval,omitempty"`
+	MuteTimeIntervals   []string `json:"mute_time_intervals,omitempty"`
+	ActiveTimeIntervals []string `json:"active_time_intervals,omitempty"`
+}
+
+// DefaultMissingSeriesEvalsToResolve is what Grafana (through
+// user-mgmt-service's rule conversion) stores when a rule leaves it unset.
+const DefaultMissingSeriesEvalsToResolve = 2
+
+func (n *NotificationSettings) clone() *NotificationSettings {
+	if n == nil {
+		return nil
+	}
+	c := *n
+	c.GroupBy = append([]string(nil), n.GroupBy...)
+	c.MuteTimeIntervals = append([]string(nil), n.MuteTimeIntervals...)
+	c.ActiveTimeIntervals = append([]string(nil), n.ActiveTimeIntervals...)
+	return &c
 }
 
 // Query is one entry of a rule's data.
@@ -204,7 +235,10 @@ func BuildRules(s Spec, ds Datasource) (Rule, *Rule, error) {
 		labels[k] = v
 	}
 	for _, cp := range s.ContactPoints {
-		labels[cp] = "true"
+		// A direct receiver isn't also a label (firebird's form submit).
+		if s.NotificationSettings == nil || cp != s.NotificationSettings.Receiver {
+			labels[cp] = "true"
+		}
 	}
 	delete(labels, "kfuse_policy")
 	delete(labels, "kfuse_policy_group")
@@ -234,17 +268,22 @@ func BuildRules(s Spec, ds Datasource) (Rule, *Rule, error) {
 	}
 
 	main := Rule{
-		UID:          s.UID,
-		Title:        s.Title,
-		FolderUID:    s.FolderUID,
-		RuleGroup:    GroupName(s.UID),
-		Condition:    "C",
-		NoDataState:  noData,
-		ExecErrState: s.ExecErrState,
-		For:          "0s",
-		IsPaused:     s.IsPaused,
-		Labels:       labels,
-		Annotations:  ann,
+		UID:                  s.UID,
+		Title:                s.Title,
+		FolderUID:            s.FolderUID,
+		RuleGroup:            GroupName(s.UID),
+		Condition:            "C",
+		NoDataState:          noData,
+		ExecErrState:         s.ExecErrState,
+		For:                  "0s",
+		IsPaused:             s.IsPaused,
+		Labels:               labels,
+		Annotations:          ann,
+		NotificationSettings: s.NotificationSettings.clone(),
+	}
+	// Grafana coerces 0 to its default, so only a positive value is sent.
+	if m := s.MissingSeriesEvalsToResolve; m != nil && *m > 0 {
+		main.MissingSeriesEvalsToResolve = ptr(*m)
 	}
 	if d.Type == TypeOutliers {
 		main.For = s.Window
@@ -308,7 +347,18 @@ func buildWarning(main Rule, s Spec, baseLabels map[string]string) *Rule {
 			delete(entry, "unloadEvaluator")
 		}
 	}
+	// Inherited simplified routing would page the parent's receiver, so it
+	// stays only while the warning routes there too (firebird's
+	// buildWarningPayload).
+	ns := main.NotificationSettings
+	if len(s.Warning.ContactPoints) > 0 {
+		ns = resolveNotificationSettings(s.Warning.ContactPoints, ns)
+	}
+	w.NotificationSettings = ns.clone()
 	w.Labels = warningRuleLabels(baseLabels, s.Warning.ContactPoints)
+	if ns != nil && ns.Receiver != "" {
+		delete(w.Labels, ns.Receiver)
+	}
 	ann := map[string]string{}
 	for k, v := range main.Annotations {
 		ann[k] = v
@@ -319,6 +369,25 @@ func buildWarning(main Rule, s Spec, baseLabels map[string]string) *Rule {
 	ann[annotationParentRule] = main.UID
 	w.Annotations = ann
 	return &w
+}
+
+// resolveNotificationSettings is firebird's: settings name one receiver, so
+// they survive only while that receiver is the sole selection.
+func resolveNotificationSettings(contactPoints []string, previous *NotificationSettings) *NotificationSettings {
+	if previous == nil {
+		return nil
+	}
+	receiver := strings.TrimSpace(previous.Receiver)
+	var selected []string
+	for _, cp := range contactPoints {
+		if cp != "" {
+			selected = append(selected, cp)
+		}
+	}
+	if receiver == "" || len(selected) != 1 || selected[0] != receiver {
+		return nil
+	}
+	return previous
 }
 
 // warningRuleLabels: the warning goes to its own contact points when it has

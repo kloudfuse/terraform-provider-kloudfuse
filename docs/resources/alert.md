@@ -147,7 +147,9 @@ resource "kloudfuse_alert" "errors" {
 
 Refused at plan time for logs: a query holding a detection stage (`outlier`, `anomaly`, `predict`), a backslash outside quotes (the escaped form older UIs stored; write the query unescaped), `change` detection, anomaly algorithms other than `basic` and `agile`, `anomaly.band`, and `EvaluateAsZero` states. The provider doesn't parse FuseQL grammar: syntax errors are reported by Grafana or the logs query service when the alert is written or evaluated. (see [below for nested schema](#nestedblock--logs))
 - `metrics` (Block, Optional) The metrics stream: a PromQL query on the Kloudfuse metrics datasource. Exactly one stream block (`metrics` or `logs`) is required. Grafana variables such as `$__rate_interval` are allowed. (see [below for nested schema](#nestedblock--metrics))
+- `missing_series_evals_to_resolve` (Number) How many consecutive evaluations a series must be missing before its alert resolves (the editor's "Missing series evaluations to resolve"). Grafana's default, 2, when not set.
 - `no_data_state` (String) State when the query returns no data: `NoData`, `Alerting`, `OK`, `KeepLast`, or `EvaluateAsZero` (threshold and outliers only: missing points count as 0).
+- `notification_settings` (Attributes) Grafana's simplified routing: the alert notifies `receiver` directly and the notification policy tree is skipped, so while this is set the `contact_points` labels don't route it. The alert editor writes it for a rule that names a direct receiver; import reads it so the first apply keeps that routing. The warning rule inherits it, unless `warning.contact_points` names anything other than this receiver alone. (see [below for nested schema](#nestedatt--notification_settings))
 - `outliers` (Block, Optional) Outlier detection (DBSCAN): alert when a series departs from its peers. The condition has no threshold. (see [below for nested schema](#nestedblock--outliers))
 - `runbook_url` (String) Link to the runbook.
 - `summary` (String) One-line summary shown first on the alert and in notifications.
@@ -158,7 +160,7 @@ Refused at plan time for logs: a query holding a detection stage (`outlier`, `an
 ### Read-Only
 
 - `id` (String) Same as `uid`.
-- `in_sync` (Boolean) Whether the rules in Grafana are the ones this configuration writes. Reads `false` when the query, detection, condition or warning tier was changed outside Terraform (for example in the alert editor); the next apply writes them back.
+- `in_sync` (Boolean) Whether the rules in Grafana are the ones this configuration writes. Reads `false` when the query, detection, condition or warning tier was changed outside Terraform (for example in the alert editor); the next apply writes them back. An alert imported from the alert editor always reads `false` at first: the first apply moves it and its warning rule into the rule group `tf_<uid>`.
 - `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
 - `warning_uid` (String) The warning rule's uid (`<uid>-w` for a warning Terraform created); null without a `warning` block.
 
@@ -201,7 +203,7 @@ Optional:
 
 - `algorithm` (String) `linear` or `seasonal`. Required.
 - `duration` (String) Forecast horizon. Linear: `4h`, `6h`, `12h`, `1d`, `2d`, `3d`, `7d`; seasonal: `12h`, `1d`, `2d`, `3d`, `1w`, `2w`, `3w`.
-- `interval` (String) Seasonal only: the spacing of the points fitted. Hourly: `5m`, `10m` (default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `1h30m`.
+- `interval` (String) Seasonal only: the spacing of the points fitted. Hourly: `5m`, `10m` (default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `90m`.
 - `seasonality` (String) Seasonal only: `hourly`, `daily` (default) or `weekly`.
 
 
@@ -219,6 +221,23 @@ Optional:
 Optional:
 
 - `query` (String) The PromQL query, without detection wrappers.
+
+
+<a id="nestedatt--notification_settings"></a>
+### Nested Schema for `notification_settings`
+
+Required:
+
+- `receiver` (String) Name of the contact point to notify.
+
+Optional:
+
+- `active_time_intervals` (List of String) Names of mute timings outside of which notifications are muted.
+- `group_by` (List of String) Labels to group notifications by.
+- `group_interval` (String) How long to wait before notifying about new alerts in a group, e.g. `5m`.
+- `group_wait` (String) How long to wait before the first notification of a group, e.g. `30s`.
+- `mute_time_intervals` (List of String) Names of mute timings during which notifications are muted.
+- `repeat_interval` (String) How long to wait before repeating a notification, e.g. `4h`.
 
 
 <a id="nestedblock--outliers"></a>
@@ -246,7 +265,9 @@ The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/c
 
 ```shell
 # Import a metrics alert by its rule uid. Its warning rule is found by its
-# parentRuleUid annotation; the next apply moves both into the rule group
-# tf_<uid>.
+# parentRuleUid annotation. An alert made in the alert editor imports with
+# in_sync = false (Terraform warns that it will be rewritten): the next apply
+# rewrites both rules as the provider writes them, in the rule group
+# tf_<uid>, so the first apply after an import is never a no-op.
 terraform import kloudfuse_alert.cpu 6f1c2b9e-0d7a-4c1e-9b8f-2a3d4e5f6a7b
 ```
