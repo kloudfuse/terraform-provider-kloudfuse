@@ -3,6 +3,8 @@ package provider
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
@@ -18,6 +20,8 @@ type fakeAPM struct {
 	configMissing bool
 	// servicesQueries counts services queries.
 	servicesQueries int
+	// lastDurationSecs is the last services query's durationSecs.
+	lastDurationSecs int
 }
 
 func (f *fakeUMS) apm() *fakeAPM {
@@ -38,6 +42,8 @@ func (f *fakeUMS) withAPM(fn func(a *fakeAPM)) {
 	fn(f.apm())
 }
 
+var durationSecsRE = regexp.MustCompile(`durationSecs: (\d+)`)
+
 func (f *fakeUMS) serveTraceQuery(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Query string `json:"query"`
@@ -50,15 +56,25 @@ func (f *fakeUMS) serveTraceQuery(w http.ResponseWriter, r *http.Request) {
 		f.serveSLOQuery(w, r, body.Query)
 		return
 	}
-	if !strings.Contains(body.Query, "services(") || !strings.Contains(body.Query, `kfSource: "apm"`) ||
-		!strings.Contains(body.Query, "durationSecs: 3600") {
+	if !strings.Contains(body.Query, "services(") || !strings.Contains(body.Query, `kfSource: "apm"`) {
 		writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "unexpected query: " + body.Query}}})
+		return
+	}
+	dur := durationSecsRE.FindStringSubmatch(body.Query)
+	if dur == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "no durationSecs: " + body.Query}}})
 		return
 	}
 	a := f.apm()
 	a.servicesQueries++
+	a.lastDurationSecs, _ = strconv.Atoi(dur[1])
+	// As trace-query-service: services and databases unless kfType narrows it.
+	onlyServices := strings.Contains(body.Query, `service: { kfType: "service" }`)
 	var data []map[string]any
 	for _, s := range a.services {
+		if onlyServices && s.KfType != "service" {
+			continue
+		}
 		labels := map[string]any{}
 		for k, v := range s.Labels {
 			labels[k] = v

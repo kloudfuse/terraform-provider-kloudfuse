@@ -18,7 +18,8 @@ resource "kloudfuse_ingest_key" "staging" {
 }
 
 # The token is sensitive and lives in state: use an encrypted backend. To
-# rotate it, replace the key: terraform apply -replace=kloudfuse_ingest_key.otel_prod
+# rotate it, change token_name or token_expires_at: a new token is added to the
+# key, then the old one is deleted.
 output "otel_prod_token" {
   value     = kloudfuse_ingest_key.otel_prod.token
   sensitive = true

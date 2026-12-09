@@ -427,6 +427,14 @@ func TestScheduledView_DeletedOutsideTerraform(t *testing.T) {
 				PreConfig: func() {
 					ums.withScheduledViews(func(s *fakeScheduledViews) { s.views = map[string]*fakeScheduledView{} })
 				},
+				// The marker is still set: hidden from the token, or not
+				// actually gone. Kept in the state, not recreated.
+				Config:      cfg,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)didn't return scheduled view.*marker is still`),
+			},
+			{
+				PreConfig:          func() { ums.detachMarker(client.ManagedTypeScheduledView, "errors_by_service") },
 				Config:             cfg,
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,

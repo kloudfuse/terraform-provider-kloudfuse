@@ -140,7 +140,7 @@ func (r *RumCustomFacetResource) ModifyPlan(ctx context.Context, req resource.Mo
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_rum_custom_facet", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_rum_custom_facet", req, &resp.Diagnostics)
 }
 
 func (r *RumCustomFacetResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

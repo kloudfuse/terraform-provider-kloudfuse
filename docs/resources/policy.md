@@ -36,7 +36,7 @@ resource "kloudfuse_policy" "everything" {
 
 ### Required
 
-- `name` (String) Unique policy name, without `/` or surrounding whitespace, and not `new`. Policies can't be renamed: changing it replaces the policy and drops its assignments, which Terraform re-adds where they are managed.
+- `name` (String) Unique policy name, without `/` or surrounding whitespace, and not `new`, `.` or `..`. Policies can't be renamed: changing it replaces the policy and drops its assignments, which Terraform re-adds where they are managed.
 - `streams` (Set of String) Data streams the policy applies to, such as `logs`, `metrics`, `apm`, `events`, `rum`. Not checked against a fixed list, since installs can have more, but names may only contain letters, digits, `_` and `-`.
 
 ### Optional

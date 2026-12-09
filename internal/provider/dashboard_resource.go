@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,8 +63,9 @@ func (r *DashboardResource) Schema(ctx context.Context, req resource.SchemaReque
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A dashboard, from its Grafana JSON model: the same JSON `grafana_dashboard` takes, and " +
 			"what the Kloudfuse UI exports. Any JSON is accepted as is, including Kloudfuse panels (FuseQL, events, " +
-			"RUM) that only the Kloudfuse UI renders. Changes Grafana makes on save (`id`, `version`, key order and " +
-			"formatting) never show as drift; only real edits, in the UI or elsewhere, do. Reformatting `config_json` " +
+			"RUM) that only the Kloudfuse UI renders. Changes Grafana makes on save (`id`, `version`, key order, " +
+			"formatting, number spelling such as `10.0` for `10`, or any other rewrite such as a `schemaVersion` " +
+			"migration) never show as drift; only edits made after the save, in the UI or elsewhere, do. Reformatting `config_json` " +
 			"in your own configuration shows an in-place update (\"whitespace changes\") that re-saves the same " +
 			"content. Set `uid` inside the JSON to keep a stable uid (and links); changing it creates a new dashboard.",
 		Attributes: map[string]schema.Attribute{
@@ -73,7 +76,7 @@ func (r *DashboardResource) Schema(ctx context.Context, req resource.SchemaReque
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"uid": schema.StringAttribute{
-				MarkdownDescription: "The dashboard's uid: the one in `config_json`, or generated.",
+				MarkdownDescription: "The dashboard's uid: the one in `config_json`, or one the provider generates.",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
@@ -119,7 +122,7 @@ func (r *DashboardResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_dashboard", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_dashboard", req, &resp.Diagnostics)
 }
 
 func (r *DashboardResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -148,11 +151,24 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 	}
 	delete(model, "id")
 	delete(model, "version")
+	// Pick the uid here when none is configured, so a create whose response
+	// is lost can still be found (and adopted) by uid instead of leaving an
+	// untracked dashboard behind.
+	uid, ok := configuredUID(model)
+	if !ok {
+		uid = newFolderUID()
+		model["uid"] = uid
+	}
 
 	res, err := r.client.SaveDashboard(ctx, model, plan.Folder.ValueString(), plan.Message.ValueString(), plan.Overwrite.ValueBool())
 	if err != nil {
-		resp.Diagnostics.AddError("Failed to create dashboard", dashboardSaveError(err))
-		return
+		// Adopt only when the response may have been lost (transport error
+		// or 5xx) and the stored dashboard is the one just sent.
+		res = r.adoptLostCreate(ctx, err, uid, plan)
+		if res == nil {
+			resp.Diagnostics.AddError("Failed to create dashboard", dashboardSaveError(err))
+			return
+		}
 	}
 	// Saved: record it before reading back.
 	plan.ID, plan.UID = types.StringValue(res.UID), types.StringValue(res.UID)
@@ -161,12 +177,41 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.readInto(ctx, &plan, &resp.Diagnostics)
+	found, digest := r.readInto(ctx, &plan, true, "", &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		resp.Diagnostics.AddError("Failed to read dashboard", fmt.Sprintf("Dashboard %q was saved but can't be read back.", res.UID))
+		return
+	}
+	resp.Diagnostics.Append(setServerDigest(ctx, resp.Private, digest)...)
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeDashboard, plan.UID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// adoptLostCreate returns the saved dashboard when a create failed in a way
+// that may hide a success, and the dashboard stored under uid, in the planned
+// folder, is the one sent. Otherwise nil.
+func (r *DashboardResource) adoptLostCreate(ctx context.Context, err error, uid string, plan DashboardResourceModel) *client.DashboardSaveResult {
+	if !ambiguousFailure(err) {
+		return nil
+	}
+	d, gerr := r.client.GetDashboard(ctx, uid)
+	if gerr != nil || d.Meta.FolderUID != plan.Folder.ValueString() {
+		return nil
+	}
+	mine, perr := parseDashboard(plan.ConfigJSON.ValueString())
+	if perr != nil {
+		return nil
+	}
+	_, keepUID := configuredUID(mine)
+	a, err1 := client.NormalizeDashboardJSON(mine, keepUID)
+	b, err2 := client.NormalizeDashboardJSON(d.Dashboard, keepUID)
+	if err1 != nil || err2 != nil || a != b {
+		return nil
+	}
+	return &client.DashboardSaveResult{UID: uid, URL: d.Meta.URL, Version: dashboardVersion(d.Dashboard)}
 }
 
 func (r *DashboardResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -175,7 +220,7 @@ func (r *DashboardResource) Read(ctx context.Context, req resource.ReadRequest, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !r.readInto(ctx, &state, &resp.Diagnostics) {
+	if found, _ := r.readInto(ctx, &state, false, serverDigest(ctx, req.Private), &resp.Diagnostics); !found {
 		if !resp.Diagnostics.HasError() {
 			resp.State.RemoveResource(ctx)
 		}
@@ -216,10 +261,15 @@ func (r *DashboardResource) Update(ctx context.Context, req resource.UpdateReque
 	}
 	plan.ID, plan.UID = types.StringValue(res.UID), types.StringValue(res.UID)
 	plan.URL, plan.Version = types.StringValue(res.URL), types.Int64Value(res.Version)
-	r.readInto(ctx, &plan, &resp.Diagnostics)
+	found, digest := r.readInto(ctx, &plan, true, "", &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if !found {
+		resp.Diagnostics.AddError("Failed to read dashboard", fmt.Sprintf("Dashboard %q was saved but can't be read back.", res.UID))
+		return
+	}
+	resp.Diagnostics.Append(setServerDigest(ctx, resp.Private, digest)...)
 	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeDashboard, plan.UID.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -241,11 +291,20 @@ func (r *DashboardResource) ImportState(ctx context.Context, req resource.Import
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("overwrite"), false)...)
 }
 
-// readInto refreshes the model from the server. config_json keeps the
-// model's own text when the server's dashboard is the same once normalized
-// (formatting, key order, id, version), so only real changes show as drift.
-// Returns false (without an error) if the dashboard doesn't exist.
-func (r *DashboardResource) readInto(ctx context.Context, m *DashboardResourceModel, diags *diag.Diagnostics) bool {
+// readInto refreshes the model from the server and returns whether the
+// dashboard exists (false without an error if not) and a digest of the
+// server's copy.
+//
+// config_json keeps the model's own text when:
+//   - the server's dashboard is the same by value (formatting, key order,
+//     number spelling, id, version), or
+//   - afterWrite: the model is the plan just saved. Whatever Grafana changed
+//     on save is its own rewrite, not a change to report.
+//   - the server's copy is unchanged since the last save (its digest equals
+//     baseline, recorded in private state): again Grafana's own rewrite.
+//
+// Otherwise the server's copy replaces it, so real edits show as drift.
+func (r *DashboardResource) readInto(ctx context.Context, m *DashboardResourceModel, afterWrite bool, baseline string, diags *diag.Diagnostics) (bool, string) {
 	uid := m.UID.ValueString()
 	if uid == "" {
 		uid = m.ID.ValueString()
@@ -253,14 +312,14 @@ func (r *DashboardResource) readInto(ctx context.Context, m *DashboardResourceMo
 	d, err := r.client.GetDashboard(ctx, uid)
 	if err != nil {
 		if client.IsNotFound(err) {
-			return false
+			return false, ""
 		}
 		diags.AddError("Failed to read dashboard", err.Error())
-		return false
+		return false, ""
 	}
 
 	// Compare with uid only if the configuration sets one; otherwise the
-	// server's generated uid isn't a difference.
+	// server's uid (generated) isn't a difference.
 	keepUID := true
 	var current map[string]any
 	if !m.ConfigJSON.IsNull() && !m.ConfigJSON.IsUnknown() && m.ConfigJSON.ValueString() != "" {
@@ -272,28 +331,84 @@ func (r *DashboardResource) readInto(ctx context.Context, m *DashboardResourceMo
 	server, err := client.NormalizeDashboardJSON(d.Dashboard, keepUID)
 	if err != nil {
 		diags.AddError("Failed to read dashboard", err.Error())
-		return false
+		return false, ""
 	}
+	full, err := client.NormalizeDashboardJSON(d.Dashboard, true)
+	if err != nil {
+		diags.AddError("Failed to read dashboard", err.Error())
+		return false, ""
+	}
+	digest := digestJSON(full)
+	keep := false
 	if current != nil {
-		if mine, err := client.NormalizeDashboardJSON(current, keepUID); err != nil || mine != server {
-			m.ConfigJSON = NewDashboardJSONValue(server)
+		if afterWrite || (baseline != "" && baseline == digest) {
+			keep = true
+		} else if mine, err := client.NormalizeDashboardJSON(current, keepUID); err == nil && mine == server {
+			keep = true
 		}
-	} else {
+	}
+	if !keep {
 		m.ConfigJSON = NewDashboardJSONValue(server)
 	}
 
 	m.ID, m.UID = types.StringValue(uid), types.StringValue(uid)
 	m.Folder = types.StringValue(d.Meta.FolderUID)
 	m.URL = types.StringValue(d.Meta.URL)
-	if v, ok := d.Dashboard["version"].(float64); ok {
-		m.Version = types.Int64Value(int64(v))
+	if _, ok := d.Dashboard["version"]; ok {
+		m.Version = types.Int64Value(dashboardVersion(d.Dashboard))
 	} else if m.Version.IsUnknown() || m.Version.IsNull() {
 		m.Version = types.Int64Value(0)
 	}
 	if m.Overwrite.IsNull() || m.Overwrite.IsUnknown() {
 		m.Overwrite = types.BoolValue(false)
 	}
-	return true
+	return true, digest
+}
+
+// dashboardVersion returns the model's version number, 0 if absent.
+func dashboardVersion(model map[string]any) int64 {
+	switch v := model["version"].(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+		if f, err := v.Float64(); err == nil {
+			return int64(f)
+		}
+	case float64:
+		return int64(v)
+	}
+	return 0
+}
+
+// privateKeyServerDigest holds the digest of the server's dashboard as it
+// was right after the provider's last save.
+const privateKeyServerDigest = "server_digest"
+
+func digestJSON(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+type privateGetter interface {
+	GetKey(context.Context, string) ([]byte, diag.Diagnostics)
+}
+
+func serverDigest(ctx context.Context, p privateGetter) string {
+	raw, d := p.GetKey(ctx, privateKeyServerDigest)
+	if d.HasError() || len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	return s
+}
+
+func setServerDigest(ctx context.Context, p privateSetter, digest string) diag.Diagnostics {
+	raw, _ := json.Marshal(digest)
+	return p.SetKey(ctx, privateKeyServerDigest, raw)
 }
 
 // parseDashboard decodes a dashboard model, keeping numbers exact

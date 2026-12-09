@@ -271,6 +271,8 @@ type promQuery struct {
 	ast    parser.Expr
 	vars   []span
 	tokens []token
+	// hasComment: the query has a # comment, which runs to the end of its line.
+	hasComment bool
 }
 
 // parsePromQL parses text as firebird does in its Grafana-variables mode.
@@ -291,7 +293,11 @@ func parsePromQL(text string) (*promQuery, error) {
 		if it.Typ == parser.EOF || it.Typ == parser.ERROR {
 			break
 		}
-		if it.Typ == parser.COMMENT || it.Typ == parser.SPACE {
+		if it.Typ == parser.COMMENT {
+			q.hasComment = true
+			continue
+		}
+		if it.Typ == parser.SPACE {
 			continue
 		}
 		start := int(it.Pos)
