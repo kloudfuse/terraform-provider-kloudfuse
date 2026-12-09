@@ -175,6 +175,7 @@ func (r *ServiceAccountResource) Create(ctx context.Context, req resource.Create
 	partial.Policies = nullIfUnknown(plan.Policies)
 	partial.Login = types.StringNull()
 	partial.GrafanaID = types.Int64Null()
+	partial.Managed = types.BoolValue(false) // not locked yet
 	resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
 	if resp.Diagnostics.HasError() {
 		return

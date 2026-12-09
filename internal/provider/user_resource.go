@@ -195,6 +195,7 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 	partial.Policies = nullIfUnknown(plan.Policies)
 	partial.Exists = types.BoolValue(false)
 	partial.Login, partial.AuthType = types.StringNull(), types.StringNull()
+	partial.Managed = types.BoolValue(false) // not locked yet
 	resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
 	if resp.Diagnostics.HasError() {
 		return
