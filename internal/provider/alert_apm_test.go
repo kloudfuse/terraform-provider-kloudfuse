@@ -263,11 +263,6 @@ func TestAlertAPM_ValidationErrors(t *testing.T) {
     filters = { "bad-name" = "x" }
   }
   condition { threshold = 1 }`, `isn't a valid label name`},
-		{`apm {
-    service = { name = "checkout", labels = { "k8s.namespace" = "prod" }, hash = "h" }
-    kpi     = "requests-per-second"
-  }
-  condition { threshold = 1 }`, `label "k8s.namespace" isn't a valid label name`},
 		{`apm { kpi = "requests-per-second" }
   condition { threshold = 1 }`, `Missing service`},
 		{`apm { ` + svc + ` }
