@@ -406,6 +406,15 @@ func TestScheduledSearch_DeletedOutsideTerraform(t *testing.T) {
 				PreConfig: func() {
 					ums.withScheduledSearches(func(s *fakeScheduledSearches) { s.searches = map[string]*client.ScheduledSearch{} })
 				},
+				// The marker is still set: hidden from the token, or not
+				// actually gone. Kept in the state, not recreated.
+				Config:      cfg,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)didn't return scheduled search.*marker is still`),
+			},
+			{
+				// Once the marker is gone too, it's gone.
+				PreConfig:          func() { ums.detachMarker(client.ManagedTypeScheduledSearch, "errors_hourly") },
 				Config:             cfg,
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,

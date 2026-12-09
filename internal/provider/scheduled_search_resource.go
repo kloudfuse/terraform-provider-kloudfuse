@@ -486,7 +486,11 @@ func (r *ScheduledSearchResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 	if s == nil || s.Name == "" {
-		resp.State.RemoveResource(ctx)
+		if goneFromState(ctx, r.client, client.ManagedTypeScheduledSearch, state.ID.ValueString(), "scheduled search",
+			"logs-query-service answers the same for a scheduled search the token can't see (its folder's "+
+				"permissions).", &resp.Diagnostics) {
+			resp.State.RemoveResource(ctx)
+		}
 		return
 	}
 	state.applyScheduledSearch(s)

@@ -279,7 +279,11 @@ func (r *ScheduledViewResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 	if v == nil || v.Name == "" {
-		resp.State.RemoveResource(ctx)
+		if goneFromState(ctx, r.client, client.ManagedTypeScheduledView, state.ID.ValueString(), "scheduled view",
+			"logs-query-service answers the same for a scheduled view the token can't see (its folder's "+
+				"permissions).", &resp.Diagnostics) {
+			resp.State.RemoveResource(ctx)
+		}
 		return
 	}
 	state.applyScheduledView(v)
