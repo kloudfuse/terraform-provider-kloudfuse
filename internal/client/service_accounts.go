@@ -126,12 +126,23 @@ func (c *Client) FindServiceAccount(ctx context.Context, name string) (*ServiceA
 	return found, nil
 }
 
+// GetServiceAccountByName returns the account UMS's by-name endpoint resolves
+// name to. UMS matches names loosely (bugzilla#1831), so compare the result's
+// LocalGrafanaID with the account FindServiceAccount found.
+func (c *Client) GetServiceAccountByName(ctx context.Context, name string) (*ServiceAccount, error) {
+	var got ServiceAccount
+	if err := c.Get(ctx, serviceAccountPath(name), nil, &got); err != nil {
+		return nil, err
+	}
+	return &got, nil
+}
+
 // CheckResolves verifies that UMS's by-name endpoints resolve name to the
 // account sa (found by FindServiceAccount). It returns an error wrapping
 // ErrNameResolvesElsewhere when they wouldn't.
 func (c *Client) CheckResolves(ctx context.Context, sa *ServiceAccount) error {
-	var got ServiceAccount
-	if err := c.Get(ctx, serviceAccountPath(sa.Name), nil, &got); err != nil {
+	got, err := c.GetServiceAccountByName(ctx, sa.Name)
+	if err != nil {
 		return err
 	}
 	if got.LocalGrafanaID != sa.LocalGrafanaID || got.Name != sa.Name {
