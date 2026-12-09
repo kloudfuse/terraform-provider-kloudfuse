@@ -236,6 +236,10 @@ const chipsOf = (filters: Array<{ attribute?: string; operator: string; values?:
   const values = f.values?.length ? f.values : ['']
   return values.map((value) => ({ key, op, value }))
 })
+// The provider joins the values of one =~ filter into one alternation chip
+// for traces and RUM, whose query services AND separate regex chips.
+const joinRegex = <F extends { operator: string; values?: string[] }>(filters: F[]): F[] => filters.map((f) =>
+  f.operator === '=~' && (f.values?.length ?? 0) > 1 ? { ...f, values: [f.values!.map((v) => `(${v})`).join('|')] } : f)
 // The events builder's own serializer, from what its controls would hold.
 const eventsQuery = (e: NonNullable<TfCase['tf']['events']>): string => eventsAdapter.buildQuery({
   filters: chipsOf(e.filters ?? []),
@@ -264,7 +268,7 @@ const tracesQuery = (tr: NonNullable<TfCase['tf']['traces']>): string => {
         operation: 'distinctcount',
         queryKey: 'a',
         searchBarState: {
-          filters: chipsOf(tr.filters ?? []).map((f) => ({
+          filters: chipsOf(joinRegex(tr.filters ?? [])).map((f) => ({
             isExclude: f.op === '!=' || f.op === '!~',
             name: f.key,
             operator: f.op === '=~' || f.op === '!~' ? 'regex' : undefined,
@@ -278,7 +282,7 @@ const tracesQuery = (tr: NonNullable<TfCase['tf']['traces']>): string => {
     })
   }
   return tracesAdapter.buildQuery({
-    filters: chipsOf(tr.filters ?? []),
+    filters: chipsOf(joinRegex(tr.filters ?? [])),
     functions: {
       Aggregate: TRACE_OPERATION[tr.aggregate ?? 'count'] ?? tr.aggregate,
       ...(tr.measure ? { 'Aggregate.applyOn': `@${tr.measure}` } : {}),

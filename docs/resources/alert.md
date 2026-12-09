@@ -122,20 +122,20 @@ resource "kloudfuse_alert" "errors" {
   contact_points = [kloudfuse_contact_point.oncall.name]
 }
 
-# An APM alert: p99 latency of one service, picked with the
-# kloudfuse_apm_service data source (or written out as
-# service = { name = "...", labels = { ... }, hash = "..." }).
-data "kloudfuse_apm_service" "checkout" {
-  name         = "checkout"
-  match_labels = { namespace = "prod" }
-}
-
+# An APM alert: p99 latency of one service. The service is written out
+# (the name, labels and hash the alert editor's service picker shows, or
+# that a kloudfuse_apm_service data source reads), so the configuration
+# doesn't depend on the service having reported recently.
 resource "kloudfuse_alert" "checkout_latency" {
   title  = "Checkout p99 latency"
   folder = kloudfuse_folder.sre.uid
 
   apm {
-    service = data.kloudfuse_apm_service.checkout
+    service = {
+      name   = "checkout"
+      labels = { cluster = "east", namespace = "prod" }
+      hash   = "5f2b7c1e9a3d4b6f"
+    }
     kpi     = "latency-p99"
     filters = { span_name = "POST /api/checkout" }
   }
@@ -169,7 +169,11 @@ resource "kloudfuse_alert" "backoffs" {
     group_by = ["host"]
   }
 
+  # Events are counted per step-sized bucket (20s for a 15m window): sum
+  # adds the window's buckets up, so this fires on more than 20 back-offs
+  # on a host in 15 minutes.
   condition {
+    reducer   = "sum"
     operator  = "gt"
     threshold = 20
   }
@@ -180,9 +184,8 @@ resource "kloudfuse_alert" "backoffs" {
 }
 
 # A traces alert: p99 duration of the checkout service's entry spans, per
-# endpoint, ignoring health checks. The service comes from the
-# kloudfuse_apm_service data source above (its hash pins one deployment
-# when several share a name: attribute = "service_hash").
+# endpoint, ignoring health checks. (To pin one deployment when several
+# services share a name, filter on attribute = "service_hash".)
 resource "kloudfuse_alert" "checkout_p99" {
   title  = "Slow checkout endpoints"
   folder = kloudfuse_folder.sre.uid
@@ -192,7 +195,7 @@ resource "kloudfuse_alert" "checkout_p99" {
     filter {
       attribute = "service_name"
       operator  = "="
-      values    = [data.kloudfuse_apm_service.checkout.name]
+      values    = ["checkout"]
     }
     filter {
       attribute = "span_name"
@@ -204,8 +207,10 @@ resource "kloudfuse_alert" "checkout_p99" {
     group_by  = ["span_name"]
   }
 
-  # Nanoseconds: 2 seconds.
+  # The p99 is per step-sized bucket (20s for a 10m window); min fires
+  # only when every bucket in the window is over 2 seconds (nanoseconds).
   condition {
+    reducer   = "min"
     operator  = "gt"
     threshold = 2000000000
   }
@@ -274,21 +279,27 @@ resource "kloudfuse_alert" "slow_pages" {
 - `contact_points` (Set of String) Names of the contact points to notify. Each becomes the label `<name>="true"`.
 - `description` (String) Longer description of the alert.
 - `evaluate_every` (String) How often the alert is evaluated (the rule group's interval): `1m`, `5m`, `10m`, `15m`, `30m`, `1h`.
-- `events` (Block, Optional) The events stream: a count of the events matching the filters (or a distinct count of a field), per group, over the alert's window, as the events query builder composes it. Threshold detection only. (see [below for nested schema](#nestedblock--events))
+- `events` (Block, Optional) The events stream: a count of the events matching the filters (or a distinct count of a field), per group, as the events query builder composes it. Threshold detection only.
+
+The count is per time bucket, not over the whole window: the rule runs as a range query over `window` at the step the alert editor picks for it (20s for a window up to 1h15m, longer for longer windows), and events-query-service counts each step-sized bucket. `condition.reducer` then reduces the window's buckets to one value: use `sum` to alert on the number of events in the window. The default, `last`, reads only the latest bucket. (With `count_unique`, `sum` counts a value once for every bucket it appears in.) (see [below for nested schema](#nestedblock--events))
 - `exec_err_state` (String) State when the query fails: `Error`, `Alerting`, `OK` or `KeepLast`.
 - `forecast` (Block, Optional) Forecast detection: alert when the projected value crosses the threshold within `duration`. (see [below for nested schema](#nestedblock--forecast))
 - `is_paused` (Boolean) Pause evaluation (the warning rule pauses with it).
 - `labels` (Map of String) Custom labels, attached to every alert the rule raises.
 - `logs` (Block, Optional) The logs stream: a FuseQL query on the Kloudfuse logs datasource (KfuseQLDatasource). Detection (outliers, forecast, anomaly) is appended to it as a pipe stage, and `timeslice auto` is replaced with the bucket the alert's `window` calls for, as the alert editor does. LogQL isn't supported.
 
-Refused at plan time for logs: a query holding a detection stage (`outlier`, `anomaly`, `predict`), a backslash outside quotes (the escaped form older UIs stored; write the query unescaped), `change` detection, anomaly algorithms other than `basic` and `agile`, `anomaly.band`, and `EvaluateAsZero` states. The provider doesn't parse FuseQL grammar: syntax errors are reported by Grafana or the logs query service when the alert is written or evaluated. (see [below for nested schema](#nestedblock--logs))
+Refused at plan time for logs: a query holding a detection stage (`outlier`, `anomaly`, `predict`), a backslash outside quotes (the escaped form older UIs stored; write the query unescaped), `change` detection, anomaly algorithms other than `basic` and `agile`, `anomaly.band` other than `both`, a query ending in a comment when detection appends a stage to it, and `EvaluateAsZero` states. The provider doesn't parse FuseQL grammar: syntax errors are reported by Grafana or the logs query service when the alert is written or evaluated. (see [below for nested schema](#nestedblock--logs))
 - `metrics` (Block, Optional) The metrics stream: a PromQL query on the Kloudfuse metrics datasource (an alert has exactly one stream block). Grafana variables such as `$__rate_interval` are allowed. (see [below for nested schema](#nestedblock--metrics))
+- `missing_series_evals_to_resolve` (Number) How many consecutive evaluations a series must be missing before its alert resolves (the editor's "Missing series evaluations to resolve"). Grafana's default, 2, when not set.
 - `no_data_state` (String) State when the query returns no data: `NoData`, `Alerting`, `OK`, `KeepLast`, or `EvaluateAsZero` (threshold and outliers only: missing points count as 0).
+- `notification_settings` (Attributes) Grafana's simplified routing: the alert notifies `receiver` directly and the notification policy tree is skipped, so while this is set the `contact_points` labels don't route it. The alert editor writes it for a rule that names a direct receiver; import reads it so the first apply keeps that routing. The warning rule inherits it, unless `warning.contact_points` names anything other than this receiver alone. (see [below for nested schema](#nestedatt--notification_settings))
 - `outliers` (Block, Optional) Outlier detection (DBSCAN): alert when a series departs from its peers. The condition has no threshold. (see [below for nested schema](#nestedblock--outliers))
 - `rum` (Block, Optional) The RUM stream: an aggregate of one application's RUM events of one type (a count, a distinct count, or a statistic of a numeric measure), per group, over the alert's window, as the RUM query builder composes it. Threshold detection only. Alerts started from a RUM performance chart (error, crash, slow-render or frozen-frame rate) aren't supported. (see [below for nested schema](#nestedblock--rum))
 - `runbook_url` (String) Link to the runbook.
 - `summary` (String) One-line summary shown first on the alert and in notifications.
-- `traces` (Block, Optional) The traces stream: an aggregate of the spans matching the filters (a count, or a duration statistic), per group, over the alert's window, as the traces query builder composes it. Threshold detection only. To watch one APM service, filter on `service_name` (or `service_hash`), e.g. with `kloudfuse_apm_service`'s `name`. (see [below for nested schema](#nestedblock--traces))
+- `traces` (Block, Optional) The traces stream: an aggregate of the spans matching the filters (a count, or a duration statistic), per group, as the traces query builder composes it. Threshold detection only. To watch one APM service, filter on `service_name` (or `service_hash`).
+
+The aggregate is per time bucket, not over the whole window: the rule runs as a range query over `window` at the step the alert editor picks for it (20s for a window up to 1h15m, longer for longer windows), and trace-query-service aggregates each step-sized bucket. `condition.reducer` then reduces the window's buckets to one value: for a count, use `sum` to alert on the number of spans in the window (the default, `last`, reads only the latest bucket); for a percentile, `max` or `min` says whether any bucket or every bucket crossed the threshold. (see [below for nested schema](#nestedblock--traces))
 - `uid` (String) The alert rule's uid. Generated if not set; changing it creates a new alert.
 - `warning` (Block, Optional) A warning tier: a second rule, `<title> [Warning]`, with a less severe threshold: lower than the alert's for `gt`, higher for `lt`. Threshold detection with operator `gt` or `lt` only. (see [below for nested schema](#nestedblock--warning))
 - `window` (String) How far back each evaluation looks (the editor's "Over the last"): `1m`, `5m`, `10m`, `15m`, `30m`, `1h`.
@@ -296,7 +307,7 @@ Refused at plan time for logs: a query holding a detection stage (`outlier`, `an
 ### Read-Only
 
 - `id` (String) Same as `uid`.
-- `in_sync` (Boolean) Whether the rules in Grafana are the ones this configuration writes. Reads `false` when the query, detection, condition or warning tier was changed outside Terraform (for example in the alert editor); the next apply writes them back.
+- `in_sync` (Boolean) Whether the rules in Grafana are the ones this configuration writes. Reads `false` when the query, detection, condition or warning tier was changed outside Terraform (for example in the alert editor); the next apply writes them back. An alert imported from the alert editor always reads `false` at first: the first apply moves it and its warning rule into the rule group `tf_<uid>`.
 - `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
 - `warning_uid` (String) The warning rule's uid (`<uid>-w` for a warning Terraform created); null without a `warning` block.
 
@@ -320,7 +331,7 @@ Optional:
 - `filters` (Map of String) Extra label filters, e.g. `{ span_name = "GET /api/orders" }`. A filter with an empty value is kept for the editors but adds no matcher.
 - `kpi` (String) The metric the alert watches: `requests-per-second`, `errors-per-second`, `error-percent`, `latency-p50`, `latency-p75`, `latency-p90`, `latency-p95`, `latency-p99`, `latency-avg`, `latency-min`, `latency-max`, `apdex`. `errors-per-second` has no code in the annotation the editors reopen an APM alert from, so such an alert opens in the editors only as a raw query, and can't be imported.
 - `native_histogram` (Boolean) Read latency from the native histogram family (`edge_latency`) rather than `edge_latency_bucket`. Defaults to the install's own setting (`apm.useNativeHistogram` in its platform config), which is read only for the KPIs that depend on it: the latency percentiles and `apdex`. A query on the family the install doesn't emit returns nothing.
-- `service` (Object) The service: `name`, all its identifying `labels` and its `hash`. Pass a `kloudfuse_apm_service` data source (`service = data.kloudfuse_apm_service.checkout`; its other attributes are dropped), or write the object out: `{ name = "checkout", labels = { namespace = "prod" }, hash = "..." }`. The alert matches on the name and every label; the hash is what the editors key their service picker by (left empty, the editor finds the service by name only when the name is unique, so the plan warns). (see [below for nested schema](#nestedatt--apm--service))
+- `service` (Object) The service: `{ name = "checkout", labels = { namespace = "prod" }, hash = "..." }`, its name, all its identifying labels and its hash, as the alert editor's service picker lists them. Writing it out is the form to use for a long-lived alert. A `kloudfuse_apm_service` data source can fill it instead (`service = data.kloudfuse_apm_service.checkout`; its other attributes are dropped), but that lookup fails, and with it every plan of the configuration, once the service hasn't reported within the data source's `lookback`. The alert matches on the name and every label (a label whose name isn't a valid PromQL label name, such as `k8s.namespace`, can't be matched on and is left out of the query, as the editor does); the hash is what the editors key their service picker by (left empty, the editor finds the service by name only when the name is unique, so the plan warns). (see [below for nested schema](#nestedatt--apm--service))
 
 <a id="nestedatt--apm--service"></a>
 ### Nested Schema for `apm.service`
@@ -362,7 +373,7 @@ Optional:
 - `filter` (Block List) A filter. Filters AND together; the values of one filter OR (for `!=` and `!~`, exclude them all). Operators: `=`, `!=`, `=~`, `!~`, `*~`, `**`, `~*`, `exists`, `not_exists`, `search`, `not_search`. `exists` and `not_exists` test that the attribute is present and take no values. `search` and `not_search` match text anywhere in the message and name no attribute: each of their values is its own search, so several `search` values must all match (they AND, like separate search chips in the editor) and `not_search` excludes each. `*~`, `**` and `~*` are starts with, contains and ends with. (see [below for nested schema](#nestedblock--events--filter))
 - `group_by` (List of String) Fields to count per value of, e.g. `["host"]`; none counts all matching events together.
 - `limit` (Object) The top or bottom N groups: `{ direction = "top" | "bottom", count = 5 | 10 | 25 | 50 }`. Defaults to the top 5, as the builder does. (see [below for nested schema](#nestedatt--events--limit))
-- `roll_up` (String) The builder's "roll up every" (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`). The alert counts over its whole window either way; this is kept for the editors.
+- `roll_up` (String) The builder's "roll up every" (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`), kept for the editors. It doesn't change what the alert evaluates: at evaluation the events query service buckets by the rule's step instead.
 
 <a id="nestedblock--events--filter"></a>
 ### Nested Schema for `events.filter`
@@ -394,7 +405,7 @@ Optional:
 
 - `algorithm` (String) `linear` or `seasonal`. Required.
 - `duration` (String) Forecast horizon. Linear: `4h`, `6h`, `12h`, `1d`, `2d`, `3d`, `7d`; seasonal: `12h`, `1d`, `2d`, `3d`, `1w`, `2w`, `3w`.
-- `interval` (String) Seasonal only: the spacing of the points fitted. Hourly: `5m`, `10m` (default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `1h30m`.
+- `interval` (String) Seasonal only: the spacing of the points fitted. Hourly: `5m`, `10m` (default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `90m`.
 - `seasonality` (String) Seasonal only: `hourly`, `daily` (default) or `weekly`.
 
 
@@ -412,6 +423,23 @@ Optional:
 Optional:
 
 - `query` (String) The PromQL query, without detection wrappers.
+
+
+<a id="nestedatt--notification_settings"></a>
+### Nested Schema for `notification_settings`
+
+Required:
+
+- `receiver` (String) Name of the contact point to notify.
+
+Optional:
+
+- `active_time_intervals` (List of String) Names of mute timings outside of which notifications are muted.
+- `group_by` (List of String) Labels to group notifications by.
+- `group_interval` (String) How long to wait before notifying about new alerts in a group, e.g. `5m`.
+- `group_wait` (String) How long to wait before the first notification of a group, e.g. `30s`.
+- `mute_time_intervals` (List of String) Names of mute timings during which notifications are muted.
+- `repeat_interval` (String) How long to wait before repeating a notification, e.g. `4h`.
 
 
 <a id="nestedblock--outliers"></a>
@@ -466,11 +494,11 @@ Optional:
 
 - `aggregate` (String) `count` (default), or `avg`, `sum`, `min`, `max`, `p50`, `p75`, `p90`, `p95`, `p99` of `measure`.
 - `errors_only` (Boolean) Count error spans only: the APM Errors chart's query, which "create alert" on that chart hands over. It takes only filters (`=`, `!=`, `=~`, `!~`).
-- `filter` (Block List) A filter. Filters AND together; the values of one filter OR (for `!=` and `!~`, exclude them all). Operators: `=`, `!=`, `=~`, `!~`, `exists`, `not_exists`, `>=`, `<=`. `exists` and `not_exists` test that the attribute is present and take no values. `>=` and `<=` bound the span duration: the attribute is `duration_ns` or `duration_ms`, with one value, a number in its unit or with `ns`, `us`, `ms`, `s`, `m` or `h`. Attributes starting with `$.` are JSON paths. (see [below for nested schema](#nestedblock--traces--filter))
+- `filter` (Block List) A filter. Filters AND together; the values of one filter OR (for `!=` and `!~`, exclude them all). Operators: `=`, `!=`, `=~`, `!~`, `exists`, `not_exists`, `>=`, `<=`. `exists` and `not_exists` test that the attribute is present and take no values. `>=` and `<=` bound the span duration: the attribute is `duration_ns` or `duration_ms`, with one value, a number in its unit or with `ns`, `us`, `ms`, `s`, `m` or `h`. Attributes starting with `$.` are JSON paths. Several `=~` values are written as one anchored pattern, `(a)|(b)`, which the editor shows as one chip: trace-query-service ANDs separate regex chips, which is what the editor writes for several values. (see [below for nested schema](#nestedblock--traces--filter))
 - `group_by` (List of String) Attributes to aggregate per value of, e.g. `["span_name"]`.
 - `limit` (Object) The top or bottom N groups: `{ direction = "top" | "bottom", count = 5 | 10 | 25 | 50 }`. Kept for the editors; the alert evaluates every group. (see [below for nested schema](#nestedatt--traces--limit))
 - `measure` (String) What the aggregate is of: `duration_ns` (the only numeric measure) for every aggregate but `count`; with `count`, an attribute makes it a distinct count of that attribute.
-- `roll_up` (String) The bucket width (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`); `auto` (default) sizes it from the window.
+- `roll_up` (String) The builder's bucket width (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`; `auto`, the default, sizes it from the window), kept for the editors. It doesn't change what the alert evaluates: at evaluation trace-query-service replaces it with the rule's step.
 - `span_filter` (String) Which spans count: `all_spans` (default), `root_span` or `service_entry_span`.
 
 <a id="nestedblock--traces--filter"></a>
@@ -513,7 +541,9 @@ The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/c
 
 ```shell
 # Import a metrics alert by its rule uid. Its warning rule is found by its
-# parentRuleUid annotation; the next apply moves both into the rule group
-# tf_<uid>.
+# parentRuleUid annotation. An alert made in the alert editor imports with
+# in_sync = false (Terraform warns that it will be rewritten): the next apply
+# rewrites both rules as the provider writes them, in the rule group
+# tf_<uid>, so the first apply after an import is never a no-op.
 terraform import kloudfuse_alert.cpu 6f1c2b9e-0d7a-4c1e-9b8f-2a3d4e5f6a7b
 ```
