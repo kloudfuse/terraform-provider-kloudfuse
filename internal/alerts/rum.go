@@ -245,6 +245,24 @@ func (m rumFilterMaps) setInto(o *jsObject) {
 	}
 }
 
+// chips are the editor's chips for the filters. Several =~ values become one
+// chip, "a OR b": the query ORs the parts of a regex chip split on " OR "
+// (buildFilterQuery), while separate regex chips, which firebird's form
+// writes one per value, AND.
+func (r Rum) chips() []chip {
+	filters := make([]Filter, len(r.Filters))
+	for i, f := range r.Filters {
+		if f.Operator == FilterRegex && len(f.Values) > 1 {
+			f.Values = []string{strings.Join(f.Values, rumRegexOr)}
+		}
+		filters[i] = f
+	}
+	return chips(filters)
+}
+
+// rumRegexOr separates the alternatives of one RUM regex chip.
+const rumRegexOr = " OR "
+
 // rumFilterQuery is buildFilterQuery (src/domains/rum/api.ts), escaping
 // every control character rather than only \n, \r and \t.
 func rumFilterQuery(m rumFilterMaps, application string) string {
@@ -290,7 +308,7 @@ func rumFilterQuery(m rumFilterMaps, application string) string {
 		if !term.isEqual {
 			op = "nregex"
 		}
-		values := strings.Split(term.value, " OR ")
+		values := strings.Split(term.value, rumRegexOr)
 		if len(values) > 1 {
 			var parts []string
 			for _, v := range values {
@@ -328,7 +346,7 @@ func (r Rum) builderQuery() *jsObject {
 		adv = append(adv, g)
 	}
 	var filters []*jsObject
-	for _, c := range chips(r.Filters) {
+	for _, c := range r.chips() {
 		values := newJSObject()
 		values.set(c.value, 1)
 		v := newJSObject()
@@ -373,7 +391,7 @@ func (r Rum) scope() *jsObject {
 	o := newJSObject()
 	o.set("applicationFilter", r.Application)
 	o.set("eventType", r.eventType())
-	rumFilterMapsOf(chips(r.Filters)).setInto(o)
+	rumFilterMapsOf(r.chips()).setInto(o)
 	return o
 }
 
@@ -406,7 +424,7 @@ func (r Rum) Expr(s *Spec, _ int64) (string, error) {
 	args := "eventType: " + r.eventType() +
 		in + `timestamp: "` + s.QueryTimestamp + `"` +
 		in + "durationSecs: " + itoa(durationSecs) +
-		in + "filter: " + rumFilterQuery(rumFilterMapsOf(chips(r.Filters)), r.Application) +
+		in + "filter: " + rumFilterQuery(rumFilterMapsOf(r.chips()), r.Application) +
 		in + "rollupSeconds: " + itoa(rollUp) +
 		in + `aggregate: { field: "` + field + `", aggregation: "` + aggregation + `" }` +
 		in + "groupBy: [" + strings.Join(groups, ", ") + "]"
@@ -681,6 +699,12 @@ func readRum(s *Spec, ann map[string]string, expr string) error {
 		}
 		if !contains(RumFilterOperators, op) {
 			return fmt.Errorf("it has a filter with operator %q, which the editor doesn't run on RUM", c.op)
+		}
+		// A regex chip's alternatives are one filter's values; separate regex
+		// chips AND, so they stay separate filters.
+		if op == FilterRegex {
+			r.Filters = append(r.Filters, Filter{Attribute: c.key, Operator: op, Values: strings.Split(c.value, rumRegexOr)})
+			continue
 		}
 		if n := len(r.Filters); n > 0 && r.Filters[n-1].Attribute == c.key && r.Filters[n-1].Operator == op && op != ">=" && op != "<=" {
 			r.Filters[n-1].Values = append(r.Filters[n-1].Values, c.value)

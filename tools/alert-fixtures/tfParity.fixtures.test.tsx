@@ -236,10 +236,13 @@ const chipsOf = (filters: Array<{ attribute?: string; operator: string; values?:
   const values = f.values?.length ? f.values : ['']
   return values.map((value) => ({ key, op, value }))
 })
-// The provider joins the values of one =~ filter into one alternation chip
-// for traces and RUM, whose query services AND separate regex chips.
-const joinRegex = <F extends { operator: string; values?: string[] }>(filters: F[]): F[] => filters.map((f) =>
-  f.operator === '=~' && (f.values?.length ?? 0) > 1 ? { ...f, values: [f.values!.map((v) => `(${v})`).join('|')] } : f)
+// The provider joins the values of one =~ filter into one chip for traces
+// and RUM, whose queries AND separate regex chips: an alternation, (a)|(b),
+// for traces; "a OR b" for RUM, whose query builder ORs a regex chip's
+// " OR " parts.
+const alternation = (values: string[]) => values.map((v) => `(${v})`).join('|')
+const joinRegex = <F extends { operator: string; values?: string[] }>(filters: F[], join: (values: string[]) => string = alternation): F[] => filters.map((f) =>
+  f.operator === '=~' && (f.values?.length ?? 0) > 1 ? { ...f, values: [join(f.values!)] } : f)
 // The events builder's own serializer, from what its controls would hold.
 const eventsQuery = (e: NonNullable<TfCase['tf']['events']>): string => eventsAdapter.buildQuery({
   filters: chipsOf(e.filters ?? []),
@@ -300,7 +303,7 @@ const tracesQuery = (tr: NonNullable<TfCase['tf']['traces']>): string => {
 const RUM_OPERATION: Record<string, string> = { p50: 'percentile50', p75: 'percentile75', p90: 'percentile90', p95: 'percentile95', p99: 'percentile99' }
 const rumQuery = (r: NonNullable<TfCase['tf']['rum']>): string => rumAdapter.buildQuery({
   context: { applicationFilter: r.application ?? '', eventType: r.event_type ?? 'VIEW', ...(r.series_operation ? { seriesOperation: r.series_operation } : {}) },
-  filters: chipsOf(r.filters ?? []),
+  filters: chipsOf(joinRegex(r.filters ?? [], (values) => values.join(' OR '))),
   functions: {
     Aggregate: RUM_OPERATION[r.aggregate ?? 'count'] ?? r.aggregate,
     ...(r.measure ? { 'Aggregate.applyOn': r.measure } : {}),
@@ -465,6 +468,11 @@ const CASES: TfCase[] = [
     { attribute: 'view.loading_time', operator: '<=', values: ['1e4'] },
     { attribute: 'view.error.count', operator: '>=', values: ['1'] },
   ] }, condition: { threshold: 3 } } },
+  { name: 'rum_filters_regex_or', tf: { ...base, stream: 'rum', query: '', rum: { application: 'app-web-1', filters: [
+    { attribute: 'view.url_path', operator: '=~', values: ['/checkout.*', '/cart.*'] },
+    { attribute: 'view.name', operator: '=~', values: ['home'] },
+    { attribute: 'view.name', operator: '=~', values: ['.*page'] },
+  ] }, condition: { threshold: 1 } } },
   { name: 'rum_eq_neq_same_facet', tf: { ...base, stream: 'rum', query: '', rum: { filters: [
     { attribute: 'browser.name', operator: '=', values: ['Chrome'] },
     { attribute: 'browser.name', operator: '!=', values: ['Safari'] },

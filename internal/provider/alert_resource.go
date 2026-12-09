@@ -645,7 +645,10 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Blocks: map[string]schema.Block{
 					"filter": alertFilterBlock(alerts.RumFilterOperators, " `>=` and `<=` bound a numeric measure (such as "+
 						"`view.loading_time`) with one number (durations in nanoseconds). `=` values are alternatives (OR), `!=` values are all excluded; "+
-						"an attribute takes `=` or `!=`, not both. In an `=~` value, ` OR ` separates alternatives, as in the editor; a `!~` value can't contain ` OR `."),
+						"an attribute takes `=` or `!=`, not both. Several `=~` values are alternatives (OR): they are written as one "+
+						"chip, `a OR b`, whose ` OR `-separated parts the query ORs, as the editor does (separate `=~` chips, which "+
+						"the editor's form writes one per value, AND). In an `=~` value, ` OR ` likewise separates alternatives; a "+
+						"`!~` value can't contain ` OR `."),
 				},
 			},
 			"events": schema.SingleNestedBlock{

@@ -107,6 +107,15 @@ func sameStream(a, b Stream) bool {
 			return ea == eb && reflect.DeepEqual(ta.ExtraAnnotations(nil), tb.ExtraAnnotations(nil))
 		}
 	}
+	// A RUM regex chip's " OR " alternatives read back as separate values:
+	// compare what they write.
+	if ra, ok := a.(Rum); ok {
+		if rb, ok := b.(Rum); ok {
+			ea, _ := ra.Expr(&Spec{Window: "5m"}, 60)
+			eb, _ := rb.Expr(&Spec{Window: "5m"}, 60)
+			return ea == eb && reflect.DeepEqual(ra.ExtraAnnotations(nil), rb.ExtraAnnotations(nil))
+		}
+	}
 	norm := func(s Stream) Stream {
 		if x, ok := s.(APM); ok {
 			if len(x.Filters) == 0 {
