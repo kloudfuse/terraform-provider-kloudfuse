@@ -469,3 +469,46 @@ func TestEscapeGraphQLValue_ControlCharacters(t *testing.T) {
 		t.Errorf("events query: %s", expr)
 	}
 }
+
+// An events rule the editor wrote but no configuration can say (several
+// queries, a limit the builder doesn't offer) isn't imported.
+func TestImport_EventsRefusesWhatNoConfigSays(t *testing.T) {
+	f := 1.0
+	main, _, err := BuildRules(Spec{UID: "u", Title: "t", FolderUID: "f", Window: "5m", EvaluateEvery: "1m", Stream: Events{}, Condition: Condition{Threshold: &f}},
+		Datasource{UID: "kfuse-events-ds", Type: "prometheus", MinStepSecs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}
+	var extra map[string]any
+	if err := json.Unmarshal([]byte(main.Annotations["extraData"]), &extra); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(fn func(e map[string]any)) Rule {
+		e, _ := deepCopyAny(extra).(map[string]any)
+		fn(e)
+		b, _ := json.Marshal(e)
+		r := main
+		r.Annotations = map[string]string{}
+		for k, v := range main.Annotations {
+			r.Annotations[k] = v
+		}
+		r.Annotations["extraData"] = string(b)
+		return r
+	}
+	two := edit(func(e map[string]any) { qs := e["queries"].([]any); e["queries"] = append(qs, qs[0]) })
+	if _, err := FromRules(two, nil, opts); err == nil || !strings.Contains(err.Error(), "several queries or a formula") {
+		t.Errorf("two queries: %v", err)
+	}
+	limit := edit(func(e map[string]any) { e["queries"].([]any)[0].(map[string]any)["limitToValue"] = 7 })
+	if _, err := FromRules(limit, nil, opts); err == nil || !strings.Contains(err.Error(), "isn't one the provider writes") {
+		t.Errorf("limit 7: %v", err)
+	}
+}
+
+func deepCopyAny(v any) any {
+	b, _ := json.Marshal(v)
+	var out any
+	_ = json.Unmarshal(b, &out)
+	return out
+}
