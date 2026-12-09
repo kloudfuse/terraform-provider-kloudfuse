@@ -117,6 +117,17 @@ func fakeValidateSchedule(schedule, offset *string) *configErr {
 		if strings.TrimSpace(s) == "" {
 			return &configErr{msg: "schedule must not be empty"}
 		}
+		// robfig/cron takes a leading TZ=<zone> or CRON_TZ=<zone>.
+		if strings.HasPrefix(s, "TZ=") || strings.HasPrefix(s, "CRON_TZ=") {
+			zone, rest, ok := strings.Cut(s[strings.Index(s, "=")+1:], " ")
+			if !ok {
+				return &configErr{msg: "the real server panics on a time zone with no schedule"}
+			}
+			if _, err := time.LoadLocation(zone); err != nil {
+				return &configErr{msg: fmt.Sprintf("invalid cron expression %q: provided bad location %s: %v", s, zone, err)}
+			}
+			s = strings.TrimSpace(rest)
+		}
 		if n := len(strings.Fields(s)); !strings.HasPrefix(s, "@") && n != 6 {
 			return &configErr{msg: fmt.Sprintf("invalid cron expression %q: expected exactly 6 fields, found %d: %s", s, n, s)}
 		}
