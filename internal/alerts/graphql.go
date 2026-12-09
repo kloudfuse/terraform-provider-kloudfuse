@@ -25,20 +25,24 @@ import (
 var graphqlRuleTypes = map[string]bool{"events": true, "traces": true, "rum": true}
 
 // CheckQueryDatasource refuses a rule whose query A doesn't run on the
-// stream's datasource (uid dsUID): its datasourceUid and its model's
-// datasource uid must both name it.
+// stream's datasource (uid dsUID): its datasourceUid must name it, and so
+// must its model's datasource uid when there is one. The legacy editor
+// writes the model's datasource as { type } alone
+// (ui: alertCreateJsonHelper.ts, getAlertPromqlExprQuery).
 func CheckQueryDatasource(r Rule, stream Stream, dsUID string) error {
 	q := r.query("A")
 	if q == nil {
 		return fmt.Errorf("alert rule %q has no query A", r.UID)
 	}
-	modelUID := ""
-	if m, ok := q.Model["datasource"].(map[string]any); ok {
-		modelUID, _ = m["uid"].(string)
-	}
-	if q.DatasourceUID != dsUID || modelUID != dsUID {
+	if q.DatasourceUID != dsUID {
 		return fmt.Errorf("alert rule %q queries datasource %q, not %s (%q), which %s alerts run on", r.UID,
 			q.DatasourceUID, stream.DatasourceName(), dsUID, stream.RuleType())
+	}
+	if m, ok := q.Model["datasource"].(map[string]any); ok {
+		if modelUID, _ := m["uid"].(string); modelUID != "" && modelUID != dsUID {
+			return fmt.Errorf("alert rule %q's query A names datasource %q in its model, not %s (%q), which %s alerts run on", r.UID,
+				modelUID, stream.DatasourceName(), dsUID, stream.RuleType())
+		}
 	}
 	return nil
 }

@@ -444,10 +444,16 @@ func TestImport_EventsDatasourceChecked(t *testing.T) {
 	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "other"}); err == nil || !strings.Contains(err.Error(), "not KfuseEventsAlertsDatasource") {
 		t.Errorf("datasourceUid elsewhere: %v", err)
 	}
-	// The model's datasource counts too.
+	// The model's datasource counts too, when it names one.
 	main.Data[0].Model["datasource"] = map[string]any{"type": "prometheus", "uid": "other"}
-	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err == nil {
-		t.Error("model datasource elsewhere was accepted")
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err == nil ||
+		!strings.Contains(err.Error(), `names datasource "other" in its model`) {
+		t.Errorf("model datasource elsewhere: %v", err)
+	}
+	// The legacy editor writes the model's datasource without a uid.
+	main.Data[0].Model["datasource"] = map[string]any{"type": "prometheus"}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err != nil {
+		t.Errorf("legacy model datasource without a uid: %v", err)
 	}
 }
 
