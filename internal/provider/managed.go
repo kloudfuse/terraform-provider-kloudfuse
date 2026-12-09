@@ -91,3 +91,23 @@ func readLocked(ctx context.Context, c *client.Client, entityType, name string, 
 	}
 	return types.BoolValue(locked)
 }
+
+// refuseIfLocked adds an error and returns true if the object already
+// carries the lock, for Create of objects that exist independently of the
+// resource (rows keyed by an owner, singletons): a marker there means
+// another configuration, workspace or provider alias already manages it.
+func refuseIfLocked(ctx context.Context, c *client.Client, entityType, name, what, importID string, diags *diag.Diagnostics) bool {
+	locked, err := c.IsManagedObject(ctx, entityType, name)
+	if err != nil {
+		diags.AddError("Failed to read the Managed by Terraform lock", markerErrorDetail(entityType, err))
+		return true
+	}
+	if locked {
+		diags.AddError("Already managed by Terraform",
+			fmt.Sprintf("The %s is already locked as managed by Terraform, so another configuration, workspace or "+
+				"provider alias manages it. Manage it there, or remove it from there and import it here with: "+
+				"terraform import <address> %q", what, importID))
+		return true
+	}
+	return false
+}

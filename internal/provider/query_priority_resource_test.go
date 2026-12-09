@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"regexp"
-	"slices"
 	"testing"
 	"time"
 
@@ -428,9 +427,10 @@ func TestQueryClassDefaultsResource_LostPutResponseKeepsState(t *testing.T) {
 	})
 }
 
-// Rows removed outside Terraform: refresh removes the marker before it
-// forgets the resource, so no marker is left without state to clean it up.
-func TestQueryPriorityResource_RowsGoneDetachesMarker(t *testing.T) {
+// Rows removed outside Terraform are drift: refresh keeps the resource (with
+// no slots) and doesn't touch the marker, so plan and import never write;
+// the next apply writes the rows back in place.
+func TestQueryPriorityResource_RowsGoneIsDrift(t *testing.T) {
 	ums := newFakeUMS(t)
 	key := client.ManagedTypeQueryPriority + "/group:payments"
 	slots := `
@@ -447,20 +447,56 @@ func TestQueryPriorityResource_RowsGoneDetachesMarker(t *testing.T) {
 					ums.mu.Unlock()
 				},
 				Config: teamQPConfig(ums.URL(), slots),
-				Check: func(*terraform.State) error {
-					ums.mu.Lock()
-					defer ums.mu.Unlock()
-					if !slices.Contains(ums.detached, key) {
-						return fmt.Errorf("marker not detached before the resource was forgotten: %v", ums.detached)
-					}
-					if !ums.markers[key] {
-						return fmt.Errorf("marker not set again after the rows were recreated")
-					}
-					return nil
-				},
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(qpAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectStrings("rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") },
+						"interactive/*=high,60000"),
+					func(*terraform.State) error {
+						ums.mu.Lock()
+						defer ums.mu.Unlock()
+						if len(ums.detached) != 0 {
+							return fmt.Errorf("marker detached outside destroy: %v", ums.detached)
+						}
+						if !ums.markers[key] {
+							return fmt.Errorf("marker gone")
+						}
+						return nil
+					},
+				),
 			},
 		},
 	})
+}
+
+// Create refuses rows or class defaults that already carry the marker:
+// another configuration, workspace or provider alias manages them, and
+// destroying one owner would remove what the other still manages.
+func TestQueryLocks_CreateRefusedWhenAlreadyMarked(t *testing.T) {
+	for _, c := range []struct{ name, key, config string }{
+		{"query priority", client.ManagedTypeQueryPriority + "/group:payments", ""},
+		{"class defaults", client.ManagedTypeQueryClassDefaults + "/default", "defaults"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			config := teamQPConfig(ums.URL(), `
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 60000 },`)
+			if c.config == "defaults" {
+				config = cdConfig(ums.URL(), "")
+			}
+			ums.mu.Lock()
+			ums.markers = map[string]bool{c.key: true}
+			ums.mu.Unlock()
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config:      config,
+					ExpectError: regexp.MustCompile(`(?s)already locked as managed by\s+Terraform.*terraform\s+import`),
+				}},
+			})
+		})
+	}
 }
 
 // A failed detach fails destroy, so the resource stays in state and the next

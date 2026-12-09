@@ -59,7 +59,8 @@ func (r *QueryClassDefaultsResource) Schema(ctx context.Context, req resource.Sc
 			"once. It owns all rows: rows not listed are removed, except the `*` row of each class, which can't be removed " +
 			"and so must be listed for `interactive`, `machine` and `scheduled`. While Terraform manages them, the " +
 			"defaults are locked: the Global Query Priorities page can't change them. Destroying the resource stops " +
-			"managing the defaults, removes the lock and leaves the current values in place.",
+			"managing the defaults, removes the lock and leaves the current values in place. Creating it fails if " +
+			"they're already locked, that is, managed by another configuration, workspace or provider alias.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Always `" + classDefaultsID + "`.",
@@ -138,6 +139,12 @@ func (r *QueryClassDefaultsResource) Create(ctx context.Context, req resource.Cr
 		return
 	}
 	plan.ID = types.StringValue(classDefaultsID)
+	// A marker already on the defaults means another configuration (or
+	// workspace, or provider alias) manages them.
+	if refuseIfLocked(ctx, r.client, client.ManagedTypeQueryClassDefaults, client.QueryClassDefaultsMarkerName,
+		"query class defaults", classDefaultsID, &resp.Diagnostics) {
+		return
+	}
 	saved := func() bool {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return !resp.Diagnostics.HasError()
@@ -192,7 +199,8 @@ func (r *QueryClassDefaultsResource) Delete(ctx context.Context, req resource.De
 		// An error keeps the resource in state so the next destroy retries.
 		resp.Diagnostics.AddError("Failed to remove the class defaults' Managed by Terraform marker",
 			fmt.Sprintf("The class defaults' marker in user-mgmt-service couldn't be removed, so the Global Query "+
-				"Priorities page still can't change them. Run destroy again to retry: %s", err))
+				"Priorities page still can't change them. Run destroy again to retry: %s",
+				markerErrorDetail(client.ManagedTypeQueryClassDefaults, err)))
 	}
 }
 

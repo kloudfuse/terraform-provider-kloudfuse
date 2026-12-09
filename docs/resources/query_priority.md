@@ -3,12 +3,12 @@
 page_title: "kloudfuse_query_priority Resource - kloudfuse"
 subcategory: ""
 description: |-
-  Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock.
+  Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock. Creating it fails if the rows are already locked, that is, managed by another configuration, workspace or provider alias.
 ---
 
 # kloudfuse_query_priority (Resource)
 
-Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock.
+Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock. Creating it fails if the rows are already locked, that is, managed by another configuration, workspace or provider alias.
 
 ## Example Usage
 

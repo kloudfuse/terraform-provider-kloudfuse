@@ -106,7 +106,9 @@ func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaR
 			"owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's " +
 			"own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages " +
 			"them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't " +
-			"manage the user, team or service account itself. Destroying the resource removes the rows and the lock.",
+			"manage the user, team or service account itself. Destroying the resource removes the rows and the lock. " +
+			"Creating it fails if the rows are already locked, that is, managed by another configuration, workspace or " +
+			"provider alias.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "`<entity_type>/<entity_name>`.",
@@ -192,6 +194,14 @@ func (r *QueryPriorityResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	plan.ID = types.StringValue(plan.EntityType.ValueString() + "/" + plan.EntityName.ValueString())
+	// A marker already on these rows means another configuration (or
+	// workspace, or provider alias) manages them; two owners would undo each
+	// other, and destroying one would delete the other's rows.
+	if refuseIfLocked(ctx, r.client, client.ManagedTypeQueryPriority, plan.lockKey(),
+		fmt.Sprintf("query priority of %s %q", plan.EntityType.ValueString(), plan.EntityName.ValueString()),
+		plan.ID.ValueString(), &resp.Diagnostics) {
+		return
+	}
 	// Once rows are written, save the planned state before reading back, so
 	// a failed read-back leaves them tracked (tainted) instead of orphaned.
 	saved := func() bool {
@@ -221,21 +231,12 @@ func (r *QueryPriorityResource) Read(ctx context.Context, req resource.ReadReque
 	if err == nil {
 		slots = slotsFromAPI(have)
 	}
-	if len(slots) == 0 {
-		// No rows left (removed outside Terraform, or the owner was deleted,
-		// which deletes its rows): recreate on the next apply. The marker is
-		// removed first, or nothing would be left in state to remove it; if
-		// that fails the resource stays, and the next refresh retries.
-		if err := r.client.DetachManagedObject(ctx, client.ManagedTypeQueryPriority, state.lockKey()); err != nil {
-			resp.Diagnostics.AddError("Failed to remove the query priority's Managed by Terraform marker",
-				fmt.Sprintf("The query priority rows of %s %q are gone, but their marker couldn't be removed, so the UI "+
-					"still can't set query priority there. The resource is kept so the next refresh retries: %s",
-					state.EntityType.ValueString(), state.EntityName.ValueString(), err))
-			return
-		}
-		resp.State.RemoveResource(ctx)
-		return
-	}
+	// No rows left (removed outside Terraform, or the owner was deleted,
+	// which deletes its rows) is drift: the resource stays, with no slots,
+	// so the next apply writes them back in place. Read never writes, so
+	// the marker stays too; only Delete removes it. (Dropping the resource
+	// would leave the marker with nothing in state to remove it, and the
+	// re-create would find it and refuse.)
 	state.Slots = slotsToSet(slots, &resp.Diagnostics)
 	state.ID = types.StringValue(state.EntityType.ValueString() + "/" + state.EntityName.ValueString())
 	state.Managed = readLocked(ctx, r.client, client.ManagedTypeQueryPriority, state.lockKey(), &resp.Diagnostics)
@@ -285,7 +286,8 @@ func (r *QueryPriorityResource) Delete(ctx context.Context, req resource.DeleteR
 	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeQueryPriority, state.lockKey()); err != nil {
 		resp.Diagnostics.AddError("Failed to remove the query priority's Managed by Terraform marker",
 			fmt.Sprintf("The query priority rows were removed, but their marker in user-mgmt-service wasn't, so the "+
-				"UI still can't set query priority on %s %q. Run destroy again to retry: %s", state.EntityType.ValueString(), name, err))
+				"UI still can't set query priority on %s %q. Run destroy again to retry: %s", state.EntityType.ValueString(), name,
+				markerErrorDetail(client.ManagedTypeQueryPriority, err)))
 	}
 }
 
