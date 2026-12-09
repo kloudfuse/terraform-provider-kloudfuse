@@ -193,3 +193,23 @@ data "kloudfuse_folder" "sre" {
 		}},
 	})
 }
+
+func TestProvider_TokenTrailingNewlineTrimmed(t *testing.T) {
+	srv := fakeServer(t, folderRoutes(t))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: `
+provider "kloudfuse" {
+  url   = "` + srv.URL + `"
+  token = "test-token\n"
+}
+
+data "kloudfuse_folder" "sre" {
+  title = "SRE"
+}
+`,
+			Check: resource.TestCheckResourceAttr("data.kloudfuse_folder.sre", "uid", "sre"),
+		}},
+	})
+}

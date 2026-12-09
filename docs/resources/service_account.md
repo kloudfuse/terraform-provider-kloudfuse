@@ -30,7 +30,7 @@ resource "kloudfuse_service_account" "ci" {
 
 ### Required
 
-- `name` (String) Unique service account name, without `/` or surrounding whitespace. Changing it **replaces** the account, which also replaces its tokens.
+- `name` (String) Unique service account name, without `/` or surrounding whitespace, and not `.` or `..`. Changing it **replaces** the account, which also replaces its tokens.
 
 ### Optional
 

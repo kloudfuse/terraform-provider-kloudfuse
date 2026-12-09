@@ -113,12 +113,13 @@ func slotsToSet(slots map[slotKey]slotValue, diags *diag.Diagnostics) types.Set 
 }
 
 // slotUpdates computes the two merge PUTs that turn have into want exactly:
-// first delete rows that are gone or changed (a merge PUT can't clear a
-// field, so a changed row is deleted and rewritten), then write rows that
-// are new or changed. Rows that already match aren't touched. protected
-// rows can't be deleted (class-default wildcards): changed ones are
-// rewritten in place instead, which works because class defaults always
-// carry both fields.
+// first delete rows that are gone, or that must lose a field (a merge PUT
+// can't clear one, so such a row is deleted and rewritten), then write rows
+// that are new or changed. Other changed rows are written in place, so a
+// failed second PUT never leaves a row (a "blocked" one, say) deleted. Rows
+// that already match aren't touched. protected rows can't be deleted
+// (class-default wildcards): changed ones are rewritten in place instead,
+// which works because class defaults always carry both fields.
 func slotUpdates(want, have map[slotKey]slotValue, protected func(slotKey) bool) (deletes, writes client.QuerySlotsUpdate) {
 	deletes, writes = client.QuerySlotsUpdate{}, client.QuerySlotsUpdate{}
 	put := func(u client.QuerySlotsUpdate, k slotKey, s *client.QuerySlot) {
@@ -129,7 +130,7 @@ func slotUpdates(want, have map[slotKey]slotValue, protected func(slotKey) bool)
 	}
 	for k, h := range have {
 		w, ok := want[k]
-		if ok && w == h {
+		if ok && (w == h || !clearsField(h, w)) {
 			continue
 		}
 		if protected != nil && protected(k) {
@@ -153,6 +154,11 @@ func slotUpdates(want, have map[slotKey]slotValue, protected func(slotKey) bool)
 		put(writes, k, s)
 	}
 	return deletes, writes
+}
+
+// clearsField reports whether going from h to w drops a field h has.
+func clearsField(h, w slotValue) bool {
+	return (h.hasPrio && !w.hasPrio) || (h.hasTimeout && !w.hasTimeout)
 }
 
 // duplicateSlot reports the first (class, stream) that appears twice.

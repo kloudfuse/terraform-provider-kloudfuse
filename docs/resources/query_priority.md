@@ -3,12 +3,15 @@
 page_title: "kloudfuse_query_priority Resource - kloudfuse"
 subcategory: ""
 description: |-
-  Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock. Creating it fails if the rows are already locked, that is, managed by another configuration, workspace or provider alias.
+  Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock.
+  Creating the resource fails if the entity already has rows (set in the UI, say), or if the rows are already locked, that is, managed by another configuration, workspace or provider alias; import them instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects them as an unknown user (unlike kloudfuse_user policies, which can be assigned in advance).
 ---
 
 # kloudfuse_query_priority (Resource)
 
-Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock. Creating it fails if the rows are already locked, that is, managed by another configuration, workspace or provider alias.
+Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock.
+
+Creating the resource fails if the entity already has rows (set in the UI, say), or if the rows are already locked, that is, managed by another configuration, workspace or provider alias; import them instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects them as an unknown user (unlike `kloudfuse_user` policies, which can be assigned in advance).
 
 ## Example Usage
 
@@ -34,7 +37,7 @@ resource "kloudfuse_query_priority" "payments" {
 
 ### Required
 
-- `entity_name` (String) User email, team name or service account name.
+- `entity_name` (String) User email (in lowercase, as Kloudfuse stores it), team name or service account name.
 - `entity_type` (String) `user`, `team` or `service_account`.
 - `slots` (Attributes Set) Rows by class and stream. Set `priority`, `timeout_ms` or both on each. (see [below for nested schema](#nestedatt--slots))
 

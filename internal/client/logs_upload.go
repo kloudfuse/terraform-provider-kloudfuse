@@ -72,6 +72,7 @@ func (c *Client) LogsGraphQLUpload(ctx context.Context, query string, vars map[s
 	}
 	var resp graphQLResponse
 	headers := map[string]string{"Content-Type": w.FormDataContentType()}
+	ctx = context.WithValue(ctx, longRequestKey{}, true)
 	err = c.doPayload(ctx, http.MethodPost, LogsGraphQLPath, nil, headers, buf.Bytes(), &resp, c.maxRetries, false)
 	return resp.result(err, field, out)
 }

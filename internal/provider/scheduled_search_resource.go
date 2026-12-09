@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	// Time zone names in schedules are checked on hosts without a zone database too.
+	_ "time/tzdata"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -132,7 +134,9 @@ func (r *ScheduledSearchResource) Schema(ctx context.Context, req resource.Schem
 				MarkdownDescription: "When the search runs: a cron expression with a leading seconds field " +
 					"(`second minute hour day-of-month month day-of-week`), for example `0 0 * * * *` for every hour " +
 					"on the hour, or a descriptor such as `@daily` or `@every 6h`. It can't run more often than every " +
-					"15 minutes.",
+					"15 minutes.\n\nTimes are in the time zone of the logs-query-service process, which is UTC on a " +
+					"standard install (its container sets no `TZ`). To use another, start with `CRON_TZ=<zone> ` " +
+					"(or `TZ=<zone> `) and an IANA zone name, for example `CRON_TZ=Europe/Paris 0 0 9 * * MON-FRI`.",
 				Required:   true,
 				Validators: []validator.String{scheduledSearchCron{}},
 			},
@@ -277,6 +281,27 @@ func (scheduledSearchCron) ValidateString(_ context.Context, req validator.Strin
 			fmt.Sprintf("%q starts or ends with whitespace; use %q.", s, strings.TrimSpace(s)))
 		return
 	}
+	// A leading CRON_TZ=<zone> or TZ=<zone> sets the time zone, as the
+	// cron parser reads it: up to the first space (with none it panics).
+	if strings.HasPrefix(s, "TZ=") || strings.HasPrefix(s, "CRON_TZ=") {
+		zone, rest, ok := strings.Cut(s[strings.Index(s, "=")+1:], " ")
+		if !ok || strings.TrimSpace(rest) == "" {
+			resp.Diagnostics.AddAttributeError(req.Path, "Invalid schedule",
+				fmt.Sprintf("%q has a time zone but no schedule after it; for example \"CRON_TZ=Europe/Paris 0 0 9 * * *\".", s))
+			return
+		}
+		if zone == "" || strings.EqualFold(zone, "local") {
+			resp.Diagnostics.AddAttributeError(req.Path, "Invalid schedule",
+				fmt.Sprintf("%q: name an IANA time zone such as UTC or Europe/Paris.", s))
+			return
+		}
+		if _, err := time.LoadLocation(zone); err != nil {
+			resp.Diagnostics.AddAttributeError(req.Path, "Invalid schedule",
+				fmt.Sprintf("%q: unknown time zone %q (an IANA name such as UTC or Europe/Paris).", s, zone))
+			return
+		}
+		s = strings.TrimSpace(rest)
+	}
 	if strings.HasPrefix(s, "@") {
 		return
 	}
@@ -337,7 +362,7 @@ func (r *ScheduledSearchResource) ModifyPlan(ctx context.Context, req resource.M
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_scheduled_search", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_scheduled_search", req, &resp.Diagnostics)
 }
 
 func (r *ScheduledSearchResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -486,7 +511,11 @@ func (r *ScheduledSearchResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 	if s == nil || s.Name == "" {
-		resp.State.RemoveResource(ctx)
+		if goneFromState(ctx, r.client, client.ManagedTypeScheduledSearch, state.ID.ValueString(), "scheduled search",
+			"logs-query-service answers the same for a scheduled search the token can't see (its folder's "+
+				"permissions).", &resp.Diagnostics) {
+			resp.State.RemoveResource(ctx)
+		}
 		return
 	}
 	state.applyScheduledSearch(s)

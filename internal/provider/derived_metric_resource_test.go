@@ -545,3 +545,40 @@ resource "kloudfuse_derived_metric" "test" {
 		},
 	})
 }
+
+// A failed pause at create is an error, and the metric, evaluated against a
+// plan that paused it, is deleted again; the next apply creates it. If the
+// delete fails too, the metric is saved tainted and the next apply replaces it.
+func TestDerivedMetric_CreatePauseFails(t *testing.T) {
+	for _, tc := range []struct {
+		fail   map[string]int
+		want   string
+		action plancheck.ResourceActionType
+	}{
+		{map[string]int{"pauseDerivedMetric": 1}, `(?s)Failed to pause the new derived metric.*deleted again`, plancheck.ResourceActionCreate},
+		{map[string]int{"pauseDerivedMetric": 1, "deleteDerivedMetric": 1}, `(?s)Failed to pause the new derived metric.*saved in\s+state as it is`, plancheck.ResourceActionDestroyBeforeCreate},
+	} {
+		ums := newFakeUMS(t)
+		cfg := derivedMetricConfig(ums.URL(), derivedMetricBody+"  enabled = false\n")
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{
+					PreConfig:   func() { ums.withConfig(func() { ums.failConfigOps = tc.fail }) },
+					Config:      cfg,
+					ExpectError: regexp.MustCompile(tc.want),
+				},
+				{
+					Config:           cfg,
+					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(derivedMetricAddr, tc.action)}},
+					Check: checkDerivedMetric(ums, "service:http_requests:rate5m", func(dm *client.DerivedMetric, _ map[string]any) error {
+						if dm.Enabled {
+							return fmt.Errorf("not paused")
+						}
+						return nil
+					}),
+				},
+			},
+		})
+	}
+}

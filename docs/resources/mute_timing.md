@@ -40,7 +40,7 @@ resource "kloudfuse_mute_timing" "weekends" {
 
 ### Optional
 
-- `interval` (Block List) A time interval; the mute timing applies when any interval matches. Within an interval, every field that is set must match. No intervals means it always applies. (see [below for nested schema](#nestedblock--interval))
+- `interval` (Block List) A time interval; the mute timing applies when any interval matches. Within an interval, every field that is set must match, and an interval with no fields set matches at all times. With no intervals the mute timing never applies. (see [below for nested schema](#nestedblock--interval))
 
 ### Read-Only
 
@@ -54,7 +54,7 @@ Optional:
 
 - `days_of_month` (List of String) Days of the month or ranges, e.g. `1`, `1:5`, `-1` for the last day.
 - `location` (String) IANA time zone for the times, e.g. `America/Los_Angeles`. UTC if not set.
-- `months` (List of String) Months or ranges, by name or number, e.g. `january`, `1:3`.
+- `months` (List of String) Months or ranges, by name or number, e.g. `january`, `1:3`. Grafana stores months as numbers and lowercases weekday names; either spelling here compares equal.
 - `times` (Block List) Time-of-day ranges, `HH:MM` (end exclusive, `24:00` allowed). (see [below for nested schema](#nestedblock--interval--times))
 - `weekdays` (List of String) Days of the week or ranges, e.g. `monday`, `monday:friday`. Weeks start on Sunday, so a weekend is `["saturday", "sunday"]`, not `saturday:sunday`.
 - `years` (List of String) Years or ranges, e.g. `2026`, `2026:2027`.

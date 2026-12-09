@@ -45,7 +45,7 @@ resource "kloudfuse_saved_query" "errors_by_service" {
 ### Optional
 
 - `analytics_limit` (Number) On an analytics view, how many series to show (the explorer's top N). Unset, the explorer's default applies.
-- `folder` (String) Uid of the folder the saved query is filed in, for example `kloudfuse_folder.sre.uid`. Unset, it is outside any folder, visible to everyone.
+- `folder` (String) Uid of the folder the saved query is filed in, for example `kloudfuse_folder.sre.uid`. Unset, it is outside any folder, visible to everyone. Needs folder mapping and RBAC: where either is off, Kloudfuse ignores the folder, and the provider refuses it.
 - `mode` (String) Which editor the query opens in: `editor` (code, the default) or `builder`. The builder opens a query it can show, and the code editor otherwise.
 - `view` (String) The view the query opens on: `logs` (the log list, the default), `fingerprints`, or an analytics view: `table`, `timeseries`, `toplist`, `piechart` or `stat`. Analytics views run the query as an aggregation and open in the code editor.
 

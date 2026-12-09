@@ -226,6 +226,17 @@ func holdsDetectionStage(text string) bool {
 	return false
 }
 
+// stageSurvives reports whether a stage appended to text (" | stage", as the
+// detection builders append it) is still read as a stage: not when text ends
+// inside a line comment (# or //), an unclosed /* comment or an unclosed
+// quote, which would swallow it.
+func stageSurvives(text string) bool {
+	toks := lexFuseQL(text + " | x")
+	n := len(toks)
+	return n >= 2 && toks[n-1].kind == fuseIdent && toks[n-1].text == "x" && toks[n-1].start == len(text)+3 &&
+		toks[n-2].kind == fusePipe && toks[n-2].start == len(text)+1
+}
+
 // hasLegacyEscape reports a backslash outside quoted text: the escaped form
 // older Kloudfuse UIs stored (a=\"x\"), which firebird rewrites before
 // sending and the provider doesn't.
