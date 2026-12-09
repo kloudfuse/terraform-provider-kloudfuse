@@ -158,6 +158,9 @@ func IsNotFound(err error) bool { return hasStatus(err, http.StatusNotFound) }
 // IsConflict reports whether err is a 409 from the API.
 func IsConflict(err error) bool { return hasStatus(err, http.StatusConflict) }
 
+// IsBadRequest reports whether err is a 400 from the API.
+func IsBadRequest(err error) bool { return hasStatus(err, http.StatusBadRequest) }
+
 // IsManagedConflict reports whether err is user-mgmt-service's "Managed by
 // Terraform" refusal (409 with error managed_by_terraform), as opposed to any
 // other conflict.

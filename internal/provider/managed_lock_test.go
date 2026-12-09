@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -311,4 +312,17 @@ resource "kloudfuse_team" "t" {
 			{Config: cfg("platform"), Check: expectMarked(ums, client.ManagedTypeGroup, "platform")},
 		},
 	})
+}
+
+// user-mgmt-service answers 400 for a marker type it doesn't know: the
+// install predates locking that kind of object, which the error says.
+func TestMarkerErrorDetail_UnknownTypeNeedsUpgrade(t *testing.T) {
+	err := &client.APIError{Method: "GET", Path: "/rbac/managed-objects/query_priority/group:x", StatusCode: 400, Body: "unknown entity type"}
+	if got := markerErrorDetail(client.ManagedTypeQueryPriority, err); !strings.Contains(got, "upgrade Kloudfuse") {
+		t.Errorf("400 detail = %q, want an upgrade hint", got)
+	}
+	err.StatusCode = 500
+	if got := markerErrorDetail(client.ManagedTypeQueryPriority, err); strings.Contains(got, "upgrade") {
+		t.Errorf("500 detail = %q, want no upgrade hint", got)
+	}
 }

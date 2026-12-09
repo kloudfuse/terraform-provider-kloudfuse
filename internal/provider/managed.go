@@ -69,14 +69,24 @@ func lockAfterCreate(ctx context.Context, c *client.Client, entityType, name str
 
 func lockFailureDetail(entityType, name string, err error) string {
 	return fmt.Sprintf("The %s %q was saved, but the \"Managed by Terraform\" lock couldn't be set, so it can "+
-		"still be changed in the UI. The next apply retries. Error: %s", entityType, name, err)
+		"still be changed in the UI. The next apply retries. Error: %s", entityType, name, markerErrorDetail(entityType, err))
+}
+
+// markerErrorDetail describes a managed-objects error. user-mgmt-service
+// answers 400 for a marker type it doesn't know, which means the install
+// predates locking that kind of object.
+func markerErrorDetail(entityType string, err error) string {
+	if client.IsBadRequest(err) {
+		return fmt.Sprintf("%s (this Kloudfuse release can't lock %s objects; upgrade Kloudfuse to use this resource)", err, entityType)
+	}
+	return err.Error()
 }
 
 // readLocked reads whether the object carries the lock.
 func readLocked(ctx context.Context, c *client.Client, entityType, name string, diags *diag.Diagnostics) types.Bool {
 	locked, err := c.IsManagedObject(ctx, entityType, name)
 	if err != nil {
-		diags.AddError("Failed to read the Managed by Terraform lock", err.Error())
+		diags.AddError("Failed to read the Managed by Terraform lock", markerErrorDetail(entityType, err))
 		return types.BoolNull()
 	}
 	return types.BoolValue(locked)
