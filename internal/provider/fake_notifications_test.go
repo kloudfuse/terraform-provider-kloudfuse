@@ -20,7 +20,9 @@ import (
 //     label matchers;
 //   - a receiver a route still names, or a mute timing a route uses, can't
 //     be deleted;
-//   - a policy tree naming an unknown receiver or mute timing is refused.
+//   - a policy tree naming an unknown receiver or mute timing is refused;
+//   - mute timing ranges are stored in Alertmanager's text form, not as sent
+//     (see amCanonical).
 type fakeNotifications struct {
 	integrations []*client.ContactPointIntegration
 	tree         client.PolicyTree
@@ -415,7 +417,7 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		mt.Version = "v1"
-		n.muteTimings[mt.Name] = mt
+		n.muteTimings[mt.Name] = amCanonical(mt)
 		writeJSON(w, http.StatusCreated, mt)
 	case len(seg) == 1 && r.Method == http.MethodGet:
 		mt, ok := n.muteTimings[seg[0]]
@@ -435,7 +437,7 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		mt.Name, mt.Version = seg[0], "v2"
-		n.muteTimings[seg[0]] = mt
+		n.muteTimings[seg[0]] = amCanonical(mt)
 		writeJSON(w, http.StatusAccepted, mt)
 	case len(seg) == 1 && r.Method == http.MethodDelete:
 		if _, ok := n.muteTimings[seg[0]]; !ok {
@@ -458,6 +460,56 @@ func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Requ
 	default:
 		http.Error(w, "unexpected", http.StatusNotFound)
 	}
+}
+
+// amCanonical stores a mute timing as Grafana does: it parses each range
+// with Alertmanager's timeinterval package and keeps the parsed value, so a
+// read returns that package's marshalled text. Weekdays are lowercased names
+// (WeekdayRange.MarshalText); months, days and years go through
+// InclusiveRange.MarshalText, which writes numbers ("january:march" -> "1:3");
+// a range whose ends are equal is written once.
+func amCanonical(mt client.MuteTiming) client.MuteTiming {
+	months := []string{"", "january", "february", "march", "april", "may", "june", "july", "august",
+		"september", "october", "november", "december"}
+	conv := func(in []string, member func(string) string) []string {
+		var out []string
+		for _, r := range in {
+			ends := strings.Split(strings.ToLower(r), ":")
+			for i := range ends {
+				ends[i] = member(ends[i])
+			}
+			if len(ends) == 2 && ends[0] == ends[1] {
+				ends = ends[:1]
+			}
+			out = append(out, strings.Join(ends, ":"))
+		}
+		return out
+	}
+	number := func(s string) string {
+		var n int
+		if _, err := fmt.Sscanf(s, "%d", &n); err != nil {
+			return s
+		}
+		return fmt.Sprint(n)
+	}
+	month := func(s string) string {
+		for i, m := range months {
+			if i > 0 && m == s {
+				return fmt.Sprint(i)
+			}
+		}
+		return number(s)
+	}
+	out := mt
+	out.TimeIntervals = nil
+	for _, ti := range mt.TimeIntervals {
+		ti.Weekdays = conv(ti.Weekdays, func(s string) string { return s })
+		ti.Months = conv(ti.Months, month)
+		ti.DaysOfMonth = conv(ti.DaysOfMonth, number)
+		ti.Years = conv(ti.Years, number)
+		out.TimeIntervals = append(out.TimeIntervals, ti)
+	}
+	return out
 }
 
 // templateUID derives a uid from the title, as Grafana does (its exact

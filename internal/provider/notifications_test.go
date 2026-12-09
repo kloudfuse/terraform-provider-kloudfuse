@@ -677,6 +677,42 @@ resource "kloudfuse_mute_timing" "test" {
 	})
 }
 
+// Grafana returns ranges in Alertmanager's text form ("Monday:Monday" ->
+// "monday", "january:march" -> "1:3", "01" -> "1"); written the other way in
+// the configuration, they must not show as drift.
+func TestMuteTiming_CanonicalFormsNoDrift(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_mute_timing" "test" {
+  name = "quarter"
+  interval {
+    weekdays      = ["Monday:Monday", "tuesday:friday"]
+    months        = ["january:march", "December", "6:6"]
+    days_of_month = ["01:05", "-1"]
+    years         = ["2026:2026"]
+  }
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: func(*terraform.State) error {
+					var mt client.MuteTiming
+					ums.withNotif(func(n *fakeNotifications) { mt = n.muteTimings["quarter"] })
+					ti := mt.TimeIntervals[0]
+					if strings.Join(ti.Months, ",") != "1:3,12,6" || strings.Join(ti.Weekdays, ",") != "monday,tuesday:friday" {
+						return fmt.Errorf("fake didn't store the canonical form: %+v", ti)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true}, // a refresh finds no drift
+		},
+	})
+}
+
 func TestMuteTiming_WeekdayValidation(t *testing.T) {
 	ums := newFakeUMS(t)
 	for _, c := range []struct{ days, want string }{
