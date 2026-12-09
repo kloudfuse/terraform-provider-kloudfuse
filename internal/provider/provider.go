@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -49,8 +51,10 @@ func (p *KloudfuseProvider) Schema(ctx context.Context, req provider.SchemaReque
 			"Requires a Kloudfuse release with Terraform provider support. At the start of every run the provider " +
 			"reads the install's capabilities and checks that it enforces the \"Managed by Terraform\" edit lock, " +
 			"and stops with an error on releases without them. Each resource is also checked against the install's " +
-			"capabilities before it's planned (for example, types that need a disabled stream are refused), while " +
-			"destroying stays possible. The token needs the `Admin` role to make changes.",
+			"capabilities before it's planned (for example, types that need a disabled stream are refused); destroying " +
+			"a resource whose type became unavailable stays possible. The release check runs for every command, " +
+			"including `terraform destroy` and reading `kloudfuse_capabilities`, so those also need a reachable " +
+			"install with Terraform support. The token needs the `Admin` role to make changes.",
 		Attributes: map[string]schema.Attribute{
 			"url": schema.StringAttribute{
 				MarkdownDescription: "Base URL of the Kloudfuse install, for example `https://kfuse.example.com`. " +
@@ -58,7 +62,7 @@ func (p *KloudfuseProvider) Schema(ctx context.Context, req provider.SchemaReque
 				Optional: true,
 			},
 			"token": schema.StringAttribute{
-				MarkdownDescription: "API token, sent as a bearer token. " +
+				MarkdownDescription: "API token, sent as a bearer token. Leading and trailing whitespace is removed. " +
 					"Can also be set with the `" + envToken + "` environment variable.",
 				Optional:  true,
 				Sensitive: true,
@@ -111,7 +115,10 @@ func (p *KloudfuseProvider) Configure(ctx context.Context, req provider.Configur
 		resp.Diagnostics.AddAttributeError(path.Root("url"), "Missing Kloudfuse URL",
 			"Set url in the provider block or the "+envURL+" environment variable.")
 	}
-	if token == "" {
+	token, tokenErr := normalizeToken(token)
+	if tokenErr != "" {
+		resp.Diagnostics.AddAttributeError(path.Root("token"), "Invalid Kloudfuse token", tokenErr)
+	} else if token == "" {
 		resp.Diagnostics.AddAttributeError(path.Root("token"), "Missing Kloudfuse token",
 			"Set token in the provider block or the "+envToken+" environment variable.")
 	}
@@ -137,6 +144,21 @@ func (p *KloudfuseProvider) Configure(ctx context.Context, req provider.Configur
 
 	resp.DataSourceData = c
 	resp.ResourceData = c
+}
+
+// normalizeToken trims surrounding whitespace, so token = file("token.txt")
+// with a trailing newline works, and rejects whitespace or control characters
+// inside the token, which would make every request fail with an invalid
+// header error. It returns a non-empty message when the token is invalid.
+func normalizeToken(token string) (string, string) {
+	token = strings.TrimSpace(token)
+	for _, r := range token {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", "The token contains whitespace or control characters. " +
+				"Check that it was copied whole and, when read from a file, that the file holds only the token."
+		}
+	}
+	return token, ""
 }
 
 func stringOrEnv(v types.String, env string) string {

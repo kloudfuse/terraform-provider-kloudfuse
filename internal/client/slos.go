@@ -145,7 +145,10 @@ func (c *Client) sloGraphQL(ctx context.Context, mutation bool, query, field str
 	var resp struct {
 		Data   map[string]json.RawMessage `json:"data"`
 		Errors []struct {
-			Message string `json:"message"`
+			Message    string `json:"message"`
+			Extensions struct {
+				ErrorType string `json:"errorType"`
+			} `json:"extensions"`
 		} `json:"errors"`
 	}
 	body := map[string]string{"query": query}
@@ -159,7 +162,7 @@ func (c *Client) sloGraphQL(ctx context.Context, mutation bool, query, field str
 		return err
 	}
 	if len(resp.Errors) > 0 {
-		return &SLOError{Message: resp.Errors[0].Message}
+		return &SLOError{Message: resp.Errors[0].Message, Type: resp.Errors[0].Extensions.ErrorType}
 	}
 	raw, ok := resp.Data[field]
 	if !ok || out == nil {
@@ -168,8 +171,13 @@ func (c *Client) sloGraphQL(ctx context.Context, mutation bool, query, field str
 	return json.Unmarshal(raw, out)
 }
 
-// SLOError is a GraphQL error from trace-query-service.
-type SLOError struct{ Message string }
+// SLOError is a GraphQL error from trace-query-service: its message, and
+// its extensions.errorType (kferr's GraphQLPresenter: NOT_FOUND, FORBIDDEN,
+// BAD_REQUEST, INTERNAL, ...).
+type SLOError struct {
+	Message string
+	Type    string
+}
 
 func (e *SLOError) Error() string { return e.Message }
 
@@ -181,13 +189,14 @@ func IsSLOManagedByTerraform(err error) bool {
 }
 
 // GetSLO reads an SLO. A missing one is (nil, nil): trace-query-service
-// answers null for an unknown id.
+// answers NOT_FOUND for an unknown id. With SLOs disabled it answers an empty
+// SLO (no id), which is returned as is for the caller to refuse.
 func (c *Client) GetSLO(ctx context.Context, id string) (*SLO, error) {
 	var slo *SLO
 	q := fmt.Sprintf("{ getSLO(sloId: %s) { %s } }", gqlString(id), sloFields)
 	if err := c.sloGraphQL(ctx, false, q, "getSLO", &slo); err != nil {
 		var e *SLOError
-		if errors.As(err, &e) && isSLONotFound(e.Message) {
+		if errors.As(err, &e) && e.isNotFound() {
 			return nil, nil
 		}
 		return nil, err
@@ -195,11 +204,11 @@ func (c *Client) GetSLO(ctx context.Context, id string) (*SLO, error) {
 	return slo, nil
 }
 
-// isSLONotFound matches trace-query-service's errors for an unknown SLO id.
-func isSLONotFound(msg string) bool {
-	m := strings.ToLower(msg)
-	return strings.Contains(m, "not found") || strings.Contains(m, "no rows")
-}
+// isNotFound reports trace-query-service's answer for an unknown SLO id:
+// errorType NOT_FOUND (getSLO, editSLO and deleteSLO map go-pg's ErrNoRows to
+// it). The message isn't matched: any other failure, whatever its wording,
+// must not read as a deleted SLO.
+func (e *SLOError) isNotFound() bool { return e.Type == "NOT_FOUND" }
 
 // CreateSLO creates an SLO and returns it.
 func (c *Client) CreateSLO(ctx context.Context, in SLOInput) (*SLO, error) {
@@ -229,7 +238,7 @@ func (c *Client) DeleteSLO(ctx context.Context, id string) error {
 	q := fmt.Sprintf("mutation { deleteSLO(sloId: %s) }", gqlString(id))
 	err := c.sloGraphQL(ctx, true, q, "deleteSLO", nil)
 	var e *SLOError
-	if errors.As(err, &e) && isSLONotFound(e.Message) {
+	if errors.As(err, &e) && e.isNotFound() {
 		return nil
 	}
 	return err

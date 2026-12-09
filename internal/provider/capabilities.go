@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -50,6 +51,29 @@ func checkInstall(ctx context.Context, c *client.Client, diags *diag.Diagnostics
 		diags.AddError("Kloudfuse release doesn't support Terraform",
 			"user-mgmt-service has no managed-objects endpoint, so objects managed by Terraform wouldn't be protected "+
 				"from edits in the UI. Upgrade Kloudfuse to a release with Terraform provider support.")
+	}
+}
+
+// requirePlanAvailable is requireAvailable for a resource's ModifyPlan
+// (callers return early on destroy plans, which are always allowed). When
+// the plan is a no-op for a resource already in state, an unavailable type
+// is reported as a warning instead: nothing would be sent to the install, and
+// failing would block every plan in the workspace. Creating or changing the
+// resource still fails.
+func requirePlanAvailable(ctx context.Context, c *client.Client, typ string, req resource.ModifyPlanRequest, diags *diag.Diagnostics) {
+	if req.State.Raw.IsNull() || !req.Plan.Raw.Equal(req.State.Raw) {
+		requireAvailable(ctx, c, typ, kindResource, diags)
+		return
+	}
+	var local diag.Diagnostics
+	requireAvailable(ctx, c, typ, kindResource, &local)
+	for _, d := range local {
+		if d.Severity() == diag.SeverityError {
+			diags.AddWarning(d.Summary(), d.Detail()+
+				" The plan doesn't change this resource, so it isn't refused; creating or changing it will be.")
+			continue
+		}
+		diags.Append(d)
 	}
 }
 
