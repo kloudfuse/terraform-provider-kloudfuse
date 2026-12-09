@@ -56,14 +56,18 @@ type fakeUMS struct {
 	capsRequestCount int
 
 	// Grafana (through the UMS proxy).
-	folders                  map[string]*client.Folder
-	folderKFObjects          map[string]bool // folder uid -> holds Kloudfuse objects (delete refused)
-	folderPerms              map[string][]client.FolderPermissionItem
-	dashboards               map[string]*fakeDashboard
-	grafanaIDs               int64
-	loseFolderCreateResponse bool     // create the folder, then answer 502
-	failFolderCreate502      bool     // answer 502 without creating
-	detached                 []string // managed-objects detach calls, "type/name"
+	folders                   map[string]*client.Folder
+	folderKFObjects           map[string]bool // folder uid -> holds Kloudfuse objects (delete refused)
+	folderPerms               map[string][]client.FolderPermissionItem
+	dashboards                map[string]*fakeDashboard
+	grafanaIDs                int64
+	loseFolderCreateResponse  bool // create the folder, then answer 502
+	failFolderCreate502       bool // answer 502 without creating
+	loseDashboardSaveResponse bool // save the dashboard, then answer 502
+	// rewriteDashboardOnSave, if set, changes a dashboard model as it's
+	// stored, like a server-side migration (e.g. of schemaVersion).
+	rewriteDashboardOnSave func(model map[string]any)
+	detached               []string // managed-objects detach calls, "type/name"
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
@@ -1394,7 +1398,11 @@ func (f *fakeUMS) serveDashboards(w http.ResponseWriter, r *http.Request, seg []
 			FolderUID string         `json:"folderUid"`
 			Overwrite bool           `json:"overwrite"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Dashboard == nil {
+		// Grafana keeps numbers as written (simplejson decodes with
+		// UseNumber): 10.0 comes back as 10.0, large integers exactly.
+		dec := json.NewDecoder(r.Body)
+		dec.UseNumber()
+		if err := dec.Decode(&body); err != nil || body.Dashboard == nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
@@ -1443,7 +1451,15 @@ func (f *fakeUMS) serveDashboards(w http.ResponseWriter, r *http.Request, seg []
 		}
 		f.grafanaIDs++
 		model["uid"], model["id"], model["version"] = uid, f.grafanaIDs, version
+		if f.rewriteDashboardOnSave != nil {
+			f.rewriteDashboardOnSave(model)
+		}
 		f.dashboards[uid] = &fakeDashboard{model: model, folderUID: body.FolderUID, version: version}
+		if f.loseDashboardSaveResponse {
+			f.loseDashboardSaveResponse = false
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(client.DashboardSaveResult{UID: uid, ID: f.grafanaIDs, URL: "/grafana/d/" + uid, Version: version})
 	case len(seg) == 2 && seg[0] == "uid":
 		d, ok := f.dashboards[seg[1]]
@@ -1485,6 +1501,12 @@ func (f *fakeUMS) dashboard(uid string) map[string]any {
 		return d.model
 	}
 	return nil
+}
+
+func (f *fakeUMS) dashboardCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.dashboards)
 }
 
 func (f *fakeUMS) dashboardFolder(uid string) string {

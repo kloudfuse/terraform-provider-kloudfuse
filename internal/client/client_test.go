@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -293,5 +294,49 @@ func TestGetCapabilitiesRetriesTransientErrors(t *testing.T) {
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("calls = %d, want 3", calls.Load())
+	}
+}
+
+// Grafana returns numbers as written; GetDashboard keeps them exact, and
+// NormalizeDashboardJSON compares them by value.
+func TestGetDashboardKeepsNumbersAndComparesByValue(t *testing.T) {
+	const stored = `{"uid":"n","a":10.0,"b":0.50,"c":1e3,"d":9007199254740993,"version":3}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"dashboard":` + stored + `,"meta":{"folderUid":"f","url":"/d/n"}}`))
+	}))
+	defer srv.Close()
+	d, err := newTestClient(t, srv, 0).GetDashboard(context.Background(), "n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Meta.FolderUID != "f" || d.Dashboard["d"] != json.Number("9007199254740993") || d.Dashboard["a"] != json.Number("10.0") {
+		t.Fatalf("decoded %#v", d)
+	}
+	got, err := NormalizeDashboardJSON(d.Dashboard, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same dashboard as the configuration spells it.
+	var mine map[string]any
+	dec := json.NewDecoder(strings.NewReader(`{"d":9007199254740993,"c":1000,"b":0.5,"a":10,"uid":"n"}`))
+	dec.UseNumber()
+	if err := dec.Decode(&mine); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := NormalizeDashboardJSON(mine, true)
+	if got != want {
+		t.Errorf("normalized server copy %s != configuration %s", got, want)
+	}
+}
+
+func TestCanonicalNumber(t *testing.T) {
+	for in, want := range map[string]string{
+		"0": "0", "-0": "0", "0.000": "0", "10": "1e1", "10.0": "1e1", "1e1": "1e1", "0.50": "5e-1",
+		"1e3": "1e3", "1000": "1e3", "1.5E+2": "15e1", "-2.50e-3": "-25e-4", "9007199254740993": "9007199254740993",
+		"123": "123", "0.1": "1e-1",
+	} {
+		if got := canonicalNumber(in); string(got) != want {
+			t.Errorf("canonicalNumber(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

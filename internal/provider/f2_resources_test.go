@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -456,14 +457,14 @@ func TestDashboardResource_OutsideEditIsDrift(t *testing.T) {
 	})
 }
 
-// Without a uid in the JSON, Grafana generates one; that isn't a diff.
+// Without a uid in the JSON, the provider generates one; that isn't a diff.
 func TestDashboardResource_GeneratedUID(t *testing.T) {
 	ums := newFakeUMS(t)
 	cfg := dashCfg(ums.URL(), `jsonencode({ title = "No uid", panels = [] })`)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
-			{Config: cfg, Check: resource.TestMatchResourceAttr(dashAddr, "uid", regexp.MustCompile(`^dash\d+$`))},
+			{Config: cfg, Check: resource.TestMatchResourceAttr(dashAddr, "uid", regexp.MustCompile(`^[a-z0-9]{14}$`))},
 			{Config: cfg, PlanOnly: true},
 		},
 	})
@@ -477,7 +478,7 @@ func TestDashboardResource_EmptyUIDIsGenerated(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
-			{Config: cfg, Check: resource.TestMatchResourceAttr(dashAddr, "uid", regexp.MustCompile(`^dash\d+$`))},
+			{Config: cfg, Check: resource.TestMatchResourceAttr(dashAddr, "uid", regexp.MustCompile(`^[a-z0-9]{14}$`))},
 			{Config: cfg, PlanOnly: true},
 		},
 	})
@@ -519,6 +520,116 @@ func TestDashboardJSONEquivalent_LargeIntegers(t *testing.T) {
 	if err != nil || !strings.Contains(out, "9007199254740993") {
 		t.Errorf("large integer not preserved: %s (%v)", out, err)
 	}
+}
+
+// Numbers spelled in a non-canonical way (10.0, 0.50, 1e3) or beyond
+// float64's exact range come back from Grafana as written; they compare by
+// value, so apply is consistent and the next plan is empty.
+func TestDashboardResource_NumberSpellingRoundTrip(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := dashCfg(ums.URL(), `<<-EOT
+    {"uid":"nums","title":"Numbers","schemaVersion":39,
+     "panels":[{"id":9007199254740993,"type":"timeseries",
+       "fieldConfig":{"defaults":{"min":10.0,"max":1e3,"thresholds":{"steps":[{"value":0.50}]}}}}]}
+  EOT`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: func(*terraform.State) error {
+					b, err := json.Marshal(ums.dashboard("nums"))
+					if err != nil {
+						return err
+					}
+					for _, lit := range []string{"9007199254740993", "10.0", "1e3", "0.50"} {
+						if !strings.Contains(string(b), lit) {
+							return fmt.Errorf("stored dashboard lost %s: %s", lit, b)
+						}
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+			// An outside change to one of those numbers is still drift.
+			{
+				PreConfig:          func() { ums.editDashboard("nums", "schemaVersion", json.Number("39.5")) },
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+func TestDashboardJSONEquivalent_NumberSpelling(t *testing.T) {
+	a := `{"uid":"x","a":10.0,"b":0.50,"c":1e3,"d":9007199254740993,"e":-0.0,"f":[1.5E+2]}`
+	b := `{"uid":"x","a":10,"b":0.5,"c":1000,"d":9007199254740993,"e":0,"f":[150]}`
+	if !dashboardJSONEquivalent(a, b) {
+		t.Error("same numbers spelled differently compared different")
+	}
+	if dashboardJSONEquivalent(a, `{"uid":"x","a":10.01,"b":0.5,"c":1000,"d":9007199254740993,"e":0,"f":[150]}`) {
+		t.Error("different numbers compared equal")
+	}
+}
+
+// Grafana changes the dashboard on save (here: migrates schemaVersion). The
+// apply is consistent, the next plan is empty, and a later edit in the UI
+// is still drift.
+func TestDashboardResource_ServerRewriteOnSaveIsNotDrift(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) {
+		f.rewriteDashboardOnSave = func(m map[string]any) { m["schemaVersion"] = 41 }
+	})
+	cfg := dashCfg(ums.URL(), `jsonencode({ uid = "old", title = "Old export", schemaVersion = 16, panels = [] })`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{Config: cfg, PlanOnly: true},
+			{
+				PreConfig:          func() { ums.editDashboard("old", "title", "Changed in the UI") },
+				Config:             cfg,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg,
+				Check: func(*terraform.State) error {
+					if d := ums.dashboard("old"); d["title"] != "Old export" {
+						return fmt.Errorf("title not restored: %v", d["title"])
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// Grafana saves the dashboard but the response is lost: the provider picked
+// the uid, so it adopts the dashboard instead of leaving an untracked copy
+// (and creating a second one on the next apply).
+func TestDashboardResource_LostCreateResponseAdopted(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) { f.loseDashboardSaveResponse = true })
+	cfg := dashCfg(ums.URL(), `jsonencode({ title = "No uid", panels = [] })`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: func(s *terraform.State) error {
+					uid := s.RootModule().Resources[dashAddr].Primary.Attributes["uid"]
+					if ums.dashboard(uid) == nil || ums.dashboardCount() != 1 {
+						return fmt.Errorf("dashboard %q not adopted (%d stored)", uid, ums.dashboardCount())
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
 }
 
 // Changing the uid inside the JSON creates a new dashboard.
@@ -882,7 +993,10 @@ resource "kloudfuse_folder_permission" "test" {
 }
 
 // TestAccDashboards creates a folder, a dashboard in it with a FuseQL panel,
-// and folder permissions on a real install; updates and imports them.
+// and folder permissions on a real install; updates and imports them. The
+// dashboard is an old export (schemaVersion 16), so
+// any rewrite Grafana makes on save shows up here: the framework's empty-plan
+// check after each apply fails if it's reported as drift.
 func TestAccDashboards(t *testing.T) {
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	cfg := func(title string) string {
@@ -900,6 +1014,7 @@ resource "kloudfuse_dashboard" "d" {
   config_json = jsonencode({
     uid    = "tfacc` + suffix[len(suffix)-8:] + `"
     title  = "` + title + `"
+    schemaVersion = 16
     panels = [
       { id = 1, type = "timeseries", title = "Up", targets = [{ expr = "up", datasource = { type = "prometheus" } }] },
       { id = 2, type = "logs", title = "Errors", targets = [{ expr = "level=\"error\"", datasource = { type = "kfuseql" } }] },
@@ -955,7 +1070,9 @@ resource "kloudfuse_folder_permission" "p" {
 				ResourceName: "kloudfuse_dashboard.d", ImportState: true, ImportStateIdFunc: func(s *terraform.State) (string, error) {
 					return s.RootModule().Resources["kloudfuse_dashboard.d"].Primary.Attributes["uid"], nil
 				},
-				ImportStateVerify: true, ImportStateVerifyIgnore: []string{"overwrite", "message"},
+				// config_json is Grafana's copy after an import: it differs from the
+				// configured text if Grafana rewrote the dashboard on save.
+				ImportStateVerify: true, ImportStateVerifyIgnore: []string{"overwrite", "message", "config_json"},
 			},
 		},
 	})
