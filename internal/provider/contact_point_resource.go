@@ -119,7 +119,11 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 			"type (preferring the integration whose settings match), never by position: reordering the blocks " +
 			"updates the integrations in place, and changing a block's type replaces that integration (Grafana " +
 			"can't change an integration's type). Two integrations of the same type with the same non-secret settings can't be told apart " +
-			"that way; give their blocks a `uid` (or their secrets in `secure_settings`).",
+			"that way; give their blocks a `uid` (or their secrets in `secure_settings`).\n\n" +
+			"An import lists the integrations by type, then `uid` (Grafana's own order isn't stable). Write the " +
+			"blocks in that order and the first plan after the import is empty. In another order it shows the " +
+			"blocks reordered: the apply updates each integration in place (nothing is deleted or recreated, and " +
+			"secrets not in the configuration are kept) and records the configuration's order.",
 		Attributes: map[string]schema.Attribute{
 			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
