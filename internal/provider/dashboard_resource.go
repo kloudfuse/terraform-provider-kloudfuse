@@ -173,6 +173,8 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 	// Saved: record it before reading back.
 	plan.ID, plan.UID = types.StringValue(res.UID), types.StringValue(res.UID)
 	plan.URL, plan.Version = types.StringValue(res.URL), types.Int64Value(res.Version)
+	// Known, not unknown: if the read-back fails, this state is what Terraform keeps.
+	plan.Managed = types.BoolValue(false)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
