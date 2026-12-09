@@ -184,9 +184,8 @@ resource "kloudfuse_alert" "backoffs" {
 }
 
 # A traces alert: p99 duration of the checkout service's entry spans, per
-# endpoint, ignoring health checks. The service comes from the
-# kloudfuse_apm_service data source above (its hash pins one deployment
-# when several share a name: attribute = "service_hash").
+# endpoint, ignoring health checks. (To pin one deployment when several
+# services share a name, filter on attribute = "service_hash".)
 resource "kloudfuse_alert" "checkout_p99" {
   title  = "Slow checkout endpoints"
   folder = kloudfuse_folder.sre.uid
@@ -196,7 +195,7 @@ resource "kloudfuse_alert" "checkout_p99" {
     filter {
       attribute = "service_name"
       operator  = "="
-      values    = [data.kloudfuse_apm_service.checkout.name]
+      values    = ["checkout"]
     }
     filter {
       attribute = "span_name"
@@ -208,8 +207,10 @@ resource "kloudfuse_alert" "checkout_p99" {
     group_by  = ["span_name"]
   }
 
-  # Nanoseconds: 2 seconds.
+  # The p99 is per step-sized bucket (20s for a 10m window); min fires
+  # only when every bucket in the window is over 2 seconds (nanoseconds).
   condition {
+    reducer   = "min"
     operator  = "gt"
     threshold = 2000000000
   }
@@ -254,7 +255,9 @@ Refused at plan time for logs: a query holding a detection stage (`outlier`, `an
 - `outliers` (Block, Optional) Outlier detection (DBSCAN): alert when a series departs from its peers. The condition has no threshold. (see [below for nested schema](#nestedblock--outliers))
 - `runbook_url` (String) Link to the runbook.
 - `summary` (String) One-line summary shown first on the alert and in notifications.
-- `traces` (Block, Optional) The traces stream: an aggregate of the spans matching the filters (a count, or a duration statistic), per group, over the alert's window, as the traces query builder composes it. Threshold detection only. To watch one APM service, filter on `service_name` (or `service_hash`), e.g. with `kloudfuse_apm_service`'s `name`. (see [below for nested schema](#nestedblock--traces))
+- `traces` (Block, Optional) The traces stream: an aggregate of the spans matching the filters (a count, or a duration statistic), per group, as the traces query builder composes it. Threshold detection only. To watch one APM service, filter on `service_name` (or `service_hash`).
+
+The aggregate is per time bucket, not over the whole window: the rule runs as a range query over `window` at the step the alert editor picks for it (20s for a window up to 1h15m, longer for longer windows), and trace-query-service aggregates each step-sized bucket. `condition.reducer` then reduces the window's buckets to one value: for a count, use `sum` to alert on the number of spans in the window (the default, `last`, reads only the latest bucket); for a percentile, `max` or `min` says whether any bucket or every bucket crossed the threshold. (see [below for nested schema](#nestedblock--traces))
 - `uid` (String) The alert rule's uid. Generated if not set; changing it creates a new alert.
 - `warning` (Block, Optional) A warning tier: a second rule, `<title> [Warning]`, with a less severe threshold: lower than the alert's for `gt`, higher for `lt`. Threshold detection with operator `gt` or `lt` only. (see [below for nested schema](#nestedblock--warning))
 - `window` (String) How far back each evaluation looks (the editor's "Over the last"): `1m`, `5m`, `10m`, `15m`, `30m`, `1h`.
@@ -416,7 +419,7 @@ Optional:
 - `group_by` (List of String) Attributes to aggregate per value of, e.g. `["span_name"]`.
 - `limit` (Object) The top or bottom N groups: `{ direction = "top" | "bottom", count = 5 | 10 | 25 | 50 }`. Kept for the editors; the alert evaluates every group. (see [below for nested schema](#nestedatt--traces--limit))
 - `measure` (String) What the aggregate is of: `duration_ns` (the only numeric measure) for every aggregate but `count`; with `count`, an attribute makes it a distinct count of that attribute.
-- `roll_up` (String) The bucket width (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`); `auto` (default) sizes it from the window.
+- `roll_up` (String) The builder's bucket width (`auto`, `10s`, `30s`, `1m`, `5m`, `10m`, `15m`, `30m`, `1h`; `auto`, the default, sizes it from the window), kept for the editors. It doesn't change what the alert evaluates: at evaluation trace-query-service replaces it with the rule's step.
 - `span_filter` (String) Which spans count: `all_spans` (default), `root_span` or `service_entry_span`.
 
 <a id="nestedblock--traces--filter"></a>

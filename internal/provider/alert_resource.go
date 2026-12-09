@@ -499,9 +499,14 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 			},
 			"traces": schema.SingleNestedBlock{
 				MarkdownDescription: "The traces stream: an aggregate of the spans matching the filters (a count, or a duration " +
-					"statistic), per group, over the alert's window, as the traces query builder composes it. Threshold " +
-					"detection only. To watch one APM service, filter on `service_name` (or `service_hash`), e.g. with " +
-					"`kloudfuse_apm_service`'s `name`.",
+					"statistic), per group, as the traces query builder composes it. Threshold detection only. To watch " +
+					"one APM service, filter on `service_name` (or `service_hash`).\n\n" +
+					"The aggregate is per time bucket, not over the whole window: the rule runs as a range query over " +
+					"`window` at the step the alert editor picks for it (20s for a window up to 1h15m, longer for " +
+					"longer windows), and trace-query-service aggregates each step-sized bucket. `condition.reducer` " +
+					"then reduces the window's buckets to one value: for a count, use `sum` to alert on the number of " +
+					"spans in the window (the default, `last`, reads only the latest bucket); for a percentile, `max` " +
+					"or `min` says whether any bucket or every bucket crossed the threshold.",
 				Attributes: map[string]schema.Attribute{
 					"span_filter": schema.StringAttribute{
 						MarkdownDescription: "Which spans count: `all_spans` (default), `root_span` or `service_entry_span`.",
@@ -536,8 +541,9 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 						Optional:       true,
 					},
 					"roll_up": schema.StringAttribute{
-						MarkdownDescription: "The bucket width (`" + strings.Join(alerts.RollUps, "`, `") + "`); `auto` (default) sizes it " +
-							"from the window.",
+						MarkdownDescription: "The builder's bucket width (`" + strings.Join(alerts.RollUps, "`, `") + "`; `auto`, the " +
+							"default, sizes it from the window), kept for the editors. It doesn't change what the alert " +
+							"evaluates: at evaluation trace-query-service replaces it with the rule's step.",
 						Optional:   true,
 						Validators: []validator.String{oneOf(alerts.RollUps)},
 					},
