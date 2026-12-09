@@ -134,8 +134,12 @@ const maxPolicyAttempts = 4
 // it changed, then re-reads the tree and checks done. The tree has no
 // version, so a concurrent writer (a UI save of another contact point) can
 // overwrite this change; when done fails, the whole read-modify-write is
-// retried.
+// retried. Calls are serialized across the client, so the provider's own
+// parallel writes (one per contact point or mute timing) can't race each
+// other; the retry is for writers outside this provider.
 func (c *Client) UpdatePolicyTree(ctx context.Context, mutate func(PolicyTree) bool, done func(PolicyTree) bool) error {
+	c.policyMu.Lock()
+	defer c.policyMu.Unlock()
 	for attempt := 1; ; attempt++ {
 		t, err := c.GetPolicyTree(ctx)
 		if err != nil {

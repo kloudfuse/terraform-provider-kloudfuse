@@ -1,8 +1,14 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 )
 
 func tree(t *testing.T, s string) PolicyTree {
@@ -156,5 +162,61 @@ func TestRelabelRule(t *testing.T) {
 	r2 := AlertRule{"labels": map[string]any{"old": "true", "new": "sev1"}}
 	if !RelabelConflict(r2, "old", "new") {
 		t.Fatal("conflict not detected")
+	}
+}
+
+// Two of the provider's own policy updates running in parallel (Terraform
+// creates contact points concurrently) must not overwrite each other: each
+// get/mutate/put/verify runs alone, so neither route is lost and neither
+// update needs a retry.
+func TestUpdatePolicyTreeSerializesOwnWriters(t *testing.T) {
+	var mu sync.Mutex
+	current := []byte(`{"receiver":"default","routes":[]}`)
+	puts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			mu.Lock()
+			body := append([]byte{}, current...)
+			mu.Unlock()
+			time.Sleep(30 * time.Millisecond) // widen the window between read and write
+			_, _ = w.Write(body)
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			current = b
+			puts++
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv, 0)
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, name := range []string{"a", "b"} {
+		wg.Add(1)
+		go func(i int, name string) {
+			defer wg.Done()
+			errs[i] = c.UpdatePolicyTree(context.Background(),
+				func(t PolicyTree) bool { return UpsertContactPointRoute(t, name, nil) },
+				func(t PolicyTree) bool { _, ok := ContactPointRoute(t, name); return ok })
+		}(i, name)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	final := tree(t, string(current))
+	for _, name := range []string{"a", "b"} {
+		if _, ok := ContactPointRoute(final, name); !ok {
+			t.Fatalf("route %q lost: %s", name, current)
+		}
+	}
+	if puts != 2 {
+		t.Fatalf("puts = %d, want 2 (one per writer, no retry)", puts)
 	}
 }

@@ -71,6 +71,11 @@ type Client struct {
 
 	tmplMu   sync.Mutex
 	tmplPath string // discovered notification templates API path
+
+	// policyMu serializes UpdatePolicyTree: the tree has no version, so two
+	// of this provider's own read-modify-writes (Terraform creates contact
+	// points in parallel) would otherwise lose one another's change.
+	policyMu sync.Mutex
 }
 
 // New validates cfg and returns a Client.
