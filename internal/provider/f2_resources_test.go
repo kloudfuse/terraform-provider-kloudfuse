@@ -742,6 +742,97 @@ resource "kloudfuse_team" "sre" {
 	})
 }
 
+// A nested folder starts with no role grants (it inherits its parent's).
+// Destroying its permissions restores that, not the top-level Editor/Viewer
+// grants, which would open a child of a restricted folder to everyone.
+func TestFolderPermissionResource_NestedFolderDestroyInherits(t *testing.T) {
+	ums := newFakeUMS(t)
+	folders := providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "parent" {
+  uid   = "restricted"
+  title = "Restricted"
+}
+
+resource "kloudfuse_folder" "child" {
+  uid               = "child"
+  title             = "Child"
+  parent_folder_uid = kloudfuse_folder.parent.uid
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: folders,
+				Check: func(*terraform.State) error {
+					if got := ums.perms("child"); len(got) != 0 {
+						return fmt.Errorf("new nested folder has direct grants: %+v", got)
+					}
+					return nil
+				},
+			},
+			{
+				Config: folders + `
+resource "kloudfuse_folder_permission" "test" {
+  folder_uid  = kloudfuse_folder.child.uid
+  permissions = [{ role = "Editor", permission = "Admin" }]
+}
+`,
+				// Inherited grants (the parent's Editor/Viewer) aren't read back.
+				Check: resource.TestCheckResourceAttr(permAddr, "permissions.#", "1"),
+			},
+			{
+				Config: folders,
+				Check: func(*terraform.State) error {
+					if got := ums.perms("child"); len(got) != 0 {
+						return fmt.Errorf("destroy granted roles on a nested folder: %+v", got)
+					}
+					if got := ums.perms("restricted"); len(got) != 2 {
+						return fmt.Errorf("parent grants changed: %+v", got)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// A user named by login (a local user like "admin", whose email is
+// admin@localhost) reads back as written, so apply is consistent and the
+// next plan is empty.
+func TestFolderPermissionResource_UserByLogin(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("admin@localhost")
+	ums.addUser("alice@example.com")
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "f" {
+  uid   = "login-folder"
+  title = "Login"
+}
+
+resource "kloudfuse_folder_permission" "test" {
+  folder_uid  = kloudfuse_folder.f.uid
+  permissions = [
+    { user = "admin", permission = "Admin" },
+    { user = "alice@example.com", permission = "View" },
+  ]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckTypeSetElemNestedAttrs(permAddr, "permissions.*", map[string]string{"user": "admin", "permission": "Admin"}),
+					resource.TestCheckTypeSetElemNestedAttrs(permAddr, "permissions.*", map[string]string{"user": "alice@example.com", "permission": "View"}),
+				),
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
 func TestFolderPermissionResource_Validation(t *testing.T) {
 	cases := map[string]struct{ perms, want string }{
 		"two subjects": {`{ role = "Viewer", team = "sre", permission = "View" }`, `exactly\s+one\s+of`},

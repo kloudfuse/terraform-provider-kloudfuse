@@ -130,6 +130,7 @@ type FolderPermission struct {
 	TeamID     int64  `json:"teamId,omitempty"`
 	Team       string `json:"team,omitempty"`
 	UserID     int64  `json:"userId,omitempty"`
+	UserLogin  string `json:"userLogin,omitempty"`
 	UserEmail  string `json:"userEmail,omitempty"`
 	Permission int    `json:"permission"`
 	Inherited  bool   `json:"inherited,omitempty"`

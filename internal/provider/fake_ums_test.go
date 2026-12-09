@@ -584,6 +584,15 @@ func (f *fakeUMS) serveUsers(w http.ResponseWriter, r *http.Request, seg []strin
 		return
 	}
 	u, ok := f.userInfo[email]
+	if !ok && r.Method == http.MethodGet {
+		// UMS looks users up with Grafana's /api/users/lookup?loginOrEmail=,
+		// so a login finds the user too.
+		for _, cand := range f.userInfo {
+			if cand.Login == email {
+				u, ok = cand, true
+			}
+		}
+	}
 	switch r.Method {
 	case http.MethodGet:
 		if !ok {
@@ -1279,7 +1288,12 @@ func (f *fakeUMS) serveFolders(w http.ResponseWriter, r *http.Request, seg []str
 		fl := &client.Folder{UID: req.UID, ID: f.grafanaIDs, Title: req.Title, ParentUID: req.ParentUID,
 			URL: "/grafana/dashboards/f/" + req.UID, Version: 1}
 		f.folders[req.UID] = fl
-		f.folderPerms[req.UID] = append([]client.FolderPermissionItem(nil), defaultFolderPermissions...)
+		// Grafana grants Editor/Viewer on a new top-level folder; a nested
+		// folder gets no role grants and inherits its parent's.
+		f.folderPerms[req.UID] = []client.FolderPermissionItem{}
+		if req.ParentUID == "" {
+			f.folderPerms[req.UID] = append(f.folderPerms[req.UID], topLevelFolderPermissions...)
+		}
 		if f.loseFolderCreateResponse {
 			f.loseFolderCreateResponse = false
 			http.Error(w, "bad gateway", http.StatusBadGateway)
@@ -1335,20 +1349,26 @@ func (f *fakeUMS) serveFolders(w http.ResponseWriter, r *http.Request, seg []str
 		fl.ParentUID = raw["parentUid"]
 		_ = json.NewEncoder(w).Encode(fl)
 	case len(seg) == 2 && seg[1] == "permissions" && r.Method == http.MethodGet:
+		// The folder's own grants, then those inherited from its ancestors.
 		out := []client.FolderPermission{}
-		for _, it := range f.folderPerms[uid] {
-			p := client.FolderPermission{Role: it.Role, TeamID: it.TeamID, UserID: it.UserID, Permission: it.Permission}
-			for name, t := range f.teams {
-				if it.TeamID != 0 && t.id == it.TeamID {
-					p.Team = name
+		for cur, inherited := uid, false; cur != ""; cur, inherited = f.folders[cur].ParentUID, true {
+			for _, it := range f.folderPerms[cur] {
+				p := client.FolderPermission{Role: it.Role, TeamID: it.TeamID, UserID: it.UserID, Permission: it.Permission, Inherited: inherited}
+				for name, t := range f.teams {
+					if it.TeamID != 0 && t.id == it.TeamID {
+						p.Team = name
+					}
 				}
-			}
-			for _, u := range f.userInfo {
-				if it.UserID != 0 && u.LocalGrafanaID == it.UserID {
-					p.UserEmail = u.Email
+				for _, u := range f.userInfo {
+					if it.UserID != 0 && u.LocalGrafanaID == it.UserID {
+						p.UserEmail, p.UserLogin = u.Email, u.Login
+					}
 				}
+				out = append(out, p)
 			}
-			out = append(out, p)
+			if f.folders[cur] == nil {
+				break
+			}
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	case len(seg) == 2 && seg[1] == "permissions" && r.Method == http.MethodPost:
