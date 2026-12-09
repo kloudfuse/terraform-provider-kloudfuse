@@ -174,6 +174,8 @@ func TestServiceAccountResource_NameValidation(t *testing.T) {
 		"leading":  {" ci", `must not start or end with whitespace`},
 		"trailing": {"ci ", `must not start or end with whitespace`},
 		"nbsp":     {"\u00a0x", `must not start or end with whitespace`},
+		"dot":      {".", `value must be none of`},
+		"dot dot":  {"..", `value must be none of`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{
@@ -514,6 +516,9 @@ func TestServiceAccountTokenResource_ImportIDStrict(t *testing.T) {
 		"extra slash":   "ci/deploy/extra",
 		"leading space": " ci/deploy",
 		"empty token":   "ci/",
+		"dot token":     "ci/.",
+		"dot-dot token": "ci/..",
+		"dot-dot sa":    "../deploy",
 	} {
 		t.Run(name, func(t *testing.T) {
 			ums := newFakeUMS(t)

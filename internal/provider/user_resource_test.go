@@ -501,3 +501,29 @@ func TestUserResource_ImportDotSegment(t *testing.T) {
 		})
 	}
 }
+
+// Policies, teams and service accounts refuse "." and ".." as import IDs, as
+// users do: they would be path segments a proxy can normalize away.
+func TestRBACNameImportDotSegment(t *testing.T) {
+	ums := newFakeUMS(t)
+	for addr, body := range map[string]string{
+		"kloudfuse_policy.test":          `resource "kloudfuse_policy" "test" {` + "\n  name = \"p\"\n  streams = [\"logs\"]\n}\n",
+		"kloudfuse_team.test":            `resource "kloudfuse_team" "test" {` + "\n  name = \"t\"\n}\n",
+		"kloudfuse_service_account.test": `resource "kloudfuse_service_account" "test" {` + "\n  name = \"s\"\n}\n",
+	} {
+		for _, id := range []string{".", ".."} {
+			t.Run(addr+"/"+id, func(t *testing.T) {
+				resource.UnitTest(t, resource.TestCase{
+					ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+					Steps: []resource.TestStep{{
+						Config:        providerConfig(ums.URL()) + body,
+						ResourceName:  addr,
+						ImportState:   true,
+						ImportStateId: id,
+						ExpectError:   regexp.MustCompile(`Invalid import ID`),
+					}},
+				})
+			})
+		}
+	}
+}

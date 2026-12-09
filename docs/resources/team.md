@@ -43,7 +43,7 @@ resource "kloudfuse_team" "sre" {
 
 ### Required
 
-- `name` (String) Unique team name: letters, digits, spaces and `_ - ( ) . : @ & # ,`, at most 128 characters. Renaming updates the team in place and moves its policy assignments to the new name.
+- `name` (String) Unique team name: letters, digits, spaces and `_ - ( ) . : @ & # ,`, at most 128 characters, and not `.` or `..`. Renaming updates the team in place and moves its policy assignments to the new name.
 
 ### Optional
 

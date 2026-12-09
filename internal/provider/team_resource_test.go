@@ -315,6 +315,8 @@ func TestTeamResource_NameValidation(t *testing.T) {
 		"leading":   {" ops", `must not start or end with whitespace`},
 		"trailing":  {"ops ", `must not start or end with whitespace`},
 		"nbsp":      {"\u00a0x", `must not start or end with whitespace`},
+		"dot":       {".", `value must be none of`},
+		"dot dot":   {"..", `value must be none of`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := tc.name

@@ -31,11 +31,15 @@ var (
 )
 
 // nameNoSlashTrimmed: no "/" (UMS routes on the decoded path, bugzilla#1855)
-// and no surrounding whitespace (UMS matches names loosely, bugzilla#1831).
+// no surrounding whitespace (UMS matches names loosely, bugzilla#1831), and
+// not "." or "..", path segments a proxy can normalize away (a token named
+// ".." would be deleted with DELETE .../tokens/.., which could resolve to the
+// account itself).
 var nameNoSlashTrimmed = []validator.String{
 	stringvalidator.LengthBetween(1, 190),
 	stringvalidator.RegexMatches(regexp.MustCompile(`^[^/]+$`), `must not contain "/"`),
 	trimmedName{},
+	notDotSegment(),
 }
 
 // NewServiceAccountResource returns the kloudfuse_service_account resource.
@@ -76,7 +80,7 @@ func (r *ServiceAccountResource) Schema(ctx context.Context, req resource.Schema
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Unique service account name, without `/` or surrounding whitespace. Changing it " +
+				MarkdownDescription: "Unique service account name, without `/` or surrounding whitespace, and not `.` or `..`. Changing it " +
 					"**replaces** the account, which also replaces its tokens.",
 				Required:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
@@ -276,6 +280,10 @@ func (r *ServiceAccountResource) Delete(ctx context.Context, req resource.Delete
 }
 
 func (r *ServiceAccountResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if req.ID == "" || isDotSegment(req.ID) {
+		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("Expected a name other than \".\" or \"..\", got %q.", req.ID))
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }

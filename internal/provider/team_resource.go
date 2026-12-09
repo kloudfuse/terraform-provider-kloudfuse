@@ -99,7 +99,7 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Unique team name: letters, digits, spaces and `_ - ( ) . : @ & # ,`, at most 128 characters. " +
+				MarkdownDescription: "Unique team name: letters, digits, spaces and `_ - ( ) . : @ & # ,`, at most 128 characters, and not `.` or `..`. " +
 					"Renaming updates the team in place and moves its policy assignments to the new name.",
 				Required: true,
 				Validators: []validator.String{
@@ -109,6 +109,9 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 					// UMS trims names, so " ops" would be stored as "ops" (permanent
 					// drift) and "   " rejected only at apply.
 					trimmedName{},
+					// "." and ".." pass the character rule but are path
+					// segments a proxy can normalize away.
+					notDotSegment(),
 				},
 			},
 			"email": schema.StringAttribute{
@@ -543,6 +546,10 @@ func (r *TeamResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 }
 
 func (r *TeamResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if req.ID == "" || isDotSegment(req.ID) {
+		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("Expected a name other than \".\" or \"..\", got %q.", req.ID))
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }

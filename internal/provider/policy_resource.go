@@ -87,7 +87,7 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Unique policy name, without `/` or surrounding whitespace, and not `new`. Policies can't be renamed: changing it replaces the policy " +
+				MarkdownDescription: "Unique policy name, without `/` or surrounding whitespace, and not `new`, `.` or `..`. Policies can't be renamed: changing it replaces the policy " +
 					"and drops its assignments, which Terraform re-adds where they are managed.",
 				Required:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
@@ -101,6 +101,8 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 					// called "new" could never be opened there.
 					trimmedName{},
 					stringvalidator.NoneOf("new"),
+					// Path segments a proxy can normalize away.
+					notDotSegment(),
 				},
 			},
 			"type": schema.StringAttribute{
@@ -310,6 +312,10 @@ func (r *PolicyResource) Delete(ctx context.Context, req resource.DeleteRequest,
 }
 
 func (r *PolicyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if req.ID == "" || isDotSegment(req.ID) {
+		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("Expected a name other than \".\" or \"..\", got %q.", req.ID))
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }
