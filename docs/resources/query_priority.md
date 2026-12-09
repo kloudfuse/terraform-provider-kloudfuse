@@ -4,7 +4,6 @@ page_title: "kloudfuse_query_priority Resource - kloudfuse"
 subcategory: ""
 description: |-
   Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults).
-  
   Creating the resource fails if the entity already has rows (set in the UI, say); import them instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects them as an unknown user (unlike kloudfuse_user policies, which can be assigned in advance).
 ---
 
