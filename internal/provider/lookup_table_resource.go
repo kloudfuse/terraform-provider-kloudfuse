@@ -231,7 +231,7 @@ func (r *LookupTableResource) ModifyPlan(ctx context.Context, req resource.Modif
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_lookup_table", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_lookup_table", req, &resp.Diagnostics)
 	var file types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("file"), &file)...)
 	if resp.Diagnostics.HasError() {
