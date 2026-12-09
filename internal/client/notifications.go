@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"regexp"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 // Contact points, mute timings, the notification policy tree and alert rules
@@ -16,7 +19,11 @@ import (
 //
 // Writes send X-Disable-Provenance, as firebird does, so the objects stay
 // editable in the UI (the "Managed by Terraform" lock, not Grafana
-// provenance, is what protects Terraform's objects).
+// provenance, is what protects Terraform's objects). An object that already
+// has a provenance (provisioned through the API or from files, then
+// imported) is written without it: Grafana refuses to move a contact point
+// or mute timing from a provenance to none, so the write keeps the stored
+// provenance instead, as PutPolicyTree does for the tree.
 
 const (
 	headerDisableProvenance = "X-Disable-Provenance"
@@ -24,6 +31,16 @@ const (
 )
 
 var disableProvenance = map[string]string{headerDisableProvenance: "true"}
+
+// provenanceHeaders: X-Disable-Provenance unless the object already has a
+// provenance. Without the header Grafana writes provenance "api", which it
+// accepts over a stored "api" (a "file" object stays read-only to the API).
+func provenanceHeaders(stored string) map[string]string {
+	if stored == "" || stored == "none" {
+		return disableProvenance
+	}
+	return nil
+}
 
 // ContactPointIntegration is one integration (Grafana's "embedded contact
 // point"). A contact point is all the integrations that share a name.
@@ -33,6 +50,9 @@ type ContactPointIntegration struct {
 	Type                  string         `json:"type"`
 	Settings              map[string]any `json:"settings"`
 	DisableResolveMessage bool           `json:"disableResolveMessage"`
+	// Provenance is read only; on an update it picks the headers (see
+	// provenanceHeaders) and isn't sent.
+	Provenance string `json:"provenance,omitempty"`
 }
 
 // RedactedValue is what Grafana returns in place of a secret setting.
@@ -57,6 +77,7 @@ func (c *Client) ListContactPointIntegrations(ctx context.Context, name string) 
 // CreateContactPointIntegration creates an integration. ci.UID should be set
 // by the caller, so a create whose response is lost can be found again.
 func (c *Client) CreateContactPointIntegration(ctx context.Context, ci ContactPointIntegration) (*ContactPointIntegration, error) {
+	ci.Provenance = ""
 	var out ContactPointIntegration
 	if err := c.DoWithHeaders(ctx, "POST", provisioningBase+"/contact-points", disableProvenance, ci, &out); err != nil {
 		return nil, err
@@ -69,10 +90,12 @@ func (c *Client) CreateContactPointIntegration(ctx context.Context, ci ContactPo
 
 // UpdateContactPointIntegration replaces an integration. A changed name
 // renames the receiver; Grafana repoints routes at the new receiver name but
-// leaves their label matchers alone.
+// leaves their label matchers alone. ci.Provenance is the integration's
+// current provenance, as read.
 func (c *Client) UpdateContactPointIntegration(ctx context.Context, uid string, ci ContactPointIntegration) error {
-	ci.UID = uid
-	return c.DoWithHeaders(ctx, "PUT", provisioningBase+"/contact-points/"+url.PathEscape(uid), disableProvenance, ci, nil)
+	headers := provenanceHeaders(ci.Provenance)
+	ci.UID, ci.Provenance = uid, ""
+	return c.DoWithHeaders(ctx, "PUT", provisioningBase+"/contact-points/"+url.PathEscape(uid), headers, ci, nil)
 }
 
 // DeleteContactPointIntegration deletes an integration.
@@ -134,8 +157,12 @@ const maxPolicyAttempts = 4
 // it changed, then re-reads the tree and checks done. The tree has no
 // version, so a concurrent writer (a UI save of another contact point) can
 // overwrite this change; when done fails, the whole read-modify-write is
-// retried.
+// retried. Calls are serialized across the client, so the provider's own
+// parallel writes (one per contact point or mute timing) can't race each
+// other; the retry is for writers outside this provider.
 func (c *Client) UpdatePolicyTree(ctx context.Context, mutate func(PolicyTree) bool, done func(PolicyTree) bool) error {
+	c.policyMu.Lock()
+	defer c.policyMu.Unlock()
 	for attempt := 1; ; attempt++ {
 		t, err := c.GetPolicyTree(ctx)
 		if err != nil {
@@ -187,6 +214,18 @@ func rootRoutes(t PolicyTree) []any {
 	return routes
 }
 
+// legacyMatcherKeys are the route fields that hold matchers besides
+// object_matchers. Grafana still accepts them (Alertmanager's match,
+// match_re and string matchers); a route using them isn't matcher-less.
+var legacyMatcherKeys = []string{"match", "match_re", "matchers"}
+
+// matcherRE splits one Alertmanager string matcher: name, operator, value.
+var matcherRE = regexp.MustCompile(`^\s*("(?:[^"\\]|\\.)*"|[^\s=!~"]+)\s*(=~|!~|!=|=)\s*(.*?)\s*$`)
+
+// matchers returns all of a route's matchers as [name, op, value]:
+// object_matchers, then the legacy match (=), match_re (=~) and string
+// matchers. A string matcher that can't be parsed is kept as ["", "", raw],
+// so it still counts and never equals a label matcher.
 func matchers(route map[string]any) [][]string {
 	raw, _ := route["object_matchers"].([]any)
 	var out [][]string
@@ -199,7 +238,56 @@ func matchers(route map[string]any) [][]string {
 		}
 		out = append(out, s)
 	}
+	for _, kv := range []struct{ key, op string }{{"match", matcherEquals}, {"match_re", "=~"}} {
+		m, _ := route[kv.key].(map[string]any)
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v, _ := m[k].(string)
+			out = append(out, []string{k, kv.op, v})
+		}
+	}
+	strs, _ := route["matchers"].([]any)
+	for _, m := range strs {
+		str, _ := m.(string)
+		out = append(out, parseMatcher(str))
+	}
 	return out
+}
+
+func parseMatcher(s string) []string {
+	g := matcherRE.FindStringSubmatch(s)
+	if g == nil {
+		return []string{"", "", s}
+	}
+	name, value := g[1], g[3]
+	if strings.HasPrefix(name, `"`) {
+		u, err := strconv.Unquote(name)
+		if err != nil {
+			return []string{"", "", s}
+		}
+		name = u
+	}
+	if strings.HasPrefix(value, `"`) {
+		u, err := strconv.Unquote(value)
+		if err != nil {
+			return []string{"", "", s}
+		}
+		value = u
+	}
+	return []string{name, g[2], value}
+}
+
+// dropLegacyMatchers removes the legacy matcher fields from a route the
+// provider rewrites as its flat route: they hold only the label matcher the
+// route was found by (or an old name's), which object_matchers now carries.
+func dropLegacyMatchers(route map[string]any) {
+	for _, k := range legacyMatcherKeys {
+		delete(route, k)
+	}
 }
 
 // isLabelRoute: the route matches exactly <name>="true". After a rename
@@ -295,6 +383,7 @@ func UpsertContactPointRoute(t PolicyTree, name string, muteTimings []string) bo
 		if RouteMatches(route, name, muteTimings) {
 			return false
 		}
+		dropLegacyMatchers(route)
 		for k, v := range flatRoute(name, muteTimings) {
 			route[k] = v
 		}
@@ -342,6 +431,7 @@ func AddRenamedContactPointRoute(t PolicyTree, from, to string, muteTimings []st
 		for k, v := range srcRoute {
 			next[k] = v
 		}
+		dropLegacyMatchers(next)
 		for k, v := range flatRoute(to, muteTimings) {
 			next[k] = v
 		}
@@ -429,7 +519,7 @@ func DetachMuteTiming(t PolicyTree, name string) bool {
 // routeKey is a route's receiver and matchers, which is all that survives
 // another writer's read-modify-write of the tree.
 func routeKey(route map[string]any) string {
-	b, _ := json.Marshal(map[string]any{"receiver": route["receiver"], "object_matchers": route["object_matchers"]})
+	b, _ := json.Marshal(map[string]any{"receiver": route["receiver"], "matchers": matchers(route)})
 	return string(b)
 }
 
@@ -689,6 +779,9 @@ type MuteTiming struct {
 	Name          string         `json:"name"`
 	TimeIntervals []TimeInterval `json:"time_intervals"`
 	Version       string         `json:"version,omitempty"`
+	// Provenance is read only; on an update it picks the headers (see
+	// provenanceHeaders) and isn't sent.
+	Provenance string `json:"provenance,omitempty"`
 }
 
 func muteTimingPath(name string) string {
@@ -706,18 +799,20 @@ func (c *Client) GetMuteTiming(ctx context.Context, name string) (*MuteTiming, e
 
 // CreateMuteTiming creates a mute timing.
 func (c *Client) CreateMuteTiming(ctx context.Context, mt MuteTiming) error {
-	mt.Version = ""
+	mt.Version, mt.Provenance = "", ""
 	return c.DoWithHeaders(ctx, "POST", provisioningBase+"/mute-timings", disableProvenance, mt, nil)
 }
 
-// UpdateMuteTiming replaces a mute timing's intervals.
+// UpdateMuteTiming replaces a mute timing's intervals. mt.Provenance is the
+// mute timing's current provenance, as read.
 func (c *Client) UpdateMuteTiming(ctx context.Context, mt MuteTiming) error {
-	mt.Version = "" // last write wins, like the UI
-	return c.DoWithHeaders(ctx, "PUT", muteTimingPath(mt.Name), disableProvenance, mt, nil)
+	headers := provenanceHeaders(mt.Provenance)
+	mt.Version, mt.Provenance = "", "" // last write wins, like the UI
+	return c.DoWithHeaders(ctx, "PUT", muteTimingPath(mt.Name), headers, mt, nil)
 }
 
-// DeleteMuteTiming deletes a mute timing. Grafana refuses while a route
-// still uses it.
-func (c *Client) DeleteMuteTiming(ctx context.Context, name string) error {
-	return c.DoWithHeaders(ctx, "DELETE", muteTimingPath(name), disableProvenance, nil, nil)
+// DeleteMuteTiming deletes a mute timing whose current provenance is
+// provenance. Grafana refuses while a route still uses it.
+func (c *Client) DeleteMuteTiming(ctx context.Context, name, provenance string) error {
+	return c.DoWithHeaders(ctx, "DELETE", muteTimingPath(name), provenanceHeaders(provenance), nil, nil)
 }
