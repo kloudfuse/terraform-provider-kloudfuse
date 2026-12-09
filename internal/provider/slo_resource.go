@@ -152,13 +152,13 @@ func (r *SLOResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 				Optional:            true,
 			},
 			"objective": schema.Float64Attribute{
-				MarkdownDescription: "The objective, as a percentage, for example `99.9`.",
+				MarkdownDescription: "The objective, as a percentage above 0 and below 100, for example `99.9`.",
 				Required:            true,
-				Validators:          []validator.Float64{float64validator.Between(0, 100)},
 			},
 			"time_window": schema.Int64Attribute{
 				MarkdownDescription: "The window, in days: `7` (the default) or `30`, or `1` where short windows are " +
-					"enabled. Changing it replaces the SLO.",
+					"enabled (Kloudfuse would store `1` as `7` elsewhere, so the provider refuses it there). Changing it " +
+					"replaces the SLO.",
 				Optional:      true,
 				Computed:      true,
 				Default:       int64default.StaticInt64(7),
@@ -192,7 +192,9 @@ func (r *SLOResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 			},
 			"folder": schema.StringAttribute{
 				MarkdownDescription: "Uid of the folder to file the SLO in. Kloudfuse creates the SLO's alert folder " +
-					"inside it (named after the service, or `customSLO`). Unset, the alert folder is at the root.",
+					"inside it (named after the service, or `customSLO`). Unset, the alert folder is at the root. " +
+					"Needs folder mapping: where it's off, Kloudfuse files the alert folder at the root whatever is set, " +
+					"and the provider refuses `folder`.",
 				Optional: true,
 			},
 			"alert_folder_uid": schema.StringAttribute{
@@ -294,6 +296,13 @@ func (r *SLOResource) ValidateConfig(ctx context.Context, req resource.ValidateC
 			}
 		}
 	}
+	// trace-query-service refuses an objective of 0 or 100 (GetSLOAlertExpr).
+	if !m.Objective.IsNull() && !m.Objective.IsUnknown() {
+		if o := m.Objective.ValueFloat64(); o <= 0 || o >= 100 {
+			resp.Diagnostics.AddAttributeError(path.Root("objective"), "Invalid objective",
+				fmt.Sprintf("%v: the objective must be above 0 and below 100.", o))
+		}
+	}
 	if !m.Labels.IsNull() && !m.Labels.IsUnknown() {
 		for k := range m.Labels.Elements() {
 			switch {
@@ -325,14 +334,15 @@ func (r *SLOResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 		return
 	}
 	requireAvailable(ctx, r.client, "kloudfuse_slo", kindResource, &resp.Diagnostics)
-	// The alert folder follows the parent folder.
 	if req.State.Raw.IsNull() {
 		return
 	}
 	var plan, state SLOResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if !plan.Folder.Equal(state.Folder) {
+	// The alert folder follows the parent folder; and one not known yet (its
+	// folder couldn't be read) is read back after the edit.
+	if !plan.Folder.Equal(state.Folder) || (state.AlertFolderUID.IsNull() && !req.Plan.Raw.Equal(req.State.Raw)) {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("alert_folder_uid"), types.StringUnknown())...)
 	}
 }
@@ -405,9 +415,68 @@ func (r *SLOResource) Create(ctx context.Context, req resource.CreateRequest, re
 		return
 	}
 	plan.ID = types.StringValue(slo.ID)
-	plan.AlertFolderUID = types.StringValue(slo.AlertFolder)
+	// createSLO answers the window it stored, which isn't always the one
+	// asked for: without short windows, 1 is stored as 7.
+	if int64(slo.TimeWindow) != plan.TimeWindow.ValueInt64() {
+		r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("time_window"), "SLO time window not supported",
+			fmt.Sprintf("Kloudfuse stored time_window = %d as %d: short (1 day) windows aren't enabled on this install. "+
+				"Use 7 or 30.", plan.TimeWindow.ValueInt64(), slo.TimeWindow))
+		return
+	}
+	// createSLO's alertFolder is the alert folder's title, and it has no
+	// folderUid: read the SLO back for the alert folder's uid, as the next
+	// refresh will see it.
+	readBack, ok := r.readBack(ctx, &plan, &resp.Diagnostics)
+	if ok && !readBack.Folder.Equal(plan.Folder) {
+		r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("folder"), "SLO folder not supported", sloFolderIgnored(plan.Folder, readBack.Folder))
+		return
+	}
+	if ok {
+		plan.AlertFolderUID = readBack.AlertFolderUID
+	} else {
+		plan.AlertFolderUID = types.StringNull()
+	}
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeSLO, slo.ID, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// readBack reads the SLO m names (after a create or edit) and returns m as
+// the next refresh will see it, and whether it could; a failure is a warning.
+func (r *SLOResource) readBack(ctx context.Context, m *SLOResourceModel, diags *diag.Diagnostics) (SLOResourceModel, bool) {
+	got := *m
+	slo, err := r.client.GetSLO(ctx, m.ID.ValueString())
+	if err == nil && (slo == nil || slo.ID == "") {
+		err = fmt.Errorf("getSLO returned no SLO")
+	}
+	if err != nil {
+		diags.AddWarning("Couldn't read the SLO back",
+			fmt.Sprintf("SLO %s was saved, but couldn't be read back for its alert folder uid, so alert_folder_uid "+
+				"is unknown until the next refresh: %s", m.ID.ValueString(), err))
+		return got, false
+	}
+	diags.Append(r.applySLO(ctx, &got, slo)...)
+	return got, true
+}
+
+// rollback deletes an SLO just created that can't converge with its
+// configuration, and reports why.
+func (r *SLOResource) rollback(ctx context.Context, id string, diags *diag.Diagnostics, attr path.Path, summary, detail string) {
+	if err := r.client.DeleteSLO(ctx, id); err != nil {
+		detail += fmt.Sprintf(" Deleting the SLO it created (%s) failed too, so delete it in the UI: %s", id, err)
+	} else {
+		detail += " The SLO it created was deleted."
+	}
+	diags.AddAttributeError(attr, summary, detail)
+}
+
+// sloFolderIgnored explains a folder Kloudfuse didn't file the SLO in.
+func sloFolderIgnored(want, got types.String) string {
+	where := "at the root"
+	if !got.IsNull() && got.ValueString() != "" {
+		where = "in folder " + got.ValueString()
+	}
+	return fmt.Sprintf("Kloudfuse filed the SLO's alert folder %s, not in folder %q: folder mapping is off on this "+
+		"install, and it ignores folder. Remove folder from the configuration.", where, want.ValueString())
 }
 
 func (r *SLOResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -421,8 +490,15 @@ func (r *SLOResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 		resp.Diagnostics.AddError("Failed to read SLO", err.Error())
 		return
 	}
-	if slo == nil || slo.ID == "" {
+	if slo == nil {
 		resp.State.RemoveResource(ctx)
+		return
+	}
+	if slo.ID == "" {
+		// trace-query-service answers an empty SLO, not NOT_FOUND, when SLOs
+		// are disabled: that isn't a deleted SLO.
+		resp.Diagnostics.AddError("Failed to read SLO",
+			fmt.Sprintf("trace-query-service returned an empty SLO for %s: SLOs may be disabled on this install.", state.ID.ValueString()))
 		return
 	}
 	resp.Diagnostics.Append(r.applySLO(ctx, &state, slo)...)
@@ -446,17 +522,25 @@ func (r *SLOResource) applySLO(ctx context.Context, m *SLOResourceModel, slo *cl
 			"hash":   types.StringValue(slo.Service.Hash),
 		})
 	}
-	m.Matchers = optionalStringPtr(slo.Matchers)
-	m.Description = optionalStringPtr(slo.Description)
-	m.GoodEventsQuery = optionalStringPtr(slo.GoodEventsSLIQuery)
-	m.TotalEventsQuery = optionalStringPtr(slo.TotalEventsSLIQuery)
+	// The input leaves empty strings out, so "" reads back as null: keep a
+	// configured "".
+	m.Matchers = keepEmpty(m.Matchers, optionalStringPtr(slo.Matchers))
+	m.Description = keepEmpty(m.Description, optionalStringPtr(slo.Description))
+	m.GoodEventsQuery = keepEmpty(m.GoodEventsQuery, optionalStringPtr(slo.GoodEventsSLIQuery))
+	m.TotalEventsQuery = keepEmpty(m.TotalEventsQuery, optionalStringPtr(slo.TotalEventsSLIQuery))
 	if slo.LatencyThreshold == nil {
 		m.LatencyThreshold = types.Float64Null()
 	} else {
 		m.LatencyThreshold = types.Float64Value(*slo.LatencyThreshold)
 	}
 	m.Objective = types.Float64Value(slo.Objective)
-	m.TimeWindow = types.Int64Value(int64(slo.TimeWindow))
+	// An SLO saved before time windows has none (0), which trace-query-service
+	// evaluates as 7 days.
+	if slo.TimeWindow == 0 {
+		m.TimeWindow = types.Int64Value(7)
+	} else {
+		m.TimeWindow = types.Int64Value(int64(slo.TimeWindow))
+	}
 	m.Labels = stringMapValue(m.Labels, slo.Labels, "")
 	m.Annotations = stringMapValue(m.Annotations, slo.Annotations, sloKfSourceKey)
 	cps := make([]attr.Value, 0, len(slo.ContactPoints))
@@ -472,10 +556,10 @@ func (r *SLOResource) applySLO(ctx context.Context, m *SLOResourceModel, slo *cl
 		alertFolder = *slo.FolderUID
 	}
 	if alertFolder == "" {
-		// No folder information (folder mapping off, or the alert's folder
-		// couldn't be read): keep what's in state.
-		if m.AlertFolderUID.IsNull() || m.AlertFolderUID.IsUnknown() {
-			m.AlertFolderUID = types.StringValue(slo.AlertFolder)
+		// No folder information (the alert's folder couldn't be read): keep
+		// what's in state. alertFolder is the folder's title, not its uid.
+		if m.AlertFolderUID.IsUnknown() {
+			m.AlertFolderUID = types.StringNull()
 		}
 		return diags
 	}
@@ -490,11 +574,19 @@ func (r *SLOResource) applySLO(ctx context.Context, m *SLOResourceModel, slo *cl
 		return diags
 	}
 	if f.ParentUID == "" {
-		m.Folder = types.StringNull()
+		m.Folder = keepEmpty(m.Folder, types.StringNull())
 	} else {
 		m.Folder = types.StringValue(f.ParentUID)
 	}
 	return diags
+}
+
+// keepEmpty is server, or current when current is "" and server is null.
+func keepEmpty(current, server types.String) types.String {
+	if server.IsNull() && !current.IsNull() && !current.IsUnknown() && current.ValueString() == "" {
+		return current
+	}
+	return server
 }
 
 func optionalStringPtr(s *string) types.String {
@@ -535,18 +627,22 @@ func (r *SLOResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	slo, err := r.client.EditSLO(ctx, id, in)
-	if err != nil {
+	// The window can't change in place (it replaces), and an SLO saved
+	// before windows existed has 0 stored, which editSLO would refuse to
+	// "change" to the 7 it's read as: leave it out.
+	in.TimeWindow = 0
+	if _, err := r.client.EditSLO(ctx, id, in); err != nil {
 		resp.Diagnostics.AddError("Failed to update SLO", err.Error())
 		return
 	}
 	plan.ID = state.ID
-	plan.AlertFolderUID = state.AlertFolderUID
-	if slo != nil && slo.FolderUID != nil && *slo.FolderUID != "" {
-		plan.AlertFolderUID = types.StringValue(*slo.FolderUID)
-	} else if slo != nil && slo.AlertFolder != "" && plan.AlertFolderUID.IsUnknown() {
-		plan.AlertFolderUID = types.StringValue(slo.AlertFolder)
+	// editSLO, like createSLO, answers the alert folder's title and no uid.
+	readBack, ok := r.readBack(ctx, &plan, &resp.Diagnostics)
+	if ok && !readBack.Folder.Equal(plan.Folder) {
+		resp.Diagnostics.AddAttributeError(path.Root("folder"), "SLO folder not supported", sloFolderIgnored(plan.Folder, readBack.Folder))
+		return
 	}
+	plan.AlertFolderUID = readBack.AlertFolderUID
 	if plan.AlertFolderUID.IsUnknown() {
 		plan.AlertFolderUID = types.StringNull()
 	}
