@@ -67,6 +67,10 @@ type fakeUMS struct {
 	// PUT /groups/{name}, to change the server mid-apply as SSO sync or a UI
 	// user could.
 	afterTeamPut func(f *fakeUMS)
+	// afterNext runs a hook once (under the lock) after the next request
+	// matching "METHOD /escaped/path", to change the server between
+	// Terraform's plan and apply.
+	afterNext map[string]func(f *fakeUMS)
 }
 
 type fakeTeam struct {
@@ -109,6 +113,13 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer func() {
+		key := r.Method + " " + r.URL.EscapedPath()
+		if fn := f.afterNext[key]; fn != nil {
+			delete(f.afterNext, key)
+			fn(f)
+		}
+	}()
 
 	if r.Method != http.MethodGet && r.Header.Get(client.HeaderManagedBy) != "terraform" {
 		f.writesWithoutHeader++

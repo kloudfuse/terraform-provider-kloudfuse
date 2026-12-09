@@ -206,6 +206,11 @@ func (r *ServiceAccountResource) Update(ctx context.Context, req resource.Update
 		return
 	}
 	name := plan.Name.ValueString()
+	var cfgRole types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("role"), &cfgRole)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	if !plan.Role.Equal(state.Role) || !plan.Disabled.Equal(state.Disabled) {
 		sa := r.resolve(ctx, name, &resp.Diagnostics)
@@ -215,8 +220,10 @@ func (r *ServiceAccountResource) Update(ctx context.Context, req resource.Update
 			}
 			return
 		}
+		// An unconfigured role is planned from state; send the current one
+		// so a change made since (in the UI, say) isn't undone.
 		role := plan.Role.ValueString()
-		if plan.Role.IsUnknown() || role == "" {
+		if cfgRole.IsNull() || plan.Role.IsUnknown() || role == "" {
 			role = sa.Role
 		}
 		if _, err := r.client.UpdateServiceAccount(ctx, name, client.ServiceAccountRequest{
@@ -231,12 +238,18 @@ func (r *ServiceAccountResource) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	planned := plan
 	if !r.readInto(ctx, name, &plan, &resp.Diagnostics) {
 		if !resp.Diagnostics.HasError() {
 			resp.Diagnostics.AddError("Service account missing after update", fmt.Sprintf("Can't find %q.", name))
 		}
 		return
 	}
+	// Unconfigured role and policies were planned from state; keep that, so a
+	// change on the server since the plan shows on the next refresh instead
+	// of failing the apply as an inconsistent result.
+	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("role"), &plan.Role, planned.Role, &resp.Diagnostics)
+	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("policies"), &plan.Policies, planned.Policies, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
