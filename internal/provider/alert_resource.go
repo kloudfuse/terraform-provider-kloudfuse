@@ -1658,6 +1658,26 @@ func (r *AlertResource) mergeDrift(state *AlertResourceModel, server alerts.Spec
 	}
 }
 
+// buildKeepingQueryTime builds the rules for an update. A GraphQL stream's
+// query keeps the time it was written while it is otherwise unchanged, and
+// takes the time of this write when it changes or when there is no rule to
+// keep it from (deleted since the plan read it).
+func (r *AlertResource) buildKeepingQueryTime(ctx context.Context, s alerts.Spec, current *alerts.Rule, now time.Time) (alertRules, error) {
+	s.QueryTimestamp = client.AlertCreatedStamp(now)
+	if current == nil {
+		return r.build(ctx, s)
+	}
+	if ts := alerts.QueryTimestamp(queryExpr(current)); ts != "" {
+		s.QueryTimestamp = ts
+	}
+	rules, err := r.build(ctx, s)
+	if err == nil && queryExpr(&rules.main) != queryExpr(current) {
+		s.QueryTimestamp = client.AlertCreatedStamp(now)
+		rules, err = r.build(ctx, s)
+	}
+	return rules, err
+}
+
 func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state AlertResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -1681,16 +1701,7 @@ func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	if current != nil && current.Annotations["created"] != "" {
 		s.Created = current.Annotations["created"]
 	}
-	// A GraphQL stream's query keeps the time it was written while it is
-	// otherwise unchanged, and takes the time of this write when it changes.
-	if current != nil {
-		s.QueryTimestamp = alerts.QueryTimestamp(queryExpr(current))
-	}
-	rules, err := r.build(ctx, s)
-	if err == nil && current != nil && queryExpr(&rules.main) != queryExpr(current) {
-		s.QueryTimestamp = client.AlertCreatedStamp(time.Now())
-		rules, err = r.build(ctx, s)
-	}
+	rules, err := r.buildKeepingQueryTime(ctx, s, current, time.Now())
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update alert", err.Error())
 		return
