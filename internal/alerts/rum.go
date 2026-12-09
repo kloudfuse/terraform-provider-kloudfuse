@@ -522,7 +522,7 @@ func (r Rum) Validate(s *Spec) []error {
 	}
 	// Written unescaped into the query, as the editor writes them.
 	for _, name := range append([]string{r.Measure}, r.GroupBy...) {
-		if strings.ContainsAny(name, "\"\\") || strings.ContainsFunc(name, func(c rune) bool { return c < 0x20 }) {
+		if unsafeQueryName(name) {
 			add("rum: %q can't be a measure or group-by: the query names it unescaped, so a quote, backslash or control character would break it", name)
 		}
 	}
