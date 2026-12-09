@@ -87,7 +87,9 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A team: a named set of users with policies assigned to it. Shown under Teams in the Kloudfuse UI.\n\n" +
 			"`members` and `policies` are each managed only when set. Leave one out and Terraform reads it but never " +
-			"changes it, which suits teams whose members come from SSO group sync.",
+			"changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock " +
+			"Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI " +
+			"can't change the team's members or policy assignments either, even when they're left out here.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `name`.",
@@ -311,11 +313,28 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	planned := plan
 	r.readInto(ctx, newName, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("members"), &plan.Members, planned.Members, &resp.Diagnostics)
+	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("policies"), &plan.Policies, planned.Policies, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// keepPlannedIfUnconfigured puts the planned value back into an attribute
+// left out of config. Such attributes are planned from state
+// (UseStateForUnknown), so if the server changed them between plan and apply
+// (SSO sync adding a member, say), returning the fresh read would fail the
+// apply with "inconsistent result after apply". Terraform doesn't manage
+// them, so the next refresh shows the change instead.
+func keepPlannedIfUnconfigured[T attr.Value](ctx context.Context, config tfsdk.Config, p path.Path, got *T, planned T, diags *diag.Diagnostics) {
+	var cfg T
+	diags.Append(config.GetAttribute(ctx, p, &cfg)...)
+	if cfg.IsNull() && !planned.IsUnknown() {
+		*got = planned
+	}
 }
 
 // rename renames a team, keeping exactly its policy assignments. UMS renames

@@ -4,14 +4,14 @@ page_title: "kloudfuse_team Resource - kloudfuse"
 subcategory: ""
 description: |-
   A team: a named set of users with policies assigned to it. Shown under Teams in the Kloudfuse UI.
-  members and policies are each managed only when set. Leave one out and Terraform reads it but never changes it, which suits teams whose members come from SSO group sync.
+  members and policies are each managed only when set. Leave one out and Terraform reads it but never changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI can't change the team's members or policy assignments either, even when they're left out here.
 ---
 
 # kloudfuse_team (Resource)
 
 A team: a named set of users with policies assigned to it. Shown under Teams in the Kloudfuse UI.
 
-`members` and `policies` are each managed only when set. Leave one out and Terraform reads it but never changes it, which suits teams whose members come from SSO group sync.
+`members` and `policies` are each managed only when set. Leave one out and Terraform reads it but never changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI can't change the team's members or policy assignments either, even when they're left out here.
 
 ## Example Usage
 
