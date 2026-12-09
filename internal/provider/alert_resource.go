@@ -1188,7 +1188,13 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		drift = append(drift, fmt.Sprintf("rule group interval: want %ds, have %ds", want, group.Interval))
 	}
 	state.InSync = types.BoolValue(len(drift) == 0)
-	if len(drift) > 0 {
+	switch {
+	case len(drift) > 0 && importing:
+		resp.Diagnostics.AddWarning("Imported alert will be rewritten by the next apply",
+			fmt.Sprintf("Alert %q isn't stored exactly as this provider writes it (%s). The first apply rewrites it, "+
+				"moving it and its warning rule into the rule group %q; an alert made in the alert editor always "+
+				"differs at least in its rule group.", uid, strings.Join(drift, "; "), alerts.GroupName(uid)))
+	case len(drift) > 0:
 		resp.Diagnostics.AddWarning("Alert changed outside Terraform",
 			fmt.Sprintf("Alert %q differs from its configuration (%s). The next apply writes it back.", uid, strings.Join(drift, "; ")))
 	}
