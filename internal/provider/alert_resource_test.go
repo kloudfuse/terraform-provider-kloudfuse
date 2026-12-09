@@ -1232,7 +1232,8 @@ func TestAlert_UIWarningChildIsOwned(t *testing.T) {
 		ums.withNotif(func(n *fakeNotifications) {
 			w, _ := deepCopyJSON(n.ruleByUID("kid")).(map[string]any)
 			w["uid"], w["title"] = "ui-made-w", "T [Warning]"
-			w["annotations"].(map[string]any)["parentRuleUid"] = "kid"
+			ann, _ := w["annotations"].(map[string]any)
+			ann["parentRuleUid"] = "kid"
 			n.rules = append(n.rules, w)
 		})
 	}
