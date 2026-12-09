@@ -760,8 +760,8 @@ func TestMetricShapingRule_CreatePauseFails(t *testing.T) {
 				ExpectError: regexp.MustCompile(`(?s)Failed to pause the new metric shaping rule.*deleted again`),
 			},
 			{
-				Config:    shapingConfig(ums.URL(), shapingPausedDestructive),
-				Check:     resource.ComposeAggregateTestCheckFunc(count(1), resource.TestCheckResourceAttr(shapingAddr, "enabled", "false")),
+				Config: shapingConfig(ums.URL(), shapingPausedDestructive),
+				Check:  resource.ComposeAggregateTestCheckFunc(count(1), resource.TestCheckResourceAttr(shapingAddr, "enabled", "false")),
 			},
 		},
 	})
