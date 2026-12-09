@@ -96,8 +96,13 @@ terraform plan   # same -var flags: expect "No changes"
 ```
 
 `manage_archives`, `manage_remap`, `manage_rate_control` and `class_defaults`
-take over objects the whole install shares: creating them replaces what's
-there, and destroying them clears it. Use them only on a test cluster.
+take over objects the whole install shares, and destroying them clears it.
+Use them only on a test cluster. `manage_archives` and `manage_remap` refuse
+to create over what's already there: start them on an install with no
+archives and no remap rules, or import the existing ones first
+(`terraform import 'kloudfuse_archives.this[0]' default`, and the same for
+`kloudfuse_remap_config.this[0]`), after which the apply replaces them with
+the configuration's.
 `class_defaults` must be the install's current values (Admin > Query
 Priority), so the apply locks them without changing them. `rum=false` and
 `llm_model_price=false` skip those areas on an install without them.

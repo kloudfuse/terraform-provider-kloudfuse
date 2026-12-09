@@ -1,6 +1,7 @@
 # D2: adopting the archives already on the install, the safe way to start
 # managing them. Without this import, creating a kloudfuse_archives resource
-# deletes every archive that isn't in the configuration.
+# is refused while the install has any archive that isn't in the
+# configuration.
 #
 # Only on an install where main/ doesn't manage archives (manage_archives=false,
 # or main/ destroyed): both would own the same list. Create the archive
