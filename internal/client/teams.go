@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 )
 
@@ -41,12 +42,42 @@ type TeamMember struct {
 func teamPath(name string) string { return teamsPath + "/" + url.PathEscape(name) }
 
 // GetTeam returns the named team (404 → IsNotFound).
+//
+// UMS answers GET /groups/{name} with 404 for any lookup failure, Grafana
+// being unreachable included (group_handler.go GetGroup), so a 404 is
+// confirmed against GET /groups, which reports failures as 500. Only a team
+// missing from the list is IsNotFound; a list failure, or a team the list
+// shows, is an ordinary error, so a blip never looks like a deleted team.
 func (c *Client) GetTeam(ctx context.Context, name string) (*Team, error) {
 	var t Team
-	if err := c.Get(ctx, teamPath(name), nil, &t); err != nil {
+	err := c.Get(ctx, teamPath(name), nil, &t)
+	if err == nil {
+		return &t, nil
+	}
+	if !IsNotFound(err) {
 		return nil, err
 	}
-	return &t, nil
+	teams, lerr := c.ListTeams(ctx)
+	if lerr != nil {
+		return nil, fmt.Errorf("team %q answered 404, and confirming that with the team list failed: %v", name, lerr)
+	}
+	for _, t := range teams {
+		if t.Name == name {
+			return nil, fmt.Errorf("team %q answered 404 but is in the team list; the server may be having trouble, try again", name)
+		}
+	}
+	return nil, err
+}
+
+// ListTeams lists all teams.
+func (c *Client) ListTeams(ctx context.Context) ([]Team, error) {
+	var out struct {
+		Groups []Team `json:"groups"`
+	}
+	if err := c.Get(ctx, teamsPath, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Groups, nil
 }
 
 // CreateTeam creates a team (409 → IsConflict).
