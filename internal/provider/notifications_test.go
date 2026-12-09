@@ -372,6 +372,73 @@ resource "kloudfuse_contact_point" "test" {
 	})
 }
 
+// A rename whose routing fails after the integrations were renamed saves
+// state under the new name: the next apply is an update that finishes the
+// move (relabels the rest, retires the old route), not a create that fails
+// on the existing name.
+func TestContactPoint_RenameRoutingFailureKeepsNewName(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "a@example.com" })
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("oncall"),
+				Check: func(*terraform.State) error {
+					seedRule(ums, "r1", "High CPU", map[string]any{"oncall": "true"}, map[string]any{})
+					ums.mu.Lock()
+					ums.conflictOnRulePut = "r1"
+					ums.mu.Unlock()
+					return nil
+				},
+			},
+			{
+				Config:      cfg("oncall-primary"),
+				ExpectError: regexp.MustCompile(`(?s)Failed to move the contact point's routing.*now tracks it under that name`),
+			},
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					ums.conflictOnRulePut = ""
+					ums.mu.Unlock()
+				},
+				Config: cfg("oncall-primary"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(cpAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(cpAddr, "routed", "true"),
+					resource.TestCheckResourceAttr(cpAddr, "managed", "true"),
+					func(*terraform.State) error {
+						if l := ums.rule("r1").Labels(); l["oncall-primary"] != "true" || l["oncall"] != nil {
+							return fmt.Errorf("r1 labels = %v", l)
+						}
+						if ums.routeOf("oncall") != nil || ums.routeOf("oncall-primary") == nil {
+							return fmt.Errorf("routes not moved")
+						}
+						return nil
+					},
+				),
+			},
+			{Config: cfg("oncall-primary"), PlanOnly: true},
+			{
+				PreConfig: func() { ums.withNotif(func(n *fakeNotifications) { n.rules = nil }) },
+				Config:    providerConfig(ums.URL()),
+			},
+		},
+	})
+}
+
 // A rule that selects the contact point only through simplified routing
 // isn't relabelled (Grafana renames the receiver), so its marker isn't read:
 // a failing lookup for it doesn't block the rename. And a rule locked after

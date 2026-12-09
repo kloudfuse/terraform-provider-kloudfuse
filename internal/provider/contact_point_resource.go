@@ -354,6 +354,11 @@ func (r *ContactPointResource) Read(ctx context.Context, req resource.ReadReques
 			state.MuteTimings = stringSetOf(nil)
 		}
 	}
+	if getPendingRename(ctx, req.Private.GetKey) != nil {
+		// A rename whose routing didn't finish: rules may still carry the old
+		// label. Not routed, so the next apply finishes it (see Update).
+		state.Routed = types.BoolValue(false)
+	}
 	state.Managed = readLocked(ctx, r.client, client.ManagedTypeContactPoint, name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -371,10 +376,21 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// The names whose routing moves to `to`: this rename's old name, and the
+	// old name of an earlier rename whose routing didn't finish (the
+	// integrations were renamed, then relabelling or retiring the old route
+	// failed; see failAfterRename).
+	var routeFrom []string
+	if p := getPendingRename(ctx, req.Private.GetKey); p != nil && p.From != to {
+		routeFrom = append(routeFrom, p.From)
+	}
+	if renaming {
+		routeFrom = append(routeFrom, from)
+	}
 
 	var rules []client.AlertRule
 	managedRules := map[string]bool{}
-	if renaming {
+	if len(routeFrom) > 0 {
 		var err error
 		if rules, err = r.client.ListAlertRules(ctx); err != nil {
 			resp.Diagnostics.AddError("Failed to read alert rules before renaming the contact point", err.Error())
@@ -382,20 +398,27 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 		}
 		var conflicts []string
 		for _, rule := range rules {
-			if client.RelabelConflict(rule, from, to) {
-				conflicts = append(conflicts, fmt.Sprintf("%q", rule.Title()))
+			for _, old := range routeFrom {
+				if client.RelabelConflict(rule, old, to) {
+					conflicts = append(conflicts, fmt.Sprintf("%q", rule.Title()))
+					break
+				}
 			}
 		}
 		if len(conflicts) > 0 {
 			resp.Diagnostics.AddAttributeError(path.Root("name"), "Rename would overwrite alert rule labels",
-				fmt.Sprintf("Renaming %q to %q would overwrite the existing %q label on %s.", from, to, to,
-					strings.Join(conflicts, ", ")))
+				fmt.Sprintf("Renaming %q to %q would overwrite the existing %q label on %s.",
+					routeFrom[len(routeFrom)-1], to, to, strings.Join(conflicts, ", ")))
 			return
 		}
 		// Which of the rules to relabel Terraform manages, read before anything
 		// changes, so a failed lookup can't stop the rename halfway.
 		for _, rule := range rules {
-			if !client.RuleNeedsRelabel(rule, from) {
+			needs := false
+			for _, old := range routeFrom {
+				needs = needs || client.RuleNeedsRelabel(rule, old)
+			}
+			if !needs {
 				continue
 			}
 			m, err := r.client.IsManagedObject(ctx, client.ManagedTypeAlertRule, rule.UID())
@@ -406,6 +429,8 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 			}
 			managedRules[rule.UID()] = m
 		}
+	}
+	if renaming {
 		if taken, err := r.client.ListContactPointIntegrations(ctx, to); err != nil {
 			resp.Diagnostics.AddError("Failed to rename contact point", err.Error())
 			return
@@ -503,22 +528,45 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 		plan.Integrations[i].UID = types.StringValue(uid)
 	}
 
+	// From here the integrations carry the new name and the configured
+	// settings. A failure must still save state under that name: state left
+	// under the old name would find nothing on the next refresh and drop the
+	// resource, and the following create would fail on the existing name.
+	// Unrouted (when routing failed) or unlocked, so the next apply retries
+	// what's left.
+	failAfterRename := func(routed bool, summary, detail string) {
+		plan.Routed = types.BoolValue(routed)
+		if renaming {
+			plan.Managed = types.BoolValue(false)
+		} else {
+			plan.Managed = state.Managed
+		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		resp.Diagnostics.AddError(summary, detail)
+	}
 	plan.Routed = types.BoolValue(true)
-	if renaming {
-		if err := r.renameRouting(ctx, from, to, mutes, rules, managedRules); err != nil {
-			resp.Diagnostics.AddError("Failed to move the contact point's routing to its new name", err.Error())
+	for _, old := range routeFrom {
+		if err := r.renameRouting(ctx, old, to, mutes, rules, managedRules); err != nil {
+			// Remember the old name: the next apply moves the rest of the
+			// routing (relabel the remaining rules, retire the old route).
+			raw, _ := json.Marshal(pendingRename{From: old, To: to})
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, raw)...)
+			failAfterRename(false, "Failed to move the contact point's routing to its new name",
+				fmt.Sprintf("%s. The integrations are already named %q, so Terraform now tracks it under that name; "+
+					"alert rules may still carry the label %s=\"true\" until the next apply finishes the move.", err, to, old))
 			return
 		}
 	}
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, nil)...)
 	for _, uid := range removed {
 		if err := r.client.DeleteContactPointIntegration(ctx, uid); err != nil && !client.IsNotFound(err) {
-			resp.Diagnostics.AddError("Failed to delete contact point integration", err.Error())
+			failAfterRename(true, "Failed to delete contact point integration", err.Error())
 			return
 		}
 	}
-	if !renaming {
+	if len(routeFrom) == 0 {
 		if err := r.upsertRoute(ctx, to, mutes); err != nil {
-			resp.Diagnostics.AddError("Failed to write the contact point's route", err.Error())
+			failAfterRename(false, "Failed to write the contact point's route", err.Error())
 			return
 		}
 	}
@@ -533,6 +581,13 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 	name := state.Name.ValueString()
+	// After a rename whose routing didn't finish, the old name's route (now
+	// pointing at this receiver) and its labelled rules are this contact
+	// point's too.
+	names := []string{name}
+	if p := getPendingRename(ctx, req.Private.GetKey); p != nil && p.From != name {
+		names = append(names, p.From)
+	}
 	rules, err := r.client.ListAlertRules(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read alert rules before deleting the contact point", err.Error())
@@ -540,8 +595,11 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 	}
 	var users []string
 	for _, rule := range rules {
-		if client.SelectsContactPoint(rule, name) {
-			users = append(users, fmt.Sprintf("%q", rule.Title()))
+		for _, n := range names {
+			if client.SelectsContactPoint(rule, n) {
+				users = append(users, fmt.Sprintf("%q", rule.Title()))
+				break
+			}
 		}
 	}
 	if len(users) > 0 {
@@ -563,8 +621,21 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 	if err := r.client.UpdatePolicyTree(ctx,
-		func(t client.PolicyTree) bool { return client.RemoveContactPointRoute(t, name) },
-		func(t client.PolicyTree) bool { _, ok := client.ContactPointRoute(t, name); return !ok },
+		func(t client.PolicyTree) bool {
+			changed := client.RemoveContactPointRoute(t, name)
+			for _, old := range names[1:] {
+				changed = client.RemoveLabelRoute(t, old) || changed
+			}
+			return changed
+		},
+		func(t client.PolicyTree) bool {
+			for _, n := range names {
+				if _, ok := client.ContactPointRoute(t, n); ok {
+					return false
+				}
+			}
+			return true
+		},
 	); err != nil {
 		resp.Diagnostics.AddError("Failed to remove the contact point's route", err.Error())
 		return
