@@ -125,7 +125,7 @@ func (r *ServiceAccountResource) ModifyPlan(ctx context.Context, req resource.Mo
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_service_account", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_service_account", req, &resp.Diagnostics)
 }
 
 func (r *ServiceAccountResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

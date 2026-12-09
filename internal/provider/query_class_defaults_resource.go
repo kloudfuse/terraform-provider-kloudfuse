@@ -112,7 +112,7 @@ func (r *QueryClassDefaultsResource) ModifyPlan(ctx context.Context, req resourc
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requireAvailable(ctx, r.client, "kloudfuse_query_class_defaults", kindResource, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_query_class_defaults", req, &resp.Diagnostics)
 }
 
 func (r *QueryClassDefaultsResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

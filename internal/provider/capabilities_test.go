@@ -139,6 +139,42 @@ resource "kloudfuse_team" "test" {
 	})
 }
 
+// A type that becomes unavailable doesn't block a no-op plan for a resource
+// already in state (a warning instead), but changing it is still refused.
+func TestAvailability_NoOpPlanWarnsWhenUnavailable(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(email string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name  = "t"
+  email = "` + email + `"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("a@example.com")},
+			{
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) { f.capsUnavailable = map[string]string{"kloudfuse_team": "disabled"} })
+				},
+				Config:   cfg("a@example.com"),
+				PlanOnly: true,
+			},
+			{
+				Config:      cfg("b@example.com"),
+				ExpectError: regexp.MustCompile(`kloudfuse_team isn't available`),
+			},
+			{
+				// Re-enable so the test can destroy the team.
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.capsUnavailable = nil }) },
+				Config:    cfg("a@example.com"),
+			},
+		},
+	})
+}
+
 func TestCapabilitiesDataSource(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.capsUnavailable = map[string]string{"kloudfuse_user": "users disabled"}
