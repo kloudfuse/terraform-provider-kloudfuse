@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -31,7 +32,48 @@ var (
 	_ resource.ResourceWithConfigure   = &ContactPointResource{}
 	_ resource.ResourceWithImportState = &ContactPointResource{}
 	_ resource.ResourceWithModifyPlan  = &ContactPointResource{}
+
+	_ resource.ResourceWithValidateConfig = &ContactPointResource{}
 )
+
+// secretSettingKeys are the top-level settings Grafana treats as secret, by
+// integration type (lowercase), from the Secure fields of grafana/alerting's
+// receivers/<type>/v1 schemas (the version Grafana 12.4 uses). Grafana
+// returns them as [REDACTED], so in `settings` they could never be compared
+// and would sit in state in plain text: they belong in secure_settings.
+var secretSettingKeys = map[string][]string{
+	"prometheus-alertmanager": {"basicAuthPassword"},
+	"dingding":                {"url"},
+	"discord":                 {"url"},
+	"googlechat":              {"url"},
+	"jira":                    {"user", "password", "api_token"},
+	"kafka":                   {"password"},
+	"line":                    {"token"},
+	"mqtt":                    {"password"},
+	"oncall":                  {"password", "authorization_credentials"},
+	"opsgenie":                {"apiKey"},
+	"pagerduty":               {"integrationKey"},
+	"pushover":                {"apiToken", "userKey"},
+	"sensugo":                 {"apikey"},
+	"slack":                   {"token", "url"},
+	"sns":                     {"access_key", "secret_key"},
+	"telegram":                {"bottoken"},
+	"threema":                 {"api_secret"},
+	"victorops":               {"url"},
+	"webex":                   {"bot_token"},
+	"webhook":                 {"password", "authorization_credentials", "secret"},
+	"wecom":                   {"url", "secret"},
+}
+
+// isSecretSetting reports whether key is a secret setting of the type.
+func isSecretSetting(typ, key string) bool {
+	for _, k := range secretSettingKeys[strings.ToLower(typ)] {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
 
 // NewContactPointResource returns the kloudfuse_contact_point resource.
 func NewContactPointResource() resource.Resource { return &ContactPointResource{} }
@@ -72,7 +114,12 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 			"other Grafana notifiers) sharing a name. As in the Kloudfuse UI, the contact point owns a route at the " +
 			"root of the notification policy tree that matches the label `<name>=\"true\"`, so an alert rule " +
 			"notifies it by carrying that label. Renaming relabels the alert rules that select it, as the UI does. " +
-			"A contact point that alert rules still select can't be destroyed.",
+			"A contact point that alert rules still select can't be destroyed.\n\n" +
+			"Integration blocks are matched to the existing integrations by `uid` when it is set, otherwise by " +
+			"type (preferring the integration whose settings match), never by position: reordering the blocks " +
+			"updates the integrations in place, and changing a block's type replaces that integration (Grafana " +
+			"can't change an integration's type). Two integrations of the same type with the same non-secret settings can't be told apart " +
+			"that way; give their blocks a `uid` (or their secrets in `secure_settings`).",
 		Attributes: map[string]schema.Attribute{
 			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
@@ -106,9 +153,17 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"uid": schema.StringAttribute{
-							MarkdownDescription: "Grafana's uid for the integration.",
-							Computed:            true,
-							PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+							MarkdownDescription: "Grafana's uid for the integration. Optional: set it to tie the block " +
+								"to one existing integration (useful for two integrations of the same type whose " +
+								"secrets aren't in the configuration), or to choose a new integration's uid. When " +
+								"it isn't set, blocks are matched to the existing integrations by type, preferring " +
+								"one whose settings match, not by position; see the resource description.",
+							Optional:      true,
+							Computed:      true,
+							PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+							Validators: []validator.String{
+								stringvalidator.RegexMatches(integrationUIDRE, "must be 1-40 letters, digits, '-' or '_'"),
+							},
 						},
 						"type": schema.StringAttribute{
 							MarkdownDescription: "Notifier type, e.g. `slack`, `pagerduty`, `email`, `webhook`, `opsgenie`, `teams`.",
@@ -118,7 +173,9 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 						"settings": schema.StringAttribute{
 							MarkdownDescription: "Non-secret settings as a JSON object (use `jsonencode`), in Grafana's " +
 								"format for the notifier type. Only the keys set here are compared on read, so " +
-								"defaults Grafana adds don't show as drift.",
+								"defaults Grafana adds don't show as drift. A setting Grafana treats as secret " +
+								"(e.g. Slack's `url` or `token`, PagerDuty's `integrationKey`) is refused here: put it " +
+								"in `secure_settings`.",
 							Optional:   true,
 							Computed:   true,
 							Default:    stringdefault.StaticString("{}"),
@@ -156,22 +213,167 @@ func (r *ContactPointResource) ModifyPlan(ctx context.Context, req resource.Modi
 	if !name.IsUnknown() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), name)...)
 	}
-	// An integration whose type changes is recreated (see Update), so its
-	// uid isn't known until apply.
 	if req.State.Raw.IsNull() {
 		return
 	}
 	var plan, state ContactPointResourceModel
+	var config []IntegrationModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("integration"), &config)...)
+	if resp.Diagnostics.HasError() || len(config) != len(plan.Integrations) {
+		return
+	}
+	// Each block is planned with the uid of the existing integration it
+	// updates in place (see pairIntegrations); a block paired with none is
+	// created, so its uid is unknown until apply.
+	uids, diags := pairIntegrations(config, state.Integrations)
+	resp.Diagnostics.Append(diags...)
+	for i, uid := range uids {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx,
+			path.Root("integration").AtListIndex(i).AtName("uid"), uid)...)
+	}
+}
+
+// integrationUIDRE is Grafana's uid rule (util.IsValidShortUID, at most 40).
+var integrationUIDRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
+
+// pairIntegrations picks, for each configured block, the existing
+// integration (from state) it updates in place, and returns the planned uids:
+// that integration's uid, the configured uid, or unknown (created). Pairing
+// never goes by position, so reordering the blocks, or removing one of two
+// integrations of a type, doesn't write one integration's settings onto
+// another (whose stored secrets, kept by sending [REDACTED], would then go
+// with the wrong settings). In order:
+//
+//  1. a block that sets uid takes that integration (which must have the
+//     same type; a uid not in state is a new integration created with it);
+//  2. a block takes the first unpaired integration of its type whose
+//     settings are the block's, and whose secure_settings (as configured
+//     earlier) match the block's; then, the same with settings that carry
+//     every key the block sets with the same value;
+//  3. a block takes the first unpaired integration of its type, in state
+//     order.
+//
+// Integrations left unpaired are deleted by the apply.
+func pairIntegrations(config, state []IntegrationModel) ([]types.String, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	out := make([]types.String, len(config))
+	used := make([]bool, len(state))
+	done := make([]bool, len(config))
+	for i, c := range config {
+		out[i] = types.StringUnknown()
+		if c.UID.IsUnknown() {
+			done[i] = true
+			continue
+		}
+		if c.UID.IsNull() {
+			if c.Type.IsUnknown() {
+				done[i] = true // can't pair it yet: created, or paired at apply
+			}
+			continue
+		}
+		done[i] = true
+		out[i] = c.UID
+		for j, st := range state {
+			if st.UID.Equal(c.UID) {
+				used[j] = true
+				if !c.Type.IsUnknown() && !strings.EqualFold(st.Type.ValueString(), c.Type.ValueString()) {
+					diags.AddAttributeError(path.Root("integration").AtListIndex(i).AtName("uid"),
+						"Integration type can't change",
+						fmt.Sprintf("Integration %q is a %s integration; Grafana can't change its type. Remove "+
+							"`uid` to replace it with a new %s integration.", c.UID.ValueString(),
+							st.Type.ValueString(), c.Type.ValueString()))
+				}
+			}
+		}
+	}
+	pick := func(match func(c, st IntegrationModel) bool) {
+		for i, c := range config {
+			if done[i] {
+				continue
+			}
+			for j, st := range state {
+				if used[j] || st.UID.IsNull() || st.UID.IsUnknown() ||
+					!strings.EqualFold(st.Type.ValueString(), c.Type.ValueString()) || !match(c, st) {
+					continue
+				}
+				used[j], done[i] = true, true
+				out[i] = st.UID
+				break
+			}
+		}
+	}
+	pick(func(c, st IntegrationModel) bool { return sameSettings(c, st, true) && sameSecureSettings(c, st) })
+	pick(func(c, st IntegrationModel) bool { return sameSettings(c, st, false) && sameSecureSettings(c, st) })
+	pick(func(c, st IntegrationModel) bool { return true })
+	return out, diags
+}
+
+// sameSettings: every key the block's settings set has that value in the
+// integration's settings as last read, and (exact) no other key is set
+// there. Unknown settings never match.
+func sameSettings(c, st IntegrationModel, exact bool) bool {
+	if c.Settings.IsUnknown() {
+		return false
+	}
+	var want, have map[string]any
+	if json.Unmarshal([]byte(c.Settings.ValueString()), &want) != nil ||
+		json.Unmarshal([]byte(st.Settings.ValueString()), &have) != nil {
+		return false
+	}
+	if exact && len(want) != len(have) {
+		return false
+	}
+	for k, v := range want {
+		if !reflect.DeepEqual(normalizeJSON(v), normalizeJSON(have[k])) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameSecureSettings: the block's secure_settings are the ones state
+// recorded for the integration, or the block sets none (or unknown ones).
+func sameSecureSettings(c, st IntegrationModel) bool {
+	if c.SecureSettings.IsNull() || c.SecureSettings.IsUnknown() || len(c.SecureSettings.Elements()) == 0 {
+		return true
+	}
+	return c.SecureSettings.Equal(st.SecureSettings)
+}
+
+// ValidateConfig refuses a known secret in `settings` (see
+// secretSettingKeys): it would show as a change on every plan, and sit in
+// state in plain text.
+func (r *ContactPointResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var integrations []IntegrationModel
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("integration"), &integrations)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	for i := range plan.Integrations {
-		if i < len(state.Integrations) && !plan.Integrations[i].Type.Equal(state.Integrations[i].Type) {
-			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx,
-				path.Root("integration").AtListIndex(i).AtName("uid"), types.StringUnknown())...)
+	for i, m := range integrations {
+		if m.Type.IsNull() || m.Type.IsUnknown() || m.Settings.IsNull() || m.Settings.IsUnknown() {
+			continue
 		}
+		var settings map[string]any
+		if json.Unmarshal([]byte(m.Settings.ValueString()), &settings) != nil {
+			continue // jsonObject reports it
+		}
+		var keys []string
+		for k := range settings {
+			if isSecretSetting(m.Type.ValueString(), k) {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		sort.Strings(keys)
+		resp.Diagnostics.AddAttributeError(path.Root("integration").AtListIndex(i).AtName("settings"),
+			"Secret setting in settings",
+			fmt.Sprintf("%s: secret for a %s integration. Grafana returns secrets redacted, so in `settings` they "+
+				"show as a change on every plan and are kept in state in plain text. Move them to `secure_settings`.",
+				strings.Join(keys, ", "), m.Type.ValueString()))
 	}
 }
 
@@ -276,6 +478,11 @@ func (r *ContactPointResource) Read(ctx context.Context, req resource.ReadReques
 			state.MuteTimings = stringSetOf(nil)
 		}
 	}
+	if getPendingRename(ctx, req.Private.GetKey) != nil {
+		// A rename whose routing didn't finish: rules may still carry the old
+		// label. Not routed, so the next apply finishes it (see Update).
+		state.Routed = types.BoolValue(false)
+	}
 	state.Managed = readLocked(ctx, r.client, client.ManagedTypeContactPoint, name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -293,10 +500,21 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// The names whose routing moves to `to`: this rename's old name, and the
+	// old name of an earlier rename whose routing didn't finish (the
+	// integrations were renamed, then relabelling or retiring the old route
+	// failed; see failAfterRename).
+	var routeFrom []string
+	if p := getPendingRename(ctx, req.Private.GetKey); p != nil && p.From != to {
+		routeFrom = append(routeFrom, p.From)
+	}
+	if renaming {
+		routeFrom = append(routeFrom, from)
+	}
 
 	var rules []client.AlertRule
 	managedRules := map[string]bool{}
-	if renaming {
+	if len(routeFrom) > 0 {
 		var err error
 		if rules, err = r.client.ListAlertRules(ctx); err != nil {
 			resp.Diagnostics.AddError("Failed to read alert rules before renaming the contact point", err.Error())
@@ -304,20 +522,27 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 		}
 		var conflicts []string
 		for _, rule := range rules {
-			if client.RelabelConflict(rule, from, to) {
-				conflicts = append(conflicts, fmt.Sprintf("%q", rule.Title()))
+			for _, old := range routeFrom {
+				if client.RelabelConflict(rule, old, to) {
+					conflicts = append(conflicts, fmt.Sprintf("%q", rule.Title()))
+					break
+				}
 			}
 		}
 		if len(conflicts) > 0 {
 			resp.Diagnostics.AddAttributeError(path.Root("name"), "Rename would overwrite alert rule labels",
-				fmt.Sprintf("Renaming %q to %q would overwrite the existing %q label on %s.", from, to, to,
-					strings.Join(conflicts, ", ")))
+				fmt.Sprintf("Renaming %q to %q would overwrite the existing %q label on %s.",
+					routeFrom[len(routeFrom)-1], to, to, strings.Join(conflicts, ", ")))
 			return
 		}
 		// Which of the rules to relabel Terraform manages, read before anything
 		// changes, so a failed lookup can't stop the rename halfway.
 		for _, rule := range rules {
-			if !client.RuleNeedsRelabel(rule, from) {
+			needs := false
+			for _, old := range routeFrom {
+				needs = needs || client.RuleNeedsRelabel(rule, old)
+			}
+			if !needs {
 				continue
 			}
 			m, err := r.client.IsManagedObject(ctx, client.ManagedTypeAlertRule, rule.UID())
@@ -328,6 +553,8 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 			}
 			managedRules[rule.UID()] = m
 		}
+	}
+	if renaming {
 		if taken, err := r.client.ListContactPointIntegrations(ctx, to); err != nil {
 			resp.Diagnostics.AddError("Failed to rename contact point", err.Error())
 			return
@@ -349,17 +576,26 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 		byUID[ci.UID] = ci
 	}
 
-	// Integrations pair by position: the first len(state) are updated in
-	// place, extra ones are created, missing ones deleted (after routing has
-	// moved, since Grafana refuses to delete a receiver a route still names).
-	// A position whose notifier type changed is a different integration: it
-	// is recreated rather than updated, so no stored secret of the old one
-	// (kept by sending [REDACTED]) is carried over to it.
+	// Blocks pair with integrations by the uid ModifyPlan planned (see
+	// pairIntegrations): a block with the uid of an existing integration of
+	// its type updates it in place; any other block is created (under its
+	// planned uid, if it has one); integrations no block names are deleted
+	// (after routing has moved, since Grafana refuses to delete a receiver a
+	// route still names). A notifier type is never changed in place, so no
+	// stored secret of one integration (kept by sending [REDACTED]) is
+	// carried over to another.
 	plan.ID = types.StringValue(to)
+	planned := map[string]bool{}
+	for _, m := range plan.Integrations {
+		if !m.UID.IsUnknown() && !m.UID.IsNull() {
+			planned[m.UID.ValueString()] = true
+		}
+	}
 	var removed []string
-	for i := range state.Integrations {
-		if i >= len(plan.Integrations) {
-			removed = append(removed, state.Integrations[i].UID.ValueString())
+	for _, st := range state.Integrations {
+		uid := st.UID.ValueString()
+		if _, exists := byUID[uid]; exists && !planned[uid] {
+			removed = append(removed, uid)
 		}
 	}
 	// What this apply changed, to undo a rename that fails partway: a
@@ -389,15 +625,23 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 		return fmt.Sprintf("%s. The rename was undone; %q is unchanged.", cause, from)
 	}
 	for i := range plan.Integrations {
-		if i < len(state.Integrations) {
-			uid := state.Integrations[i].UID.ValueString()
+		if uid := plan.Integrations[i].UID; !uid.IsUnknown() && !uid.IsNull() {
+			uid := uid.ValueString()
 			cur, exists := byUID[uid]
-			if exists && cur.Type == plan.Integrations[i].Type.ValueString() {
+			if exists && !strings.EqualFold(cur.Type, plan.Integrations[i].Type.ValueString()) {
+				// Changed type outside Terraform since the plan.
+				resp.Diagnostics.AddError("Failed to update contact point integration", rollback(fmt.Errorf(
+					"integration %q is now a %s integration, not %s; refresh and plan again", uid, cur.Type,
+					plan.Integrations[i].Type.ValueString())))
+				return
+			}
+			if exists {
 				ci, err := buildIntegration(to, plan.Integrations[i], cur.Settings)
 				if err != nil {
 					resp.Diagnostics.AddError("Failed to update contact point integration", rollback(err))
 					return
 				}
+				ci.Provenance = cur.Provenance
 				// A rollback candidate before the write: a failure after Grafana
 				// applied it (lost response) must still be undone. Renaming an
 				// integration that wasn't renamed back to its own name is harmless.
@@ -411,9 +655,6 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 				plan.Integrations[i].UID = types.StringValue(uid)
 				continue
 			}
-			if exists {
-				removed = append(removed, uid)
-			}
 		}
 		uid, err := r.createIntegration(ctx, to, plan.Integrations[i], nil)
 		if err != nil {
@@ -424,22 +665,45 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 		plan.Integrations[i].UID = types.StringValue(uid)
 	}
 
+	// From here the integrations carry the new name and the configured
+	// settings. A failure must still save state under that name: state left
+	// under the old name would find nothing on the next refresh and drop the
+	// resource, and the following create would fail on the existing name.
+	// Unrouted (when routing failed) or unlocked, so the next apply retries
+	// what's left.
+	failAfterRename := func(routed bool, summary, detail string) {
+		plan.Routed = types.BoolValue(routed)
+		if renaming {
+			plan.Managed = types.BoolValue(false)
+		} else {
+			plan.Managed = state.Managed
+		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		resp.Diagnostics.AddError(summary, detail)
+	}
 	plan.Routed = types.BoolValue(true)
-	if renaming {
-		if err := r.renameRouting(ctx, from, to, mutes, rules, managedRules); err != nil {
-			resp.Diagnostics.AddError("Failed to move the contact point's routing to its new name", err.Error())
+	for _, old := range routeFrom {
+		if err := r.renameRouting(ctx, old, to, mutes, rules, managedRules); err != nil {
+			// Remember the old name: the next apply moves the rest of the
+			// routing (relabel the remaining rules, retire the old route).
+			raw, _ := json.Marshal(pendingRename{From: old, To: to})
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, raw)...)
+			failAfterRename(false, "Failed to move the contact point's routing to its new name",
+				fmt.Sprintf("%s. The integrations are already named %q, so Terraform now tracks it under that name; "+
+					"alert rules may still carry the label %s=\"true\" until the next apply finishes the move.", err, to, old))
 			return
 		}
 	}
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, nil)...)
 	for _, uid := range removed {
 		if err := r.client.DeleteContactPointIntegration(ctx, uid); err != nil && !client.IsNotFound(err) {
-			resp.Diagnostics.AddError("Failed to delete contact point integration", err.Error())
+			failAfterRename(true, "Failed to delete contact point integration", err.Error())
 			return
 		}
 	}
-	if !renaming {
+	if len(routeFrom) == 0 {
 		if err := r.upsertRoute(ctx, to, mutes); err != nil {
-			resp.Diagnostics.AddError("Failed to write the contact point's route", err.Error())
+			failAfterRename(false, "Failed to write the contact point's route", err.Error())
 			return
 		}
 	}
@@ -454,6 +718,13 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 	name := state.Name.ValueString()
+	// After a rename whose routing didn't finish, the old name's route (now
+	// pointing at this receiver) and its labelled rules are this contact
+	// point's too.
+	names := []string{name}
+	if p := getPendingRename(ctx, req.Private.GetKey); p != nil && p.From != name {
+		names = append(names, p.From)
+	}
 	rules, err := r.client.ListAlertRules(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read alert rules before deleting the contact point", err.Error())
@@ -461,8 +732,11 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 	}
 	var users []string
 	for _, rule := range rules {
-		if client.SelectsContactPoint(rule, name) {
-			users = append(users, fmt.Sprintf("%q", rule.Title()))
+		for _, n := range names {
+			if client.SelectsContactPoint(rule, n) {
+				users = append(users, fmt.Sprintf("%q", rule.Title()))
+				break
+			}
 		}
 	}
 	if len(users) > 0 {
@@ -484,8 +758,21 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 	if err := r.client.UpdatePolicyTree(ctx,
-		func(t client.PolicyTree) bool { return client.RemoveContactPointRoute(t, name) },
-		func(t client.PolicyTree) bool { _, ok := client.ContactPointRoute(t, name); return !ok },
+		func(t client.PolicyTree) bool {
+			changed := client.RemoveContactPointRoute(t, name)
+			for _, old := range names[1:] {
+				changed = client.RemoveLabelRoute(t, old) || changed
+			}
+			return changed
+		},
+		func(t client.PolicyTree) bool {
+			for _, n := range names {
+				if _, ok := client.ContactPointRoute(t, n); ok {
+					return false
+				}
+			}
+			return true
+		},
 	); err != nil {
 		resp.Diagnostics.AddError("Failed to remove the contact point's route", err.Error())
 		return
@@ -513,14 +800,18 @@ func (r *ContactPointResource) ImportState(ctx context.Context, req resource.Imp
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }
 
-// createIntegration creates one integration under a uid picked here, so a
-// create whose response is lost is found again by uid.
+// createIntegration creates one integration under a uid picked here (or the
+// block's planned uid), so a create whose response is lost is found again by
+// uid.
 func (r *ContactPointResource) createIntegration(ctx context.Context, name string, m IntegrationModel, stored map[string]any) (string, error) {
 	ci, err := buildIntegration(name, m, stored)
 	if err != nil {
 		return "", err
 	}
 	ci.UID = newFolderUID()
+	if !m.UID.IsUnknown() && !m.UID.IsNull() {
+		ci.UID = m.UID.ValueString() // configured, or planned for a recreated integration
+	}
 	created, err := r.client.CreateContactPointIntegration(ctx, ci)
 	if err == nil {
 		return created.UID, nil
