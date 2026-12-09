@@ -38,7 +38,7 @@ resource "kloudfuse_query_priority" "payments" {
 
 ### Required
 
-- `entity_name` (String) User email, team name or service account name.
+- `entity_name` (String) User email (in lowercase, as Kloudfuse stores it), team name or service account name.
 - `entity_type` (String) `user`, `team` or `service_account`.
 - `slots` (Attributes Set) Rows by class and stream. Set `priority`, `timeout_ms` or both on each. (see [below for nested schema](#nestedatt--slots))
 

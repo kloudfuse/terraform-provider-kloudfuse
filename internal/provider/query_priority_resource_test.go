@@ -463,3 +463,29 @@ resource "kloudfuse_query_class_defaults" "test" {
 		}},
 	})
 }
+
+// UMS keys user rows by the email as given but stores user emails
+// lowercased, so a mixed-case email is refused (in config and on import).
+func TestQueryPriorityResource_UserEmailMustBeLowercase(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "user"
+  entity_name = "Alice@Example.com"
+  slots = [{ class = "interactive", stream = "*", priority = "low" }]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, PlanOnly: true, ExpectError: regexp.MustCompile(`(?s)must be lowercase.*"alice@example.com"`)},
+			{
+				Config:        teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "high" },`),
+				ResourceName:  qpAddr,
+				ImportState:   true,
+				ImportStateId: "user/Alice@Example.com",
+				ExpectError:   regexp.MustCompile(`Invalid import ID`),
+			},
+		},
+	})
+}

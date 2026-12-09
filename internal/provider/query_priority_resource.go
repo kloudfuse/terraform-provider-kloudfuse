@@ -114,7 +114,7 @@ func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaR
 				Validators:          []validator.String{stringvalidator.OneOf("user", "team", "service_account")},
 			},
 			"entity_name": schema.StringAttribute{
-				MarkdownDescription: "User email, team name or service account name.",
+				MarkdownDescription: "User email (in lowercase, as Kloudfuse stores it), team name or service account name.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          nameNoSlashTrimmed,
@@ -138,6 +138,15 @@ func (r *QueryPriorityResource) ValidateConfig(ctx context.Context, req resource
 	if k, dup := duplicateSlot(ctx, data.Slots, &resp.Diagnostics); dup {
 		resp.Diagnostics.AddAttributeError(path.Root("slots"), "Duplicate slot",
 			fmt.Sprintf("Class and stream %s are listed more than once.", k))
+	}
+	// UMS keys user rows by the email exactly as given, while it stores
+	// and shows user emails lowercased (user_service.go), so a mixed-case
+	// email would apply cleanly and never match the user.
+	if data.EntityType.ValueString() == "user" && !data.EntityName.IsUnknown() {
+		if e := data.EntityName.ValueString(); e != strings.ToLower(e) {
+			resp.Diagnostics.AddAttributeError(path.Root("entity_name"), "Invalid entity_name",
+				fmt.Sprintf("A user's email must be lowercase, as Kloudfuse stores it: use %q.", strings.ToLower(e)))
+		}
 	}
 	if data.Slots.IsNull() || data.Slots.IsUnknown() {
 		return
@@ -258,9 +267,11 @@ func (r *QueryPriorityResource) Delete(ctx context.Context, req resource.DeleteR
 
 func (r *QueryPriorityResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	typ, name, _ := strings.Cut(req.ID, "/")
-	if _, ok := entityTypes[typ]; !ok || strings.Count(req.ID, "/") != 1 || !validImportName(name) {
+	if _, ok := entityTypes[typ]; !ok || strings.Count(req.ID, "/") != 1 || !validImportName(name) ||
+		(typ == "user" && name != strings.ToLower(name)) {
 		resp.Diagnostics.AddError("Invalid import ID",
-			fmt.Sprintf("Expected <entity_type>/<entity_name> with entity_type user, team or service_account, got %q.", req.ID))
+			fmt.Sprintf("Expected <entity_type>/<entity_name> with entity_type user, team or service_account "+
+				"(a user by lowercase email), got %q.", req.ID))
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
