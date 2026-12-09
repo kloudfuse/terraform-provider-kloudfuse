@@ -195,7 +195,7 @@ data "kloudfuse_apm_service" "x" {
   name = "checkout"
 }
 `,
-			ExpectError: regexp.MustCompile(`(?s)No APM service named "checkout" reported in the last\s+hour`),
+			ExpectError: regexp.MustCompile(`(?s)No APM service named "checkout" reported in the last\s+1h`),
 		}},
 	})
 }
@@ -212,7 +212,7 @@ data "kloudfuse_apm_service" "x" {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
-			{Config: ds(`name = "nope"`), ExpectError: regexp.MustCompile(`(?s)No APM service named "nope" reported in the last\s+hour`)},
+			{Config: ds(`name = "nope"`), ExpectError: regexp.MustCompile(`(?s)No APM service named "nope" reported in the last\s+1h`)},
 			{Config: ds(`name = "checkout"`), ExpectError: regexp.MustCompile(`(?s)2 APM services named "checkout" match.*cluster="east", namespace="dev".*namespace="prod"`)},
 			{Config: ds(`
   name         = "checkout"
@@ -224,6 +224,58 @@ data "kloudfuse_apm_service" "x" {
 					resource.TestCheckResourceAttr("data.kloudfuse_apm_service.x", "labels.%", "0"),
 				),
 			},
+		},
+	})
+}
+
+// Traced databases aren't services: a database named like a service doesn't
+// make it ambiguous. lookback widens the window the lookup covers.
+func TestAPMServiceDataSource_DatabasesAndLookback(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withAPM(func(a *fakeAPM) {
+		a.services = append(a.services,
+			client.APMService{Name: "redis", Hash: "h-redis-svc", KfType: "service", Labels: map[string]string{}},
+			client.APMService{Name: "redis", Hash: "h-redis-db", KfType: "database", Labels: map[string]string{}})
+	})
+	ds := func(body string) string {
+		return providerConfig(ums.URL()) + `
+data "kloudfuse_apm_service" "x" {
+` + body + `
+}
+`
+	}
+	duration := func(want int) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			var got int
+			ums.withAPM(func(a *fakeAPM) { got = a.lastDurationSecs })
+			if got != want {
+				return fmt.Errorf("durationSecs = %d, want %d", got, want)
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: ds(`name = "redis"`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("data.kloudfuse_apm_service.x", "hash", "h-redis-svc"),
+					duration(3600),
+				),
+			},
+			{
+				Config: ds(`
+  name     = "redis"
+  lookback = "7d"`),
+				Check: duration(7 * 86400),
+			},
+			{Config: ds(`
+  name     = "redis"
+  lookback = "30s"`), ExpectError: regexp.MustCompile(`isn't a duration of at least 1m`)},
+			{Config: ds(`
+  name     = "nope"
+  lookback = "24h"`), ExpectError: regexp.MustCompile(`(?s)No APM service named "nope" reported in the last\s+1d`)},
 		},
 	})
 }
@@ -430,7 +482,7 @@ func TestAccAlertsApm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	services, err := c.ListAPMServices(context.Background(), time.Now())
+	services, err := c.ListAPMServices(context.Background(), time.Now(), client.APMServicesWindow)
 	if err != nil {
 		t.Fatalf("listing APM services: %v", err)
 	}

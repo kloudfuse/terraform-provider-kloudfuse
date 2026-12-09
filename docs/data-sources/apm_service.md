@@ -3,21 +3,27 @@
 page_title: "kloudfuse_apm_service Data Source - kloudfuse"
 subcategory: ""
 description: |-
-  Finds one APM service, for an APM alert (kloudfuse_alert's apm.service). A service is its name plus the labels it registered under (two checkout services in different namespaces are two services): give match_labels when the name alone matches more than one. The lookup covers services that reported in the last hour, as the alert editor's service picker does, so it fails for a service that has been quiet longer.
+  Finds one APM service, for an APM alert (kloudfuse_alert's apm.service). A service is its name plus the labels it registered under (two checkout services in different namespaces are two services): give match_labels when the name alone matches more than one. Traced databases are not listed.
+  The lookup covers services that reported within lookback (the last hour by default, as the alert editor's service picker does), and fails when the service isn't found, which fails every plan, apply and destroy of the configuration, including for unrelated resources. For a long-lived alert, write the service out in the alert instead (service = { name = ..., labels = { ... }, hash = ... }, the values this data source reads), or widen lookback for a service that reports rarely.
 ---
 
 # kloudfuse_apm_service (Data Source)
 
-Finds one APM service, for an APM alert (`kloudfuse_alert`'s `apm.service`). A service is its name plus the labels it registered under (two `checkout` services in different namespaces are two services): give `match_labels` when the name alone matches more than one. The lookup covers services that reported in the last hour, as the alert editor's service picker does, so it fails for a service that has been quiet longer.
+Finds one APM service, for an APM alert (`kloudfuse_alert`'s `apm.service`). A service is its name plus the labels it registered under (two `checkout` services in different namespaces are two services): give `match_labels` when the name alone matches more than one. Traced databases are not listed.
+
+The lookup covers services that reported within `lookback` (the last hour by default, as the alert editor's service picker does), and fails when the service isn't found, which fails every plan, apply and destroy of the configuration, including for unrelated resources. For a long-lived alert, write the service out in the alert instead (`service = { name = ..., labels = { ... }, hash = ... }`, the values this data source reads), or widen `lookback` for a service that reports rarely.
 
 ## Example Usage
 
 ```terraform
 # One APM service: its name, plus labels to tell same-named services apart.
-# Covers services that reported in the last hour.
+# Covers services that reported within lookback (default 1h); the lookup
+# fails the plan when the service isn't found, so for a long-lived alert
+# copy its name, labels and hash into the alert's apm.service instead.
 data "kloudfuse_apm_service" "checkout" {
   name         = "checkout"
   match_labels = { namespace = "prod" }
+  lookback     = "24h"
 }
 ```
 
@@ -30,6 +36,7 @@ data "kloudfuse_apm_service" "checkout" {
 
 ### Optional
 
+- `lookback` (String) How far back to look for the service, e.g. `24h` or `7d` (a Prometheus duration, at least `1m`). Defaults to `1h`, the alert editor's window.
 - `match_labels` (Map of String) Labels the service must have, with these values, to tell same-named services apart, e.g. `{ namespace = "prod" }`. Must narrow the match to exactly one service.
 
 ### Read-Only

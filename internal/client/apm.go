@@ -18,19 +18,21 @@ type APMService struct {
 	Labels map[string]string `json:"labels"`
 }
 
-// APMServicesWindow is how far back the service list looks, as the
-// Kloudfuse alert editor's picker does.
+// APMServicesWindow is how far back the service list looks by default, as
+// the Kloudfuse alert editor's picker does.
 const APMServicesWindow = time.Hour
 
 // noServicesFound is trace-query-service's answer when no service reported.
 const noServicesFound = "No services found"
 
-// ListAPMServices returns the APM services that reported in the last hour
-// (trace-query-service's services query at /v1/trace/query, as the UI
-// reads it), sorted by name then hash. None reported is an empty list.
-func (c *Client) ListAPMServices(ctx context.Context, now time.Time) ([]APMService, error) {
-	query := fmt.Sprintf(`{ services(durationSecs: %d, kfSource: "apm", timestamp: %q) { data { hash kfType labels name } } }`,
-		int(APMServicesWindow.Seconds()), now.UTC().Format(time.RFC3339))
+// ListAPMServices returns the APM services (not the traced databases, which
+// the same query lists unless kfType narrows it) that reported in the
+// window before now (trace-query-service's services query at
+// /v1/trace/query, as the UI reads it), sorted by name then hash. None
+// reported is an empty list.
+func (c *Client) ListAPMServices(ctx context.Context, now time.Time, window time.Duration) ([]APMService, error) {
+	query := fmt.Sprintf(`{ services(durationSecs: %d, kfSource: "apm", timestamp: %q, service: { kfType: "service" }) { data { hash kfType labels name } } }`,
+		int(window.Seconds()), now.UTC().Format(time.RFC3339))
 	var out struct {
 		Data struct {
 			Services struct {
@@ -60,6 +62,9 @@ func (c *Client) ListAPMServices(ctx context.Context, now time.Time) ([]APMServi
 	for _, s := range out.Data.Services.Data {
 		if s.Name == "" || s.Hash == "" {
 			continue // not selectable in the editor either
+		}
+		if s.KfType != "" && s.KfType != "service" {
+			continue // a database entity
 		}
 		labels := map[string]string{}
 		for k, v := range s.Labels {

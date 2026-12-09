@@ -365,12 +365,16 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 					"pickers. Threshold and anomaly detection only.",
 				Attributes: map[string]schema.Attribute{
 					"service": schema.ObjectAttribute{
-						MarkdownDescription: "The service: `name`, all its identifying `labels` and its `hash`. Pass a " +
-							"`kloudfuse_apm_service` data source (`service = data.kloudfuse_apm_service.checkout`; its other " +
-							"attributes are dropped), or write the object out: `{ name = \"checkout\", labels = { namespace = " +
-							"\"prod\" }, hash = \"...\" }`. The alert matches on the name and every label; the hash is what the " +
-							"editors key their service picker by (left empty, the editor finds the service by name only when " +
-							"the name is unique, so the plan warns).",
+						MarkdownDescription: "The service: `{ name = \"checkout\", labels = { namespace = \"prod\" }, hash = " +
+							"\"...\" }`, its name, all its identifying labels and its hash, as the alert editor's service " +
+							"picker lists them. Writing it out is the form to use for a long-lived alert. A " +
+							"`kloudfuse_apm_service` data source can fill it instead (`service = " +
+							"data.kloudfuse_apm_service.checkout`; its other attributes are dropped), but that lookup fails, " +
+							"and with it every plan of the configuration, once the service hasn't reported within the data " +
+							"source's `lookback`. The alert matches on the name and every label (a label whose name isn't a " +
+							"valid PromQL label name, such as `k8s.namespace`, can't be matched on and is left out of the " +
+							"query, as the editor does); the hash is what the editors key their service picker by (left " +
+							"empty, the editor finds the service by name only when the name is unique, so the plan warns).",
 						Optional:       true,
 						AttributeTypes: apmServiceAttrTypes,
 					},
