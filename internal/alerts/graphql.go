@@ -205,6 +205,13 @@ func wholeGroup(p string) bool {
 	return false
 }
 
+// unsafeQueryName reports a field name the GraphQL streams can't write
+// into a query, which names it unescaped as the editors do: a quote, a
+// backslash or any control character would break the document.
+func unsafeQueryName(name string) bool {
+	return strings.ContainsAny(name, "\"\\") || strings.ContainsFunc(name, func(c rune) bool { return c < 0x20 })
+}
+
 // chips turns filter blocks into the chips the editor would hold.
 func chips(filters []Filter) []chip {
 	var out []chip

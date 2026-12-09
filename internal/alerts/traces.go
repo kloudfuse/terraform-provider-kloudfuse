@@ -912,8 +912,8 @@ func (t Traces) Validate(s *Spec) []error {
 	}
 	// Written unescaped into the query, as the editor writes them.
 	for _, name := range append([]string{t.Measure}, t.GroupBy...) {
-		if strings.ContainsAny(name, "\"\\\n\r") {
-			add("traces: %q can't be a measure or group-by: the query names it unquoted-escaped, so a quote, backslash or line break would break it", name)
+		if unsafeQueryName(name) {
+			add("traces: %q can't be a measure or group-by: the query names it unescaped, so a quote, backslash or control character would break it", name)
 		}
 	}
 	for _, g := range t.GroupBy {

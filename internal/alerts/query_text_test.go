@@ -108,3 +108,18 @@ func TestRegexAlternatives(t *testing.T) {
 		t.Errorf("!~ joined: %q", got[0].Values)
 	}
 }
+
+// A traces measure or group-by refuses every control character, as RUM's does.
+func TestValidate_TracesNamesRefuseControlCharacters(t *testing.T) {
+	for _, name := range []string{"a\tb", "a\x01b", `a"b`, `a\b`, "a\nb"} {
+		s := thresholdSpec()
+		s.Stream = Traces{GroupBy: []string{name}}
+		var all []string
+		for _, e := range s.Validate() {
+			all = append(all, e.Error())
+		}
+		if !strings.Contains(strings.Join(all, "\n"), "can't be a measure or group-by") {
+			t.Errorf("%q: %q", name, all)
+		}
+	}
+}
