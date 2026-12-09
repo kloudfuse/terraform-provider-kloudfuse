@@ -138,7 +138,11 @@ func (r *RateControlPolicyResource) Schema(ctx context.Context, req resource.Sch
 			},
 			"burst": schema.Int64Attribute{
 				MarkdownDescription: "How far a spike may exceed the cap: a bucket capacity in the stream's unit (samples, " +
-					"lines, spans or events, not per second). `0` allows no burst.",
+					"lines, spans or events, not per second). The ingester divides it evenly between its replicas, then " +
+					"gives each class a share in proportion to the class's rate (in whole percent of `ingestion_rate`), and " +
+					"never less than 1. Traffic is charged to the bucket per series (the samples it carries) or per event, and " +
+					"per batch for Kinesis and Heroku logs, so a charge larger than a class's bucket is always dropped. `0` " +
+					"doesn't turn bursting off: every bucket is then 1, which drops every such charge (the plan warns).",
 				Required:   true,
 				Validators: rcRateValidators(),
 			},
@@ -147,7 +151,8 @@ func (r *RateControlPolicyResource) Schema(ctx context.Context, req resource.Sch
 				Required:            true,
 				Attributes: map[string]schema.Attribute{
 					"rate": schema.Int64Attribute{
-						MarkdownDescription: "The class's rate, per second, in the stream's unit.",
+						MarkdownDescription: "The class's rate, per second, in the stream's unit. `0` drops all of the " +
+							"class's traffic: here, everything no label rule routes elsewhere (the plan warns).",
 						Required:            true,
 						Validators:          rcRateValidators(),
 					},
@@ -166,7 +171,8 @@ func (r *RateControlPolicyResource) Schema(ctx context.Context, req resource.Sch
 							Required:            true,
 						},
 						"rate": schema.Int64Attribute{
-							MarkdownDescription: "The class's rate, per second, in the stream's unit.",
+							MarkdownDescription: "The class's rate, per second, in the stream's unit. `0` drops all traffic " +
+								"the class's label rules match (the plan warns when it has any).",
 							Required:            true,
 							Validators:          rcRateValidators(),
 						},
@@ -293,10 +299,38 @@ func (r *RateControlPolicyResource) ValidateConfig(ctx context.Context, req reso
 			}
 		}
 	}
+	rcWarnZeroRates(&m, def, classes, &resp.Diagnostics)
 	if sumKnown && sum > m.IngestionRate.ValueInt64() {
 		resp.Diagnostics.AddAttributeError(path.Root("ingestion_rate"), "Class rates exceed the ingestion rate",
 			fmt.Sprintf("The default rate plus the custom class rates is %d, more than ingestion_rate (%d). Kloudfuse refuses a policy whose classes are given more than the cap.",
 				sum, m.IngestionRate.ValueInt64()))
+	}
+}
+
+// rcWarnZeroRates warns about the zeros the ingester doesn't read as "no
+// limit": burst 0 is a bucket of 1 (UpdatePolicy raises a 0 bucket to 1),
+// and rate 0 is a class whose traffic is all dropped (Limit 0).
+func rcWarnZeroRates(m *RateControlPolicyResourceModel, def rcDefaultModel, classes []rcClassModel, diags *diag.Diagnostics) {
+	if !m.Burst.IsUnknown() && !m.Burst.IsNull() && m.Burst.ValueInt64() == 0 {
+		diags.AddAttributeWarning(path.Root("burst"), "burst = 0 is a bucket of 1, not unlimited",
+			"The ingester gives every class a bucket of at least 1, so with burst = 0 each class's bucket is 1. Traffic is "+
+				"charged per series (all the samples a series carries in one request) or per event, and per batch for Kinesis "+
+				"and Heroku logs: a series with more than one sample, or a batch of more than one line, is always dropped. Set "+
+				"burst so that each class's share (burst / ingester replicas x the class's percent of ingestion_rate) covers the "+
+				"largest batch you expect.")
+	}
+	if !def.Rate.IsUnknown() && !def.Rate.IsNull() && def.Rate.ValueInt64() == 0 {
+		diags.AddAttributeWarning(path.Root("default_class").AtName("rate"), "The default class's rate is 0",
+			"Rate 0 drops all of a class's traffic, so all traffic that no custom class's label rules route elsewhere is dropped.")
+	}
+	for i, c := range classes {
+		if c.Rate.IsUnknown() || c.Rate.IsNull() || c.Rate.ValueInt64() != 0 || c.LabelRule.IsNull() ||
+			(!c.LabelRule.IsUnknown() && len(c.LabelRule.Elements()) == 0) {
+			continue
+		}
+		diags.AddAttributeWarning(path.Root("custom_class").AtListIndex(i).AtName("rate"), "A custom class's rate is 0",
+			fmt.Sprintf("Rate 0 drops all of a class's traffic, so all traffic the label rules of class %q match is dropped. "+
+				"To stop routing traffic to the class, remove its label rules instead.", c.Name.ValueString()))
 	}
 }
 
@@ -375,11 +409,35 @@ func rcAction(a types.String) string {
 
 // write saves the policy, then its label rules (an empty list when there
 // are none), in the rate-control editor's order. policyWritten reports
-// whether the first write went through.
+// whether the policy write went through.
+//
+// The ingester drops all traffic routed to a class its policy lacks
+// (RequestRateLimitStrategy.Action answers Drop, and Limit and Burst 0), so
+// no step may leave a label rule pointing at a missing class. Adding classes
+// is safe policy first; removing or renaming one isn't, as the stream's
+// current rules still route to it. So when the stream has rules for classes
+// the new policy lacks, those rules are removed first (their traffic falls
+// through to the next rule, or to the default class), then the policy is
+// saved, then the new rules: every state in between routes only to classes
+// the policy has.
 func (r *RateControlPolicyResource) write(ctx context.Context, m *RateControlPolicyResourceModel, diags *diag.Diagnostics) (policyWritten bool) {
 	p, rules := m.policy(ctx, diags)
 	if diags.HasError() {
 		return false
+	}
+	current, err := r.client.GetRateControlLabelRules(ctx, p.StreamType)
+	if err != nil {
+		diags.AddError("Failed to read the rate control class label rules", err.Error())
+		return false
+	}
+	if kept, removed := rcPruneRules(current, p); len(removed) > 0 {
+		if err := r.client.PutRateControlLabelRules(ctx, p.StreamType, kept); err != nil {
+			diags.AddError("Failed to save the rate control class label rules",
+				fmt.Sprintf("Before saving the %s policy, Terraform removes the label rules for %s, which the policy no longer "+
+					"has (the ingester drops traffic routed to a missing class), but that failed, so nothing was changed: %s",
+					p.StreamType, strings.Join(rcQuoteAll(removed), ", "), err))
+			return false
+		}
 	}
 	if err := r.client.PutRateControlPolicy(ctx, p); err != nil {
 		diags.AddError("Failed to save the rate control policy", err.Error())
@@ -391,6 +449,25 @@ func (r *RateControlPolicyResource) write(ctx context.Context, m *RateControlPol
 		return true
 	}
 	return true
+}
+
+// rcPruneRules splits current into the rules routing to a class p has (or
+// to the default class) and the names of the classes p lacks that the rest
+// route to.
+func rcPruneRules(current []client.RateControlLabelRule, p client.RateControlPolicy) (kept []client.RateControlLabelRule, removed []string) {
+	has := map[string]bool{client.RateControlDefaultClass: true}
+	for _, c := range p.CustomClasses {
+		has[c.Name] = true
+	}
+	kept = []client.RateControlLabelRule{}
+	for _, rule := range current {
+		if has[rule.ClassName] {
+			kept = append(kept, rule)
+		} else if !slices.Contains(removed, rule.ClassName) {
+			removed = append(removed, rule.ClassName)
+		}
+	}
+	return kept, removed
 }
 
 func (r *RateControlPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -544,8 +621,9 @@ func applyRateControl(ctx context.Context, m *RateControlPolicyResourceModel, p 
 	}
 	if len(orphans) > 0 {
 		diags.AddWarning("Rate control label rules for missing classes",
-			fmt.Sprintf("The %s stream has label rules for %s, which its policy has no class for, so they route nothing. "+
-				"They show in evaluation_order; the next apply removes them.", p.StreamType, strings.Join(rcQuoteAll(orphans), ", ")))
+			fmt.Sprintf("The %s stream has label rules for %s, which its policy has no class for. The ingester drops all "+
+				"traffic these rules match (a class missing from the policy has no rate). They show in evaluation_order; the next "+
+				"apply removes them.", p.StreamType, strings.Join(rcQuoteAll(orphans), ", ")))
 	}
 	if rcInterleaved(rules) {
 		diags.AddWarning("Rate control label rules are interleaved across classes",
