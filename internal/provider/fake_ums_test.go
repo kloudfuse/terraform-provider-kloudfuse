@@ -103,6 +103,17 @@ type fakeUMS struct {
 	rumState *fakeRum
 	// sloFake is trace-query-service's SLOs (fake_slo_test.go).
 	sloFake *fakeSLO
+	// configStates is config-mgmt-service's objects, one entry per
+	// resource's fake (configState, fake_config_test.go); configWrites
+	// counts its mutations.
+	configStates map[string]any
+	configWrites int
+	// failConfigOps makes the next n calls of a config-mgmt-service root
+	// field (pauseMetricShapingRule, ...) answer a GraphQL error, unapplied.
+	failConfigOps map[string]int
+	// passConfigOps lets the next n calls of a root field through before
+	// failConfigOps applies to it (to fail its second call, say).
+	passConfigOps map[string]int
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
@@ -227,7 +238,7 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 		seg = append(seg, d)
 	}
 	if len(seg) == 3 && seg[0] == "config" && seg[1] == "graph" && seg[2] == "api" && r.Method == http.MethodPost {
-		f.serveCapabilities(w)
+		f.serveConfigGraph(w, r)
 		return
 	}
 	if len(seg) == 2 && seg[0] == "rbac" && seg[1] == "managed-objects" && r.Method == http.MethodGet {
@@ -1383,6 +1394,11 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_apm_service", "data_source"},
 	{"kloudfuse_rum_application", "data_source"},
 	{"kloudfuse_slo", "resource"},
+	{"kloudfuse_derived_metric", "resource"},
+	{"kloudfuse_metric_shaping_rule", "resource"},
+	{"kloudfuse_rate_control_policy", "resource"},
+	{"kloudfuse_remap_config", "resource"},
+	{"kloudfuse_ingest_key", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1730,7 +1746,9 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypePolicy: true, client.ManagedTypeFolder: true, client.ManagedTypeDashboard: true,
 	client.ManagedTypeFolderPermission: true, client.ManagedTypeContactPoint: true, client.ManagedTypeMuteTiming: true,
 	client.ManagedTypeMessageTemplate: true, client.ManagedTypeAlertRule: true, client.ManagedTypeAlertRuleGroup: true,
-	client.ManagedTypeSLO: true,
+	client.ManagedTypeSLO:           true,
+	client.ManagedTypeDerivedMetric: true, client.ManagedTypeMetricShapingRule: true, client.ManagedTypeRateControlPolicy: true,
+	client.ManagedTypeRemapConfig: true, client.ManagedTypeIngestKey: true,
 }
 
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
