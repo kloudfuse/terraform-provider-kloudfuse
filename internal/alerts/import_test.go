@@ -1,0 +1,267 @@
+package alerts
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// Every firebird fixture reads back into the spec that builds it again.
+func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
+	for _, f := range loadFixtures(t) {
+		t.Run(f.Name, func(t *testing.T) {
+			var main Rule
+			if err := json.Unmarshal(f.Expected.Main, &main); err != nil {
+				t.Fatal(err)
+			}
+			var warning *Rule
+			if string(f.Expected.Warning) != "null" {
+				warning = &Rule{}
+				if err := json.Unmarshal(f.Expected.Warning, warning); err != nil {
+					t.Fatal(err)
+				}
+			}
+			userTrue := map[string]bool{}
+			for k, v := range f.TF.Labels {
+				if v == "true" {
+					userTrue[k] = true
+				}
+			}
+			s, err := FromRules(main, warning, IntervalSeconds(f.Expected.EvalInterval), userTrue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ds := Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs}
+			rebuilt, rebuiltWarning, err := BuildRules(s, ds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := Diff(rebuilt, main); len(d) > 0 {
+				t.Errorf("main differs after import: %v", d)
+			}
+			if warning != nil {
+				if rebuiltWarning == nil {
+					t.Fatal("warning lost on import")
+				}
+				if d := Diff(*rebuiltWarning, *warning); len(d) > 0 {
+					t.Errorf("warning differs after import: %v", d)
+				}
+			}
+			want := f.spec(t).withDefaults()
+			got := s.withDefaults()
+			if want.Detection.Interval == "" {
+				got.Detection.Interval = ""
+			}
+			if got.Stream != want.Stream || !reflect.DeepEqual(got.Detection, want.Detection) || !reflect.DeepEqual(got.Condition, want.Condition) {
+				t.Errorf("spec differs:\n got  %+v %+v %+v\n want %+v %+v %+v", got.Stream, got.Detection, got.Condition, want.Stream, want.Detection, want.Condition)
+			}
+		})
+	}
+}
+
+func TestImport_Refusals(t *testing.T) {
+	base := func() Rule {
+		return Rule{UID: "u", Annotations: map[string]string{"kfuseAlertVersion": KfuseAlertVersion, "ruleType": "metrics", "alertType": "threshold"}}
+	}
+	r := base()
+	r.Annotations["kfuseAlertVersion"] = "2.1.0"
+	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "newer Kloudfuse release") {
+		t.Errorf("unknown version: %v", err)
+	}
+	r = base()
+	delete(r.Annotations, "kfuseAlertVersion")
+	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "wasn't written by the Kloudfuse alert editor") {
+		t.Errorf("no version: %v", err)
+	}
+	r = base()
+	r.Annotations["ruleType"] = "logs"
+	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "metrics alerts only") {
+		t.Errorf("logs: %v", err)
+	}
+}
+
+func TestStandIns_SameLength(t *testing.T) {
+	for _, q := range []string{
+		`rate(m[$__rate_interval])`, `m offset $o`, `m * $__interval_ms`, `rate(m[${win}])[$__range:$__interval]`,
+		`m{job="$job"}`, `${metric}_total`, `rate(m[[[w]]])`, `# $x
+m`,
+	} {
+		vars := standIns(q)
+		sub := render(q, vars)
+		if len(sub) != len(q) {
+			t.Errorf("%q: stand-in %q changed length", q, sub)
+		}
+		if _, err := promParser.ParseExpr(sub); err != nil {
+			t.Errorf("%q: stand-in %q doesn't parse: %v", q, sub, err)
+		}
+		if strings.Contains(q, `"$job"`) && len(vars) != 0 {
+			t.Errorf("%q: a variable inside a string was replaced", q)
+		}
+	}
+}
+
+// A variable where the grammar wants a scalar reads as a number.
+func TestParsePromQL_ScalarVariables(t *testing.T) {
+	for _, q := range []string{
+		`topk($limit, requests_total)`,
+		`topk(${limit}, sum by (svc) (rate(m[$__rate_interval])))`,
+		`quantile_over_time($q, m[5m])`,
+		`histogram_quantile($q, sum by (le) (rate(h_bucket[5m])))`,
+		`topk($limit, $metric)`,
+		`m > $threshold`,
+		`label_replace(m, "dst", "$1", "src", "(.*)")`,
+	} {
+		if err := CheckPromQL(q); err != nil {
+			t.Errorf("%q: %v", q, err)
+		}
+	}
+	if CheckPromQL(`topk($limit, `) == nil {
+		t.Error("an incomplete query parsed")
+	}
+	// The change builder offsets the selector, not the scalar.
+	if got := BuildChangeExpr(`topk($limit, m)`, ChangeAbsolute, "1h"); got != `topk($limit, m) - topk($limit, m offset 1h)` {
+		t.Errorf("change of topk = %q", got)
+	}
+}
+
+func TestJSNumber(t *testing.T) {
+	for in, want := range map[float64]string{90: "90", 90.5: "90.5", -0.2: "-0.2", 1e21: "1e+21", 1e-7: "1e-7", 0.000001: "0.000001", 123456789012: "123456789012"} {
+		if got := JSNumber(in); got != want {
+			t.Errorf("JSNumber(%v) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestValidate_Combinations(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	cases := []struct {
+		name string
+		spec Spec
+		want string
+	}{
+		{"anomaly lt", Spec{Detection: Detection{Type: TypeAnomaly, Algorithm: AnomalyBasic}, Condition: Condition{Operator: OpLT, Threshold: f(1)}}, `anomaly detection only supports "gt"`},
+		{"outliers threshold", Spec{Detection: Detection{Type: TypeOutliers}, Condition: Condition{Threshold: f(1)}}, "outliers detection has no threshold"},
+		{"recovery on change", Spec{Detection: Detection{Type: TypeChange}, Condition: Condition{Threshold: f(1), Recovery: f(0)}}, "only threshold detection has a recovery threshold"},
+		{"zero on forecast", Spec{Detection: Detection{Type: TypeForecast, Algorithm: ForecastLinear}, NoDataState: EvaluateAsZero, Condition: Condition{Threshold: f(1)}}, `"EvaluateAsZero" is only available`},
+		{"warning gte", Spec{Condition: Condition{Operator: OpGTE, Threshold: f(1)}, Warning: &Warning{Threshold: 1}}, "warning tier is only available"},
+		{"seasonal 7d", Spec{Detection: Detection{Type: TypeForecast, Algorithm: ForecastSeasonal, Duration: "7d"}, Condition: Condition{Threshold: f(1)}}, "seasonal forecasts offer"},
+		{"linear seasonality", Spec{Detection: Detection{Type: TypeForecast, Algorithm: ForecastLinear, Seasonality: Daily}, Condition: Condition{Threshold: f(1)}}, "only seasonal forecasts have a seasonality"},
+		{"agile window", Spec{Detection: Detection{Type: TypeAnomaly, Algorithm: AnomalyAgile, AnomalyWindow: "5m"}, Condition: Condition{Threshold: f(1)}}, "only the basic and robust algorithms"},
+		{"basic seasonality", Spec{Detection: Detection{Type: TypeAnomaly, Algorithm: AnomalyBasic, Seasonality: Daily}, Condition: Condition{Threshold: f(1)}}, "only the robust and agile-robust"},
+		{"bad interval", Spec{Detection: Detection{Type: TypeForecast, Algorithm: ForecastSeasonal, Seasonality: Hourly, Interval: "1h"}, Condition: Condition{Threshold: f(1)}}, "hourly seasonal forecast offers"},
+		{"no threshold", Spec{}, "condition.threshold: required"},
+		{"bad query", Spec{Stream: Metrics{Query: "sum(rate(m[5m])"}, Condition: Condition{Threshold: f(1)}}, "doesn't parse"},
+		{"unshiftable change", Spec{Stream: Metrics{Query: "m offset $o"}, Detection: Detection{Type: TypeChange}, Condition: Condition{Threshold: f(1)}}, "can't add 1h to the offset $o"},
+	}
+	for _, c := range cases {
+		if c.spec.Stream == nil {
+			c.spec.Stream = Metrics{Query: "m"}
+		}
+		errs := c.spec.Validate()
+		var all []string
+		for _, e := range errs {
+			all = append(all, e.Error())
+		}
+		if !strings.Contains(strings.Join(all, "\n"), c.want) {
+			t.Errorf("%s: errors %q, want one containing %q", c.name, all, c.want)
+		}
+	}
+	ok := Spec{Stream: Metrics{Query: "m"}, Condition: Condition{Threshold: f(1)}}
+	if errs := ok.Validate(); len(errs) != 0 {
+		t.Errorf("valid spec: %v", errs)
+	}
+}
+
+func fixtureRule(t *testing.T, name string) Rule {
+	t.Helper()
+	for _, f := range loadFixtures(t) {
+		if f.Name == name {
+			var r Rule
+			if err := json.Unmarshal(f.Expected.Main, &r); err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}
+	}
+	t.Fatalf("no fixture %s", name)
+	return Rule{}
+}
+
+// Import refuses settings that don't write query A back as stored.
+func TestImport_RefusesQueriesItWouldRewrite(t *testing.T) {
+	// A seasonal forecast whose band (2, for gt) doesn't follow its operator.
+	r := fixtureRule(t, "forecast_seasonal_daily")
+	conds, _ := r.query("C").Model["conditions"].([]any)
+	entry, _ := conds[0].(map[string]any)
+	ev, _ := entry["evaluator"].(map[string]any)
+	ev["type"] = OpLT
+	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+		t.Errorf("band against operator: %v", err)
+	}
+	// Evaluate-as-zero marked, but query A has no default_zero().
+	r = fixtureRule(t, "threshold_basic")
+	r.NoDataState, r.Annotations["defaultZero"] = "OK", "true"
+	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+		t.Errorf("defaultZero without wrapper: %v", err)
+	}
+	// The untouched rules import.
+	for _, name := range []string{"forecast_seasonal_daily", "threshold_basic", "threshold_evaluate_as_zero"} {
+		if _, err := FromRules(fixtureRule(t, name), nil, 60, nil); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Every threshold JSNumber writes into an anomaly's math reads back.
+func TestImport_AnomalyThresholdNotation(t *testing.T) {
+	for _, v := range []float64{20, 0.5, 1e-7, -2.5e-8, 1e21, 1.5e+22, 123456789} {
+		s := Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Metrics{Query: "m"},
+			Detection: Detection{Type: TypeAnomaly, Algorithm: AnomalyAgile}, Condition: Condition{Threshold: &v}}
+		main, _, err := BuildRules(s, Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := FromRules(main, nil, 60, nil)
+		if err != nil {
+			t.Errorf("%v: %v", v, err)
+			continue
+		}
+		if got.Condition.Threshold == nil || *got.Condition.Threshold != v {
+			t.Errorf("%v read back as %v", v, got.Condition.Threshold)
+		}
+	}
+}
+
+// A literal the regex accepts but float64 can't hold is an import problem,
+// not a silently missing threshold.
+func TestImport_AnomalyThresholdOutOfRange(t *testing.T) {
+	v := 20.0
+	s := Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Metrics{Query: "m"},
+		Detection: Detection{Type: TypeAnomaly, Algorithm: AnomalyAgile}, Condition: Condition{Threshold: &v}}
+	main, _, err := BuildRules(s, Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := main.query("D")
+	d.Model["expression"] = "$B / $C * 100 > 1e999"
+	if _, err := FromRules(main, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "isn't a finite number") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestValidate_WarningContactPoints(t *testing.T) {
+	f := 1.0
+	for cp, want := range map[string]string{"team": "is also a custom label", "kfuse_policy": "reserved", "kfuse_policy_group": "reserved"} {
+		s := Spec{Stream: Metrics{Query: "m"}, Condition: Condition{Threshold: &f}, Labels: map[string]string{"team": "sre"},
+			Warning: &Warning{Threshold: 1, ContactPoints: []string{cp}}}
+		var all []string
+		for _, e := range s.Validate() {
+			all = append(all, e.Error())
+		}
+		joined := strings.Join(all, "\n")
+		if !strings.Contains(joined, `warning.contact_points: "`+cp+`"`) || !strings.Contains(joined, want) {
+			t.Errorf("%s: %q", cp, all)
+		}
+	}
+}

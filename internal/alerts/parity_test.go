@@ -1,0 +1,263 @@
+package alerts
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// The fixtures in testdata/firebird were written by firebird itself: its
+// alert editor's real submit (AlertCreateForm with the form stubbed to hand
+// over these values), buildAlertProvisionPayload, buildWarningPayload and
+// buildChangeExpr. They are the source of truth: when the Go output differs,
+// the Go code is wrong. The generator is tools/alert-fixtures (make
+// alert-fixtures FIREBIRD=<checkout>; see its README); testdata/firebird/
+// FIREBIRD_COMMIT names the firebird commit they came from.
+
+type fixtureTF struct {
+	Title     string            `json:"title"`
+	Folder    string            `json:"folder"`
+	Query     string            `json:"query"`
+	Detection map[string]any    `json:"detection"`
+	Condition fixtureCondition  `json:"condition"`
+	Window    string            `json:"window"`
+	Every     string            `json:"evaluate_every"`
+	NoData    string            `json:"no_data_state"`
+	ExecErr   string            `json:"exec_err_state"`
+	Warning   *fixtureWarning   `json:"warning"`
+	CPs       []string          `json:"contact_points"`
+	Labels    map[string]string `json:"labels"`
+	Summary   string            `json:"summary"`
+	Desc      string            `json:"description"`
+	Runbook   string            `json:"runbook_url"`
+	Paused    bool              `json:"is_paused"`
+}
+
+type fixtureCondition struct {
+	Reducer   string   `json:"reducer"`
+	Operator  string   `json:"operator"`
+	Threshold *float64 `json:"threshold"`
+	Recovery  *float64 `json:"recovery_threshold"`
+}
+
+type fixtureWarning struct {
+	Threshold float64  `json:"threshold"`
+	Recovery  *float64 `json:"recovery_threshold"`
+	CPs       []string `json:"contact_points"`
+}
+
+type fixture struct {
+	Name        string    `json:"name"`
+	MinStepSecs int64     `json:"minStepSecs"`
+	TF          fixtureTF `json:"tf"`
+	Expected    struct {
+		EvalInterval string          `json:"evalInterval"`
+		Main         json.RawMessage `json:"main"`
+		Warning      json.RawMessage `json:"warning"`
+	} `json:"expected"`
+}
+
+func str(m map[string]any, k string) string { s, _ := m[k].(string); return s }
+
+func (f fixture) spec(t *testing.T) Spec {
+	t.Helper()
+	tf := f.TF
+	s := Spec{
+		UID: "main-uid", WarningUID: "main-uid-w",
+		Title: tf.Title, FolderUID: tf.Folder,
+		Stream:        Metrics{Query: tf.Query},
+		Condition:     Condition{Reducer: tf.Condition.Reducer, Operator: tf.Condition.Operator, Threshold: tf.Condition.Threshold, Recovery: tf.Condition.Recovery},
+		Window:        tf.Window,
+		EvaluateEvery: tf.Every,
+		NoDataState:   tf.NoData,
+		ExecErrState:  tf.ExecErr,
+		ContactPoints: tf.CPs,
+		Labels:        tf.Labels,
+		Summary:       tf.Summary,
+		Description:   tf.Desc,
+		RunbookURL:    tf.Runbook,
+		IsPaused:      tf.Paused,
+	}
+	if d := tf.Detection; d != nil {
+		s.Detection = Detection{
+			Type:          str(d, "type"),
+			ChangeType:    str(d, "change_type"),
+			CompareTo:     str(d, "compare_to"),
+			Tolerance:     str(d, "tolerance"),
+			Algorithm:     str(d, "algorithm"),
+			Seasonality:   str(d, "seasonality"),
+			Duration:      str(d, "duration"),
+			Interval:      str(d, "interval"),
+			Bound:         str(d, "bound"),
+			Band:          str(d, "band"),
+			AnomalyWindow: str(d, "window"),
+		}
+	}
+	if w := tf.Warning; w != nil {
+		s.Warning = &Warning{Threshold: w.Threshold, Recovery: w.Recovery, ContactPoints: w.CPs}
+	}
+	// The created stamp is the time firebird ran; take it from the fixture.
+	var main struct {
+		Annotations map[string]string `json:"annotations"`
+	}
+	if err := json.Unmarshal(f.Expected.Main, &main); err != nil {
+		t.Fatal(err)
+	}
+	s.Created = main.Annotations["created"]
+	return s
+}
+
+func loadFixtures(t *testing.T) []fixture {
+	t.Helper()
+	paths, err := filepath.Glob("testdata/firebird/*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []fixture
+	for _, p := range paths {
+		if strings.HasSuffix(p, "change_exprs.json") {
+			continue
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f fixture
+		if err := json.Unmarshal(b, &f); err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+		out = append(out, f)
+	}
+	if len(out) < 30 {
+		t.Fatalf("only %d fixtures found", len(out))
+	}
+	return out
+}
+
+func asJSONValue(t *testing.T, v any) any {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func rawValue(t *testing.T, raw json.RawMessage) any {
+	t.Helper()
+	var out any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// diffJSON lists the paths where two decoded JSON values differ.
+func diffJSON(path string, a, b any) []string {
+	am, aok := a.(map[string]any)
+	bm, bok := b.(map[string]any)
+	if aok && bok {
+		keys := map[string]bool{}
+		for k := range am {
+			keys[k] = true
+		}
+		for k := range bm {
+			keys[k] = true
+		}
+		var sorted []string
+		for k := range keys {
+			sorted = append(sorted, k)
+		}
+		sort.Strings(sorted)
+		var out []string
+		for _, k := range sorted {
+			out = append(out, diffJSON(path+"."+k, am[k], bm[k])...)
+		}
+		return out
+	}
+	as, aok := a.([]any)
+	bs, bok := b.([]any)
+	if aok && bok && len(as) == len(bs) {
+		var out []string
+		for i := range as {
+			out = append(out, diffJSON(path+"["+itoa(int64(i))+"]", as[i], bs[i])...)
+		}
+		return out
+	}
+	if !reflect.DeepEqual(a, b) {
+		ab, _ := json.Marshal(a)
+		bb, _ := json.Marshal(b)
+		return []string{path + ": go " + string(ab) + " firebird " + string(bb)}
+	}
+	return nil
+}
+
+func TestParity_FirebirdFixtures(t *testing.T) {
+	for _, f := range loadFixtures(t) {
+		t.Run(f.Name, func(t *testing.T) {
+			s := f.spec(t)
+			if errs := s.Validate(); len(errs) > 0 {
+				t.Fatalf("spec invalid: %v", errs)
+			}
+			main, warning, err := BuildRules(s, Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := s.withDefaults().EvaluateEvery; got != f.Expected.EvalInterval {
+				t.Errorf("evaluate_every = %q, firebird %q", got, f.Expected.EvalInterval)
+			}
+			for _, d := range diffJSON("main", asJSONValue(t, main), rawValue(t, f.Expected.Main)) {
+				t.Error(d)
+			}
+			wantWarning := rawValue(t, f.Expected.Warning)
+			switch {
+			case wantWarning == nil && warning != nil:
+				t.Error("built a warning rule firebird doesn't write")
+			case wantWarning != nil && warning == nil:
+				t.Error("no warning rule; firebird writes one")
+			case wantWarning != nil:
+				for _, d := range diffJSON("warning", asJSONValue(t, warning), wantWarning) {
+					t.Error(d)
+				}
+			}
+		})
+	}
+}
+
+func TestParity_ChangeExprs(t *testing.T) {
+	b, err := os.ReadFile("testdata/firebird/change_exprs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Expr      string  `json:"expr"`
+		Type      string  `json:"type"`
+		Period    string  `json:"period"`
+		Built     string  `json:"built"`
+		Rejection *string `json:"rejection"`
+	}
+	if err := json.Unmarshal(b, &cases); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		if got := BuildChangeExpr(c.Expr, c.Type, c.Period); got != c.Built {
+			t.Errorf("BuildChangeExpr(%q, %s, %s)\n   go       %q\n   firebird %q", c.Expr, c.Type, c.Period, got, c.Built)
+		}
+		want := ""
+		if c.Rejection != nil {
+			want = *c.Rejection
+		}
+		got := ChangeExprRejection(c.Expr, c.Period)
+		if (got == "") != (want == "") || (strings.Contains(want, "can't add") && got != want) {
+			t.Errorf("ChangeExprRejection(%q, %s)\n   go       %q\n   firebird %q", c.Expr, c.Period, got, want)
+		}
+	}
+}

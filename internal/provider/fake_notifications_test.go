@@ -76,6 +76,9 @@ type fakeNotifications struct {
 	// rulePutManagedBy records, per rule uid, the X-Kloudfuse-Managed-By
 	// header of the last PUT ("" when absent).
 	rulePutManagedBy map[string]string
+
+	// alertState is the alert-rule side (fake_alerts_test.go).
+	alertState *fakeAlerts
 }
 
 func newFakeNotifications() *fakeNotifications {
@@ -153,7 +156,16 @@ func (f *fakeUMS) serveProvisioning(w http.ResponseWriter, r *http.Request, seg 
 	case "policies":
 		n.servePolicies(w, r)
 	case "alert-rules":
+		if len(seg) == 2 && n.serveAlertRule(w, r, seg[1], f.umsUnmark) {
+			return
+		}
 		n.serveAlertRules(w, r, seg[1:])
+	case "folder":
+		if len(seg) != 4 || seg[2] != "rule-groups" {
+			f.unexpected(w, r)
+			return
+		}
+		f.serveRuleGroup(w, r, seg[1], seg[3])
 	case "mute-timings":
 		n.serveMuteTimings(w, r, seg[1:])
 	default:

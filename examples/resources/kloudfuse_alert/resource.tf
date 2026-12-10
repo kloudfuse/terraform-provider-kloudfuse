@@ -1,0 +1,83 @@
+resource "kloudfuse_folder" "sre" {
+  title = "SRE"
+}
+
+# A threshold alert with a warning tier: "High CPU" pages oncall above 90%
+# (and resolves below 80%); "High CPU [Warning]" notifies Slack above 75%.
+resource "kloudfuse_alert" "cpu" {
+  title  = "High CPU"
+  folder = kloudfuse_folder.sre.uid
+
+  metrics {
+    query = "avg by (host) (rate(node_cpu_seconds_total{mode!=\"idle\"}[$__rate_interval])) * 100"
+  }
+
+  condition {
+    reducer            = "mean"
+    operator           = "gt"
+    threshold          = 90
+    recovery_threshold = 80
+  }
+
+  warning {
+    threshold      = 75
+    contact_points = [kloudfuse_contact_point.slack.name]
+  }
+
+  window         = "10m"
+  evaluate_every = "1m"
+
+  contact_points = [kloudfuse_contact_point.oncall.name]
+  labels         = { team = "sre" }
+  summary        = "CPU above 90% on {{ $labels.host }}"
+  runbook_url    = "https://runbooks.example.com/high-cpu"
+}
+
+# Anomaly detection: fire when more than 20% of the last hour's points fall
+# above the band a daily-seasonal model expects.
+resource "kloudfuse_alert" "traffic" {
+  title  = "Unusual request rate"
+  folder = kloudfuse_folder.sre.uid
+
+  metrics {
+    query = "sum(rate(http_requests_total[$__rate_interval]))"
+  }
+
+  anomaly {
+    algorithm   = "robust"
+    seasonality = "daily"
+    band        = "upper"
+    bound       = "2"
+  }
+
+  condition {
+    threshold = 20
+  }
+
+  window         = "1h"
+  evaluate_every = "5m"
+  contact_points = [kloudfuse_contact_point.oncall.name]
+}
+
+# Forecast: warn a day before a disk fills up.
+resource "kloudfuse_alert" "disk" {
+  title  = "Disk filling up"
+  folder = kloudfuse_folder.sre.uid
+
+  metrics {
+    query = "max by (instance) (node_filesystem_avail_bytes{mountpoint=\"/\"})"
+  }
+
+  forecast {
+    algorithm = "linear"
+    duration  = "1d"
+  }
+
+  condition {
+    operator  = "lt"
+    threshold = 0
+  }
+
+  evaluate_every = "15m"
+  contact_points = [kloudfuse_contact_point.oncall.name]
+}

@@ -1,0 +1,1404 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/alerts"
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+var (
+	_ resource.Resource                   = &AlertResource{}
+	_ resource.ResourceWithConfigure      = &AlertResource{}
+	_ resource.ResourceWithImportState    = &AlertResource{}
+	_ resource.ResourceWithModifyPlan     = &AlertResource{}
+	_ resource.ResourceWithValidateConfig = &AlertResource{}
+)
+
+// NewAlertResource returns the kloudfuse_alert resource.
+func NewAlertResource() resource.Resource { return &AlertResource{} }
+
+// AlertResource manages an alert rule written exactly as the Kloudfuse alert
+// editor writes it (internal/alerts), so it reopens in the editor. Each
+// alert lives in a rule group of its own, tf_<uid>, with its warning child.
+type AlertResource struct {
+	client *client.Client
+}
+
+// AlertResourceModel is the resource's state.
+type AlertResourceModel struct {
+	ID            types.String         `tfsdk:"id"`
+	UID           types.String         `tfsdk:"uid"`
+	WarningUID    types.String         `tfsdk:"warning_uid"`
+	Title         types.String         `tfsdk:"title"`
+	Folder        types.String         `tfsdk:"folder"`
+	Metrics       *AlertMetricsModel   `tfsdk:"metrics"`
+	Change        *AlertChangeModel    `tfsdk:"change"`
+	Outliers      *AlertOutliersModel  `tfsdk:"outliers"`
+	Forecast      *AlertForecastModel  `tfsdk:"forecast"`
+	Anomaly       *AlertAnomalyModel   `tfsdk:"anomaly"`
+	Condition     *AlertConditionModel `tfsdk:"condition"`
+	Window        types.String         `tfsdk:"window"`
+	EvaluateEvery types.String         `tfsdk:"evaluate_every"`
+	NoDataState   types.String         `tfsdk:"no_data_state"`
+	ExecErrState  types.String         `tfsdk:"exec_err_state"`
+	Warning       *AlertWarningModel   `tfsdk:"warning"`
+	ContactPoints types.Set            `tfsdk:"contact_points"`
+	Labels        types.Map            `tfsdk:"labels"`
+	Summary       types.String         `tfsdk:"summary"`
+	Description   types.String         `tfsdk:"description"`
+	RunbookURL    types.String         `tfsdk:"runbook_url"`
+	IsPaused      types.Bool           `tfsdk:"is_paused"`
+	InSync        types.Bool           `tfsdk:"in_sync"`
+	Managed       types.Bool           `tfsdk:"managed"`
+
+	NotificationSettings        *AlertNotificationSettingsModel `tfsdk:"notification_settings"`
+	MissingSeriesEvalsToResolve types.Int64                     `tfsdk:"missing_series_evals_to_resolve"`
+}
+
+// AlertNotificationSettingsModel is Grafana's simplified routing.
+type AlertNotificationSettingsModel struct {
+	Receiver            types.String `tfsdk:"receiver"`
+	GroupBy             types.List   `tfsdk:"group_by"`
+	GroupWait           types.String `tfsdk:"group_wait"`
+	GroupInterval       types.String `tfsdk:"group_interval"`
+	RepeatInterval      types.String `tfsdk:"repeat_interval"`
+	MuteTimeIntervals   types.List   `tfsdk:"mute_time_intervals"`
+	ActiveTimeIntervals types.List   `tfsdk:"active_time_intervals"`
+}
+
+// AlertMetricsModel is the metrics stream block.
+type AlertMetricsModel struct {
+	Query types.String `tfsdk:"query"`
+}
+
+// AlertChangeModel is the change detection block.
+type AlertChangeModel struct {
+	Type      types.String `tfsdk:"type"`
+	CompareTo types.String `tfsdk:"compare_to"`
+}
+
+// AlertOutliersModel is the outliers detection block.
+type AlertOutliersModel struct {
+	Tolerance types.String `tfsdk:"tolerance"`
+}
+
+// AlertForecastModel is the forecast detection block.
+type AlertForecastModel struct {
+	Algorithm   types.String `tfsdk:"algorithm"`
+	Duration    types.String `tfsdk:"duration"`
+	Seasonality types.String `tfsdk:"seasonality"`
+	Interval    types.String `tfsdk:"interval"`
+}
+
+// AlertAnomalyModel is the anomaly detection block.
+type AlertAnomalyModel struct {
+	Algorithm   types.String `tfsdk:"algorithm"`
+	Bound       types.String `tfsdk:"bound"`
+	Band        types.String `tfsdk:"band"`
+	Window      types.String `tfsdk:"window"`
+	Seasonality types.String `tfsdk:"seasonality"`
+}
+
+// AlertConditionModel is the condition block.
+type AlertConditionModel struct {
+	Reducer           types.String  `tfsdk:"reducer"`
+	Operator          types.String  `tfsdk:"operator"`
+	Threshold         types.Float64 `tfsdk:"threshold"`
+	RecoveryThreshold types.Float64 `tfsdk:"recovery_threshold"`
+}
+
+// AlertWarningModel is the warning tier block.
+type AlertWarningModel struct {
+	Threshold         types.Float64 `tfsdk:"threshold"`
+	RecoveryThreshold types.Float64 `tfsdk:"recovery_threshold"`
+	ContactPoints     types.Set     `tfsdk:"contact_points"`
+}
+
+func (r *AlertResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_alert"
+}
+
+var alertUIDRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+func oneOf(values []string) validator.String { return stringvalidator.OneOf(values...) }
+
+func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
+	durations := func(list []string) string { return "`" + strings.Join(list, "`, `") + "`" }
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "An alert rule, written exactly as the Kloudfuse alert editor writes it, so it can be " +
+			"opened and inspected in the editor. The query comes from one stream block (`metrics` in this release) " +
+			"and is evaluated by one detection method: threshold (no detection block), `change`, `outliers`, " +
+			"`forecast` or `anomaly`. Each alert lives in a rule group of its own, `tf_<uid>`, together with its " +
+			"warning rule; `evaluate_every` is that group's interval. Contact points are selected by label " +
+			"(`<name>=\"true\"`), which is how a `kloudfuse_contact_point`'s route matches.",
+		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
+			"id": schema.StringAttribute{
+				MarkdownDescription: "Same as `uid`.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"uid": schema.StringAttribute{
+				MarkdownDescription: "The alert rule's uid. Generated if not set; changing it creates a new alert.",
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+					stringplanmodifier.RequiresReplaceIfConfigured(),
+				},
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(1, 38),
+					stringvalidator.RegexMatches(alertUIDRE, "may contain only letters, digits, \"-\" and \"_\""),
+				},
+			},
+			"warning_uid": schema.StringAttribute{
+				MarkdownDescription: "The warning rule's uid (`<uid>-w` for a warning Terraform created); null without a `warning` block.",
+				Computed:            true,
+			},
+			"title": schema.StringAttribute{
+				MarkdownDescription: "The alert's title. The warning rule is titled `<title> [Warning]`.",
+				Required:            true,
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+			},
+			"folder": schema.StringAttribute{
+				MarkdownDescription: "uid of the folder the alert is stored in. Changing it moves the alert.",
+				Required:            true,
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1), noSlash()},
+			},
+			"window": schema.StringAttribute{
+				MarkdownDescription: "How far back each evaluation looks (the editor's \"Over the last\"): " + durations(alerts.Windows) + ".",
+				Optional:            true,
+				Computed:            true,
+				Default:             stringdefault.StaticString("5m"),
+				Validators:          []validator.String{oneOf(alerts.Windows)},
+			},
+			"evaluate_every": schema.StringAttribute{
+				MarkdownDescription: "How often the alert is evaluated (the rule group's interval): " + durations(alerts.EvalIntervals) + ".",
+				Optional:            true,
+				Computed:            true,
+				Default:             stringdefault.StaticString("1m"),
+				Validators:          []validator.String{oneOf(alerts.EvalIntervals)},
+			},
+			"no_data_state": schema.StringAttribute{
+				MarkdownDescription: "State when the query returns no data: `NoData`, `Alerting`, `OK`, `KeepLast`, or " +
+					"`EvaluateAsZero` (threshold and outliers only: missing points count as 0).",
+				Optional:   true,
+				Computed:   true,
+				Default:    stringdefault.StaticString("NoData"),
+				Validators: []validator.String{oneOf(alerts.NoDataStates)},
+			},
+			"exec_err_state": schema.StringAttribute{
+				MarkdownDescription: "State when the query fails: `Error`, `Alerting`, `OK` or `KeepLast`.",
+				Optional:            true,
+				Computed:            true,
+				Default:             stringdefault.StaticString("Error"),
+				Validators:          []validator.String{oneOf(alerts.ExecErrStates)},
+			},
+			"contact_points": schema.SetAttribute{
+				MarkdownDescription: "Names of the contact points to notify. Each becomes the label `<name>=\"true\"`.",
+				ElementType:         types.StringType,
+				Optional:            true,
+				Computed:            true,
+				Default:             setdefault.StaticValue(types.SetValueMust(types.StringType, []attr.Value{})),
+			},
+			"labels": schema.MapAttribute{
+				MarkdownDescription: "Custom labels, attached to every alert the rule raises.",
+				ElementType:         types.StringType,
+				Optional:            true,
+				Computed:            true,
+				Default:             mapdefault.StaticValue(types.MapValueMust(types.StringType, map[string]attr.Value{})),
+			},
+			"summary": schema.StringAttribute{
+				MarkdownDescription: "One-line summary shown first on the alert and in notifications.",
+				Optional:            true,
+			},
+			"description": schema.StringAttribute{
+				MarkdownDescription: "Longer description of the alert.",
+				Optional:            true,
+			},
+			"runbook_url": schema.StringAttribute{
+				MarkdownDescription: "Link to the runbook.",
+				Optional:            true,
+			},
+			"is_paused": schema.BoolAttribute{
+				MarkdownDescription: "Pause evaluation (the warning rule pauses with it).",
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(false),
+			},
+			"notification_settings": schema.SingleNestedAttribute{
+				MarkdownDescription: "Grafana's simplified routing: the alert notifies `receiver` directly and the " +
+					"notification policy tree is skipped, so while this is set the `contact_points` labels don't route " +
+					"it. The alert editor writes it for a rule that names a direct receiver; import reads it so the " +
+					"first apply keeps that routing. The warning rule inherits it, unless `warning.contact_points` " +
+					"names anything other than this receiver alone. The durations are Prometheus durations " +
+					"(`30s`, `5m`, `1h30m`, `1d`) compared by value: Grafana reads them back in canonical form " +
+					"(`24h` as `1d`, `90m` as `1h30m`), which isn't a change.",
+				Optional: true,
+				Attributes: map[string]schema.Attribute{
+					"receiver": schema.StringAttribute{
+						MarkdownDescription: "Name of the contact point to notify.",
+						Required:            true,
+						Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+					},
+					"group_by": schema.ListAttribute{
+						MarkdownDescription: "Labels to group notifications by.",
+						ElementType:         types.StringType,
+						Optional:            true,
+					},
+					"group_wait": schema.StringAttribute{
+						MarkdownDescription: "How long to wait before the first notification of a group, e.g. `30s`.",
+						Optional:            true,
+					},
+					"group_interval": schema.StringAttribute{
+						MarkdownDescription: "How long to wait before notifying about new alerts in a group, e.g. `5m`.",
+						Optional:            true,
+					},
+					"repeat_interval": schema.StringAttribute{
+						MarkdownDescription: "How long to wait before repeating a notification, e.g. `4h`.",
+						Optional:            true,
+					},
+					"mute_time_intervals": schema.ListAttribute{
+						MarkdownDescription: "Names of mute timings during which notifications are muted.",
+						ElementType:         types.StringType,
+						Optional:            true,
+					},
+					"active_time_intervals": schema.ListAttribute{
+						MarkdownDescription: "Names of mute timings outside of which notifications are muted.",
+						ElementType:         types.StringType,
+						Optional:            true,
+					},
+				},
+			},
+			"missing_series_evals_to_resolve": schema.Int64Attribute{
+				MarkdownDescription: "How many consecutive evaluations a series must be missing before its alert " +
+					"resolves (the editor's \"Missing series evaluations to resolve\"). Grafana's default, 2, when not set.",
+				Optional:   true,
+				Validators: []validator.Int64{int64validator.AtLeast(1)},
+			},
+			"in_sync": schema.BoolAttribute{
+				MarkdownDescription: "Whether the rules in Grafana are the ones this configuration writes. Reads " +
+					"`false` when the query, detection, condition or warning tier was changed outside Terraform " +
+					"(for example in the alert editor); the next apply writes them back. An alert imported from the " +
+					"alert editor always reads `false` at first: the first apply moves it and its warning rule into " +
+					"the rule group `tf_<uid>`.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{planManagedTrue{}},
+			},
+		},
+		Blocks: map[string]schema.Block{
+			"metrics": schema.SingleNestedBlock{
+				MarkdownDescription: "The metrics stream: a PromQL query on the Kloudfuse metrics datasource. Required " +
+					"(it is the only stream in this release). Grafana variables such as `$__rate_interval` are allowed.",
+				Attributes: map[string]schema.Attribute{
+					"query": schema.StringAttribute{
+						MarkdownDescription: "The PromQL query, without detection wrappers.",
+						Optional:            true,
+					},
+				},
+			},
+			"change": schema.SingleNestedBlock{
+				MarkdownDescription: "Change detection: alert on the difference between now and `compare_to` ago.",
+				Attributes: map[string]schema.Attribute{
+					"type": schema.StringAttribute{
+						MarkdownDescription: "`change` (absolute) or `change_percent` (relative; 0.1 is 10%).",
+						Optional:            true, Computed: true,
+						Default:    stringdefault.StaticString(alerts.ChangeAbsolute),
+						Validators: []validator.String{oneOf([]string{alerts.ChangeAbsolute, alerts.ChangePercent})},
+					},
+					"compare_to": schema.StringAttribute{
+						MarkdownDescription: "How far back to compare: " + durations(alerts.ChangePeriods) + ".",
+						Optional:            true, Computed: true,
+						Default:    stringdefault.StaticString("1h"),
+						Validators: []validator.String{oneOf(alerts.ChangePeriods)},
+					},
+				},
+			},
+			"outliers": schema.SingleNestedBlock{
+				MarkdownDescription: "Outlier detection (DBSCAN): alert when a series departs from its peers. The " +
+					"condition has no threshold.",
+				Attributes: map[string]schema.Attribute{
+					"tolerance": schema.StringAttribute{
+						MarkdownDescription: "DBSCAN tolerance: " + durations(alerts.OutlierTolerances) + ".",
+						Optional:            true, Computed: true,
+						Default:    stringdefault.StaticString("0.6"),
+						Validators: []validator.String{oneOf(alerts.OutlierTolerances)},
+					},
+				},
+			},
+			"forecast": schema.SingleNestedBlock{
+				MarkdownDescription: "Forecast detection: alert when the projected value crosses the threshold within `duration`.",
+				Attributes: map[string]schema.Attribute{
+					"algorithm": schema.StringAttribute{
+						MarkdownDescription: "`linear` or `seasonal`. Required.",
+						Optional:            true,
+						Validators:          []validator.String{oneOf([]string{alerts.ForecastLinear, alerts.ForecastSeasonal})},
+					},
+					"duration": schema.StringAttribute{
+						MarkdownDescription: "Forecast horizon. Linear: " + durations(alerts.LinearForecastDurations) +
+							"; seasonal: " + durations(alerts.SeasonalForecastDurations) + ".",
+						Optional: true, Computed: true,
+						Default: stringdefault.StaticString("1d"),
+					},
+					"seasonality": schema.StringAttribute{
+						MarkdownDescription: "Seasonal only: `hourly`, `daily` (default) or `weekly`.",
+						Optional:            true,
+						Validators:          []validator.String{oneOf(alerts.Seasonalities)},
+					},
+					"interval": schema.StringAttribute{
+						MarkdownDescription: "Seasonal only: the spacing of the points fitted. Hourly: `5m`, `10m` " +
+							"(default); daily: `10m`, `20m` (default), `30m`; weekly: `30m`, `1h` (default), `90m`.",
+						Optional: true,
+					},
+				},
+			},
+			"anomaly": schema.SingleNestedBlock{
+				MarkdownDescription: "Anomaly detection: alert when more than `condition.threshold` percent of the " +
+					"window's points fall outside the expected band.",
+				Attributes: map[string]schema.Attribute{
+					"algorithm": schema.StringAttribute{
+						MarkdownDescription: "`basic` (rolling quantile), `agile` (SARIMA), `robust` (seasonal decompose) " +
+							"or `agile-robust` (Prophet). Required.",
+						Optional:   true,
+						Validators: []validator.String{oneOf(alerts.AnomalyAlgorithms)},
+					},
+					"bound": schema.StringAttribute{
+						MarkdownDescription: "Width of the expected band in standard deviations: `1`, `2` or `3`.",
+						Optional:            true, Computed: true,
+						Default:    stringdefault.StaticString("1"),
+						Validators: []validator.String{oneOf(alerts.AnomalyBounds)},
+					},
+					"band": schema.StringAttribute{
+						MarkdownDescription: "Which side counts: `both`, `upper` or `lower`.",
+						Optional:            true, Computed: true,
+						Default:    stringdefault.StaticString(alerts.BandBoth),
+						Validators: []validator.String{oneOf(alerts.AnomalyBands)},
+					},
+					"window": schema.StringAttribute{
+						MarkdownDescription: "`basic` and `robust` only: how much history counts as normal (default `5m`): " +
+							durations(alerts.AnomalyWindows) + ".",
+						Optional:   true,
+						Validators: []validator.String{oneOf(alerts.AnomalyWindows)},
+					},
+					"seasonality": schema.StringAttribute{
+						MarkdownDescription: "`robust` and `agile-robust` only: `hourly` (default), `daily` or `weekly`.",
+						Optional:            true,
+						Validators:          []validator.String{oneOf(alerts.Seasonalities)},
+					},
+				},
+			},
+			"condition": schema.SingleNestedBlock{
+				MarkdownDescription: "When the alert fires. Required.",
+				Attributes: map[string]schema.Attribute{
+					"reducer": schema.StringAttribute{
+						MarkdownDescription: "How each series' points reduce to one value: `last`, `mean`, `median`, " +
+							"`min`, `max`, `sum` or `count`. Not used by anomaly detection, which allows only the default.",
+						Optional: true, Computed: true,
+						Default:    stringdefault.StaticString("last"),
+						Validators: []validator.String{oneOf(alerts.Reducers)},
+					},
+					"operator": schema.StringAttribute{
+						MarkdownDescription: "`gt`, `lt`, `gte` or `lte`. Anomaly detection supports only `gt`.",
+						Optional:            true, Computed: true,
+						Default:    stringdefault.StaticString(alerts.OpGT),
+						Validators: []validator.String{oneOf(alerts.Operators)},
+					},
+					"threshold": schema.Float64Attribute{
+						MarkdownDescription: "The threshold. Required, except for outliers detection, which has none. " +
+							"For anomaly detection, the percentage of anomalous points.",
+						Optional: true,
+					},
+					"recovery_threshold": schema.Float64Attribute{
+						MarkdownDescription: "Threshold detection only: the alert resolves only once the value crosses back past this.",
+						Optional:            true,
+					},
+				},
+			},
+			"warning": schema.SingleNestedBlock{
+				MarkdownDescription: "A warning tier: a second rule, `<title> [Warning]`, with a less severe threshold: lower " +
+					"than the alert's for `gt`, higher for `lt`. Threshold detection with operator `gt` or `lt` only.",
+				Attributes: map[string]schema.Attribute{
+					"threshold": schema.Float64Attribute{
+						MarkdownDescription: "The warning threshold, less severe than the alert's: lower for `gt`, higher for `lt`. Required in the block.",
+						Optional:            true,
+					},
+					"recovery_threshold": schema.Float64Attribute{
+						MarkdownDescription: "The warning's recovery threshold.",
+						Optional:            true,
+					},
+					"contact_points": schema.SetAttribute{
+						MarkdownDescription: "Contact points for the warning; the alert's own when not set.",
+						ElementType:         types.StringType,
+						Optional:            true,
+					},
+				},
+			},
+		},
+	}
+}
+
+func (r *AlertResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	c, ok := req.ProviderData.(*client.Client)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected provider data",
+			fmt.Sprintf("Expected *client.Client, got %T. Please report this issue.", req.ProviderData))
+		return
+	}
+	r.client = c
+}
+
+// --- model <-> spec ---
+
+func strVal(s types.String) string {
+	if s.IsNull() || s.IsUnknown() {
+		return ""
+	}
+	return s.ValueString()
+}
+
+func floatPtr(f types.Float64) *float64 {
+	if f.IsNull() || f.IsUnknown() {
+		return nil
+	}
+	v := f.ValueFloat64()
+	return &v
+}
+
+// unknown reports whether any of the values is unknown.
+// unknown reports whether any value is unknown, or is a collection holding
+// an unknown element (a set or map built from references to resources not
+// created yet, e.g. contact_points = [kloudfuse_contact_point.x.name]).
+func unknown(values ...attr.Value) bool {
+	for _, v := range values {
+		if v == nil {
+			continue
+		}
+		if v.IsUnknown() {
+			return true
+		}
+		var elems []attr.Value
+		switch c := v.(type) {
+		case types.Set:
+			elems = c.Elements()
+		case types.List:
+			elems = c.Elements()
+		case types.Map:
+			for _, e := range c.Elements() {
+				elems = append(elems, e)
+			}
+		}
+		if unknown(elems...) {
+			return true
+		}
+	}
+	return false
+}
+
+// spec builds the alert spec. ok is false when a value it needs is unknown.
+func (m *AlertResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) (alerts.Spec, bool) {
+	vals := []attr.Value{m.UID, m.Title, m.Folder, m.Window, m.EvaluateEvery, m.NoDataState, m.ExecErrState,
+		m.ContactPoints, m.Labels, m.Summary, m.Description, m.RunbookURL, m.IsPaused}
+	s := alerts.Spec{
+		UID:           strVal(m.UID),
+		WarningUID:    strVal(m.WarningUID),
+		Title:         strVal(m.Title),
+		FolderUID:     strVal(m.Folder),
+		Window:        strVal(m.Window),
+		EvaluateEvery: strVal(m.EvaluateEvery),
+		NoDataState:   strVal(m.NoDataState),
+		ExecErrState:  strVal(m.ExecErrState),
+		Summary:       strVal(m.Summary),
+		Description:   strVal(m.Description),
+		RunbookURL:    strVal(m.RunbookURL),
+		IsPaused:      m.IsPaused.ValueBool(),
+		ContactPoints: sortedStrings(ctx, m.ContactPoints, diags),
+		Labels:        map[string]string{},
+	}
+	if !unknown(m.Labels) && !m.Labels.IsNull() {
+		diags.Append(m.Labels.ElementsAs(ctx, &s.Labels, false)...)
+	}
+	if m.Metrics != nil {
+		vals = append(vals, m.Metrics.Query)
+		if !m.Metrics.Query.IsNull() {
+			s.Stream = alerts.Metrics{Query: strVal(m.Metrics.Query)}
+		}
+	}
+	s.Detection.Type = alerts.TypeThreshold
+	switch {
+	case m.Change != nil:
+		vals = append(vals, m.Change.Type, m.Change.CompareTo)
+		s.Detection = alerts.Detection{Type: alerts.TypeChange, ChangeType: strVal(m.Change.Type), CompareTo: strVal(m.Change.CompareTo)}
+	case m.Outliers != nil:
+		vals = append(vals, m.Outliers.Tolerance)
+		s.Detection = alerts.Detection{Type: alerts.TypeOutliers, Tolerance: strVal(m.Outliers.Tolerance)}
+	case m.Forecast != nil:
+		f := m.Forecast
+		vals = append(vals, f.Algorithm, f.Duration, f.Seasonality, f.Interval)
+		s.Detection = alerts.Detection{Type: alerts.TypeForecast, Algorithm: strVal(f.Algorithm), Duration: strVal(f.Duration),
+			Seasonality: strVal(f.Seasonality), Interval: strVal(f.Interval)}
+	case m.Anomaly != nil:
+		a := m.Anomaly
+		vals = append(vals, a.Algorithm, a.Bound, a.Band, a.Window, a.Seasonality)
+		s.Detection = alerts.Detection{Type: alerts.TypeAnomaly, Algorithm: strVal(a.Algorithm), Bound: strVal(a.Bound),
+			Band: strVal(a.Band), AnomalyWindow: strVal(a.Window), Seasonality: strVal(a.Seasonality)}
+	}
+	if c := m.Condition; c != nil {
+		vals = append(vals, c.Reducer, c.Operator, c.Threshold, c.RecoveryThreshold)
+		s.Condition = alerts.Condition{Reducer: strVal(c.Reducer), Operator: strVal(c.Operator),
+			Threshold: floatPtr(c.Threshold), Recovery: floatPtr(c.RecoveryThreshold)}
+	}
+	if n := m.NotificationSettings; n != nil {
+		vals = append(vals, n.Receiver, n.GroupBy, n.GroupWait, n.GroupInterval, n.RepeatInterval, n.MuteTimeIntervals, n.ActiveTimeIntervals)
+		s.NotificationSettings = &alerts.NotificationSettings{
+			Receiver: strVal(n.Receiver), GroupBy: listStrings(ctx, n.GroupBy, diags),
+			GroupWait: strVal(n.GroupWait), GroupInterval: strVal(n.GroupInterval), RepeatInterval: strVal(n.RepeatInterval),
+			MuteTimeIntervals: listStrings(ctx, n.MuteTimeIntervals, diags), ActiveTimeIntervals: listStrings(ctx, n.ActiveTimeIntervals, diags),
+		}
+	}
+	vals = append(vals, m.MissingSeriesEvalsToResolve)
+	if v := m.MissingSeriesEvalsToResolve; !v.IsNull() && !v.IsUnknown() {
+		n := v.ValueInt64()
+		s.MissingSeriesEvalsToResolve = &n
+	}
+	if w := m.Warning; w != nil {
+		vals = append(vals, w.Threshold, w.RecoveryThreshold, w.ContactPoints)
+		s.Warning = &alerts.Warning{Threshold: w.Threshold.ValueFloat64(), Recovery: floatPtr(w.RecoveryThreshold),
+			ContactPoints: setStrings(ctx, w.ContactPoints, diags)}
+		sort.Strings(s.Warning.ContactPoints)
+	}
+	return s, !unknown(vals...)
+}
+
+// listStrings returns a list's known elements; nil when null or unknown.
+func listStrings(ctx context.Context, l types.List, diags *diag.Diagnostics) []string {
+	if l.IsNull() || unknown(l) {
+		return nil
+	}
+	var out []string
+	diags.Append(l.ElementsAs(ctx, &out, false)...)
+	return out
+}
+
+// optionalList is a list of ss, null when empty.
+func optionalList(ss []string) types.List {
+	if len(ss) == 0 {
+		return types.ListNull(types.StringType)
+	}
+	vals := make([]attr.Value, len(ss))
+	for i, v := range ss {
+		vals[i] = types.StringValue(v)
+	}
+	return types.ListValueMust(types.StringType, vals)
+}
+
+func optionalString(s string) types.String {
+	if s == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(s)
+}
+
+func optionalFloat(f *float64) types.Float64 {
+	if f == nil {
+		return types.Float64Null()
+	}
+	return types.Float64Value(*f)
+}
+
+func stringMapOf(m map[string]string) types.Map {
+	vals := make(map[string]attr.Value, len(m))
+	for k, v := range m {
+		vals[k] = types.StringValue(v)
+	}
+	return types.MapValueMust(types.StringType, vals)
+}
+
+// fromSpec sets every spec attribute from s (import). Detection settings
+// equal to their editor default are left unset when the schema has no
+// default for them, so a configuration that omits them matches.
+func (m *AlertResourceModel) fromSpec(s alerts.Spec) {
+	m.ID, m.UID = types.StringValue(s.UID), types.StringValue(s.UID)
+	m.WarningUID = types.StringNull()
+	if s.Warning != nil {
+		m.WarningUID = types.StringValue(s.WarningUID)
+	}
+	m.Title, m.Folder = types.StringValue(s.Title), types.StringValue(s.FolderUID)
+	m.Window, m.EvaluateEvery = types.StringValue(s.Window), types.StringValue(s.EvaluateEvery)
+	m.NoDataState, m.ExecErrState = types.StringValue(s.NoDataState), types.StringValue(s.ExecErrState)
+	m.ContactPoints = stringSetOf(s.ContactPoints)
+	m.Labels = stringMapOf(s.Labels)
+	m.Summary, m.Description, m.RunbookURL = optionalString(s.Summary), optionalString(s.Description), optionalString(s.RunbookURL)
+	m.IsPaused = types.BoolValue(s.IsPaused)
+	m.NotificationSettings = nil
+	if n := s.NotificationSettings; n != nil {
+		m.NotificationSettings = &AlertNotificationSettingsModel{
+			Receiver: types.StringValue(n.Receiver), GroupBy: optionalList(n.GroupBy),
+			GroupWait: optionalString(n.GroupWait), GroupInterval: optionalString(n.GroupInterval), RepeatInterval: optionalString(n.RepeatInterval),
+			MuteTimeIntervals: optionalList(n.MuteTimeIntervals), ActiveTimeIntervals: optionalList(n.ActiveTimeIntervals),
+		}
+	}
+	m.MissingSeriesEvalsToResolve = types.Int64Null()
+	if v := s.MissingSeriesEvalsToResolve; v != nil {
+		m.MissingSeriesEvalsToResolve = types.Int64Value(*v)
+	}
+	if q, ok := s.Stream.(alerts.Metrics); ok {
+		m.Metrics = &AlertMetricsModel{Query: types.StringValue(q.Query)}
+	}
+	m.Change, m.Outliers, m.Forecast, m.Anomaly = nil, nil, nil, nil
+	d := s.Detection
+	switch d.Type {
+	case alerts.TypeChange:
+		m.Change = &AlertChangeModel{Type: types.StringValue(d.ChangeType), CompareTo: types.StringValue(d.CompareTo)}
+	case alerts.TypeOutliers:
+		m.Outliers = &AlertOutliersModel{Tolerance: types.StringValue(d.Tolerance)}
+	case alerts.TypeForecast:
+		season := d.Seasonality
+		if season == alerts.Daily {
+			season = ""
+		}
+		m.Forecast = &AlertForecastModel{Algorithm: types.StringValue(d.Algorithm), Duration: types.StringValue(d.Duration),
+			Seasonality: optionalString(season), Interval: optionalString(d.Interval)}
+	case alerts.TypeAnomaly:
+		window, season := d.AnomalyWindow, d.Seasonality
+		if window == "5m" {
+			window = ""
+		}
+		if season == alerts.Hourly {
+			season = ""
+		}
+		m.Anomaly = &AlertAnomalyModel{Algorithm: types.StringValue(d.Algorithm), Bound: types.StringValue(d.Bound),
+			Band: types.StringValue(d.Band), Window: optionalString(window), Seasonality: optionalString(season)}
+	}
+	c := s.Condition
+	m.Condition = &AlertConditionModel{Reducer: types.StringValue(c.Reducer), Operator: types.StringValue(c.Operator),
+		Threshold: optionalFloat(c.Threshold), RecoveryThreshold: optionalFloat(c.Recovery)}
+	m.Warning = nil
+	if w := s.Warning; w != nil {
+		cps := types.SetNull(types.StringType)
+		if len(w.ContactPoints) > 0 {
+			cps = stringSetOf(w.ContactPoints)
+		}
+		m.Warning = &AlertWarningModel{Threshold: types.Float64Value(w.Threshold), RecoveryThreshold: optionalFloat(w.Recovery), ContactPoints: cps}
+	}
+}
+
+// --- validation and planning ---
+
+func (r *AlertResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m AlertResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if m.Metrics == nil || m.Metrics.Query.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("metrics"), "Missing stream block",
+			"An alert needs exactly one stream block with its query: metrics { query = \"...\" }.")
+	}
+	if m.Condition == nil {
+		resp.Diagnostics.AddAttributeError(path.Root("condition"), "Missing condition block",
+			"An alert needs a condition block, e.g. condition { operator = \"gt\" threshold = 90 }.")
+	}
+	var detections []string
+	for name, set := range map[string]bool{"change": m.Change != nil, "outliers": m.Outliers != nil, "forecast": m.Forecast != nil, "anomaly": m.Anomaly != nil} {
+		if set {
+			detections = append(detections, name)
+		}
+	}
+	sort.Strings(detections)
+	if len(detections) > 1 {
+		resp.Diagnostics.AddError("Conflicting detection blocks",
+			fmt.Sprintf("At most one detection block may be set (none means threshold); found %s.", strings.Join(detections, ", ")))
+	}
+	if m.Forecast != nil && m.Forecast.Algorithm.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("forecast").AtName("algorithm"), "Missing forecast algorithm",
+			"Set algorithm to \"linear\" or \"seasonal\".")
+	}
+	if m.Anomaly != nil && m.Anomaly.Algorithm.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("anomaly").AtName("algorithm"), "Missing anomaly algorithm",
+			"Set algorithm to \"basic\", \"agile\", \"robust\" or \"agile-robust\".")
+	}
+	// The default, "last", is allowed: state holds it for every alert, so
+	// `terraform plan -generate-config-out` writes it for anomaly alerts too.
+	if m.Anomaly != nil && m.Condition != nil && !m.Condition.Reducer.IsNull() && !m.Condition.Reducer.IsUnknown() &&
+		m.Condition.Reducer.ValueString() != "last" {
+		resp.Diagnostics.AddAttributeError(path.Root("condition").AtName("reducer"), "Reducer not used by anomaly detection",
+			"Anomaly detection counts anomalous points (a sum over a count); remove condition.reducer.")
+	}
+	if m.Warning != nil && m.Warning.Threshold.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("warning").AtName("threshold"), "Missing warning threshold",
+			"A warning block needs a threshold.")
+	}
+	if !m.Labels.IsNull() && !unknown(m.Labels) {
+		var labels map[string]string
+		resp.Diagnostics.Append(m.Labels.ElementsAs(ctx, &labels, false)...)
+		cps := setStrings(ctx, m.ContactPoints, &resp.Diagnostics)
+		for k := range labels {
+			if k == "kfuse_policy" || k == "kfuse_policy_group" {
+				resp.Diagnostics.AddAttributeError(path.Root("labels"), "Reserved label",
+					fmt.Sprintf("The label %q is reserved for Kloudfuse's notification policies.", k))
+			}
+			for _, cp := range cps {
+				if cp == k {
+					resp.Diagnostics.AddAttributeError(path.Root("labels"), "Label collides with a contact point",
+						fmt.Sprintf("%q is a contact point, which is selected by the label %s=\"true\"; don't also set it in labels.", k, k))
+				}
+			}
+		}
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	s, ok := m.spec(ctx, &resp.Diagnostics)
+	if !ok || resp.Diagnostics.HasError() {
+		return
+	}
+	for _, err := range s.Validate() {
+		p, msg := specErrorPath(err)
+		resp.Diagnostics.AddAttributeError(p, "Invalid alert configuration", msg)
+	}
+}
+
+// specErrorPath maps "condition.threshold: message" to its attribute path.
+func specErrorPath(err error) (path.Path, string) {
+	attrPath, msg, ok := strings.Cut(err.Error(), ": ")
+	if !ok || strings.ContainsAny(attrPath, " \"") {
+		return path.Empty(), err.Error()
+	}
+	parts := strings.Split(attrPath, ".")
+	p := path.Root(parts[0])
+	for _, part := range parts[1:] {
+		p = p.AtName(part)
+	}
+	return p, msg
+}
+
+func (r *AlertResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requirePlanAvailable(ctx, r.client, "kloudfuse_alert", req, resp)
+	var plan AlertResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !plan.UID.IsUnknown() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), plan.UID)...)
+	}
+	// The warning rule keeps its uid while the block stays.
+	warningUID := types.StringNull()
+	if plan.Warning != nil {
+		var state AlertResourceModel
+		if !req.State.Raw.IsNull() {
+			resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		}
+		switch {
+		case !req.State.Raw.IsNull() && state.UID.Equal(plan.UID) && !state.WarningUID.IsNull() && !state.WarningUID.IsUnknown():
+			warningUID = state.WarningUID
+		case req.State.Raw.IsNull() || plan.UID.IsUnknown():
+			// Known at create: a warning rule left behind by a deleted main
+			// rule is taken back with its own uid.
+			warningUID = types.StringUnknown()
+		default:
+			warningUID = types.StringValue(alerts.WarningUID(plan.UID.ValueString()))
+		}
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("warning_uid"), warningUID)...)
+}
+
+// --- CRUD ---
+
+// alertRules are a spec's main rule and optional warning rule.
+type alertRules struct {
+	main    alerts.Rule
+	warning *alerts.Rule
+}
+
+func (r *AlertResource) build(ctx context.Context, s alerts.Spec) (alertRules, error) {
+	dsName := s.Stream.DatasourceName()
+	ds, err := r.client.DatasourceByName(ctx, dsName)
+	if err != nil {
+		return alertRules{}, fmt.Errorf("looking up the %s datasource: %w", dsName, err)
+	}
+	main, warning, err := alerts.BuildRules(s, alerts.Datasource{UID: ds.UID, Type: ds.Type, MinStepSecs: ds.MinStepSecs()})
+	if err != nil {
+		return alertRules{}, err
+	}
+	return alertRules{main, warning}, nil
+}
+
+// writeGroup writes the alert's rule group, tf_<uid>, in its folder.
+func (r *AlertResource) writeGroup(ctx context.Context, s alerts.Spec, rules alertRules) error {
+	list := []alerts.Rule{rules.main}
+	if rules.warning != nil {
+		list = append(list, *rules.warning)
+	}
+	group := alerts.GroupName(s.UID)
+	body := map[string]any{
+		"title":     group,
+		"folderUid": s.FolderUID,
+		"interval":  alerts.IntervalSeconds(s.EvaluateEvery),
+		"rules":     list,
+	}
+	return r.client.PutRuleGroup(ctx, s.FolderUID, group, body)
+}
+
+// getRule reads a rule by uid; nil when it doesn't exist.
+func (r *AlertResource) getRule(ctx context.Context, uid string) (*alerts.Rule, error) {
+	if uid == "" {
+		return nil, nil
+	}
+	var rule alerts.Rule
+	if err := r.client.GetAlertRuleInto(ctx, uid, &rule); err != nil {
+		if client.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &rule, nil
+}
+
+// foreignRules returns the titles of the group's rules that aren't ours.
+func foreignRules(g *client.RulerGroup, ours ...string) []string {
+	var out []string
+	if g == nil {
+		return nil
+	}
+	for _, rule := range g.Rules {
+		if !contains(ours, rule.GrafanaAlert.UID) {
+			out = append(out, fmt.Sprintf("%q", rule.GrafanaAlert.Title))
+		}
+	}
+	return out
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// checkUIDsFree adds an error when a rule already uses one of the uids.
+// orphanWarning returns this alert's warning rule left behind when its main
+// rule was deleted outside Terraform: a rule whose parentRuleUid names uid,
+// either at <uid>-w or in the alert's group tf_<uid> (an imported alert's
+// warning keeps the random uid the UI gave it).
+func (r *AlertResource) orphanWarning(ctx context.Context, uid, folderUID string) (*alerts.Rule, error) {
+	w, err := r.getRule(ctx, alerts.WarningUID(uid))
+	if err != nil {
+		return nil, err
+	}
+	if w != nil && w.Annotations["parentRuleUid"] == uid {
+		return w, nil
+	}
+	g, err := r.client.GetRulerGroup(ctx, folderUID, alerts.GroupName(uid))
+	if err != nil || g == nil {
+		return nil, err
+	}
+	for _, rule := range g.Rules {
+		if rule.Annotations["parentRuleUid"] == uid && rule.GrafanaAlert.UID != uid {
+			return r.getRule(ctx, rule.GrafanaAlert.UID)
+		}
+	}
+	return nil, nil
+}
+
+func (r *AlertResource) checkUIDsFree(ctx context.Context, op string, diags *diag.Diagnostics, uids ...string) bool {
+	for _, u := range uids {
+		if u == "" {
+			continue
+		}
+		existing, err := r.getRule(ctx, u)
+		if err != nil {
+			diags.AddError("Failed to "+op+" alert", err.Error())
+			return false
+		}
+		if existing != nil {
+			diags.AddError("Alert rule uid already in use",
+				fmt.Sprintf("An alert rule with uid %q already exists (%q, in folder %q). Writing this alert would "+
+					"overwrite it. To manage an existing alert with Terraform, import it: terraform import <address> <uid>; "+
+					"otherwise pick another uid.", u, existing.Title, existing.FolderUID))
+			return false
+		}
+	}
+	return true
+}
+
+// checkGroupOwned adds an error when the alert's group, tf_<uid> in
+// folderUID, holds a rule other than owned. A rule there whose
+// parentRuleUid is uid is this alert's warning (one added in the alert
+// editor has a uid of its own), and is owned too: the write replaces it.
+func (r *AlertResource) checkGroupOwned(ctx context.Context, op, folderUID, uid string, owned []string, diags *diag.Diagnostics) bool {
+	group := alerts.GroupName(uid)
+	g, err := r.client.GetRulerGroup(ctx, folderUID, group)
+	if err != nil {
+		diags.AddError("Failed to "+op+" alert", err.Error())
+		return false
+	}
+	if g != nil {
+		owned = append([]string(nil), owned...)
+		for _, rule := range g.Rules {
+			if rule.Annotations["parentRuleUid"] == uid {
+				owned = append(owned, rule.GrafanaAlert.UID)
+			}
+		}
+	}
+	if foreign := foreignRules(g, owned...); len(foreign) > 0 {
+		diags.AddError("Rule group already in use",
+			fmt.Sprintf("The rule group %q in folder %q already holds alert rules this alert doesn't own (%s), which "+
+				"writing it would delete. Terraform keeps each alert in a group of its own; pick another uid or folder, "+
+				"or move those rules.", group, folderUID, strings.Join(foreign, ", ")))
+		return false
+	}
+	return true
+}
+
+// deleteRule deletes a rule if it exists. (The AlertProxy answers a delete
+// of a missing rule with a 500, so existence is checked first.)
+func (r *AlertResource) deleteRule(ctx context.Context, uid string) error {
+	rule, err := r.getRule(ctx, uid)
+	if err != nil || rule == nil {
+		return err
+	}
+	return r.client.DeleteAlertRuleByUID(ctx, uid)
+}
+
+// removeRules takes the alert's rules out of a group: the whole group when
+// only they are in it. Besides uids, a rule there whose parentRuleUid is
+// parent is the alert's too: a warning added in the alert editor, which has
+// a uid of its own the state doesn't know.
+func (r *AlertResource) removeRules(ctx context.Context, folderUID, group, parent string, uids ...string) error {
+	g, err := r.client.GetRulerGroup(ctx, folderUID, group)
+	if err != nil || g == nil {
+		return err
+	}
+	uids = append([]string(nil), uids...)
+	for _, rule := range g.Rules {
+		if rule.Annotations["parentRuleUid"] == parent && !contains(uids, rule.GrafanaAlert.UID) {
+			uids = append(uids, rule.GrafanaAlert.UID)
+		}
+	}
+	if len(foreignRules(g, uids...)) == 0 {
+		return r.client.DeleteRuleGroup(ctx, folderUID, group)
+	}
+	for _, rule := range g.Rules {
+		if contains(uids, rule.GrafanaAlert.UID) {
+			if err := r.client.DeleteAlertRuleByUID(ctx, rule.GrafanaAlert.UID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan AlertResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Pick the uid here when none is configured, as folders do.
+	if plan.UID.IsUnknown() || plan.UID.IsNull() {
+		plan.UID = types.StringValue(newFolderUID())
+	}
+	uid := plan.UID.ValueString()
+	plan.ID = plan.UID
+	// The group write would move or replace any rule already using one of
+	// these uids, wherever it is, and delete whatever else the group holds:
+	// a new alert owns none of them. The one exception is this alert's own
+	// warning rule left behind when its main rule was deleted outside
+	// Terraform (parentRuleUid names this uid): recreating the alert takes
+	// it back, keeping its uid, or deletes it first when the configuration
+	// no longer has a warning (before anything is saved, so a failed delete
+	// is retried by the next apply rather than forgotten).
+	// Read-only checks first: an orphan exists only when the main rule is
+	// gone, so a live alert at this uid is refused before anything is
+	// deleted.
+	if !r.checkUIDsFree(ctx, "create", &resp.Diagnostics, uid) {
+		return
+	}
+	orphan, err := r.orphanWarning(ctx, uid, plan.Folder.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to create alert", err.Error())
+		return
+	}
+	var owned []string
+	if orphan != nil {
+		owned = []string{orphan.UID}
+	}
+	switch {
+	case plan.Warning != nil && orphan != nil:
+		plan.WarningUID = types.StringValue(orphan.UID)
+	case plan.Warning != nil:
+		plan.WarningUID = types.StringValue(alerts.WarningUID(uid))
+	default:
+		plan.WarningUID = types.StringNull()
+	}
+	s, _ := plan.spec(ctx, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	warningToCheck := strVal(plan.WarningUID)
+	if orphan != nil && warningToCheck == orphan.UID {
+		warningToCheck = ""
+	}
+	if !r.checkUIDsFree(ctx, "create", &resp.Diagnostics, warningToCheck) ||
+		!r.checkGroupOwned(ctx, "create", s.FolderUID, uid, owned, &resp.Diagnostics) {
+		return
+	}
+	// Only now, with every check passed: a left-behind warning the
+	// configuration no longer has is deleted before anything is saved, so a
+	// failed delete is retried by the next apply rather than forgotten.
+	if orphan != nil && plan.Warning == nil {
+		if err := r.deleteRule(ctx, orphan.UID); err != nil {
+			resp.Diagnostics.AddError("Failed to create alert",
+				fmt.Sprintf("The warning rule %q left behind by the deleted alert couldn't be removed: %s", orphan.UID, err))
+			return
+		}
+	}
+	s.Created = client.AlertCreatedStamp(time.Now())
+	rules, err := r.build(ctx, s)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to create alert", err.Error())
+		return
+	}
+	if err := r.writeGroup(ctx, s, rules); err != nil {
+		// The group PUT is idempotent: after a lost response, the rule
+		// either exists as written or not at all.
+		created, gerr := r.getRule(ctx, uid)
+		if !client.AmbiguousWrite(err) || gerr != nil || created == nil {
+			resp.Diagnostics.AddError("Failed to create alert", err.Error())
+			return
+		}
+	}
+	plan.InSync = types.BoolValue(true)
+	plan.Managed = r.lock(ctx, s.FolderUID, uid, strVal(plan.WarningUID), lockAfterCreate, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state AlertResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	uid := strVal(state.UID)
+	if uid == "" {
+		uid = strVal(state.ID)
+	}
+	main, err := r.getRule(ctx, uid)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read alert", err.Error())
+		return
+	}
+	if main == nil {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	importing := state.Title.IsNull()
+	// Enforced only on import: an alert already managed that a newer editor
+	// saved reads as out of sync, and the next apply writes this version
+	// back, rather than failing every plan in the workspace.
+	if err := alerts.CheckVersion(*main); err != nil {
+		if importing {
+			resp.Diagnostics.AddError("Unsupported alert rule", err.Error())
+			return
+		}
+		resp.Diagnostics.AddWarning("Alert saved by a newer alert editor", err.Error()+
+			". It reads as changed outside Terraform; the next apply writes it back as this provider writes it.")
+	}
+	var group struct {
+		Interval int64         `json:"interval"`
+		Rules    []alerts.Rule `json:"rules"`
+	}
+	if err := r.client.RuleGroupInto(ctx, main.FolderUID, main.RuleGroup, &group); err != nil && !client.IsNotFound(err) {
+		resp.Diagnostics.AddError("Failed to read the alert's rule group", err.Error())
+		return
+	}
+
+	var warning *alerts.Rule
+	if importing {
+		warning = alerts.FindWarningChild(group.Rules, uid)
+	} else if w := strVal(state.WarningUID); w != "" {
+		if warning, err = r.getRule(ctx, w); err != nil {
+			resp.Diagnostics.AddError("Failed to read the alert's warning rule", err.Error())
+			return
+		}
+	}
+
+	userTrue := map[string]bool{}
+	if !importing && !state.Labels.IsNull() && !state.Labels.IsUnknown() {
+		var labels map[string]string
+		resp.Diagnostics.Append(state.Labels.ElementsAs(ctx, &labels, false)...)
+		for k, v := range labels {
+			if v == "true" {
+				userTrue[k] = true
+			}
+		}
+	}
+	derived, derr := alerts.FromRules(*main, warning, group.Interval, userTrue)
+	if importing {
+		if derr != nil {
+			resp.Diagnostics.AddError("Can't import alert", derr.Error())
+			return
+		}
+		state.fromSpec(derived)
+	} else {
+		r.mergeDrift(&state, derived, *main, group.Interval)
+	}
+
+	// In sync when the rules are what the state's spec writes.
+	s, _ := state.spec(ctx, &resp.Diagnostics)
+	s.Created = main.Annotations["created"]
+	rules, err := r.build(ctx, s)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read alert", err.Error())
+		return
+	}
+	drift := alerts.Diff(rules.main, *main)
+	switch {
+	case rules.warning != nil && warning == nil:
+		drift = append(drift, "the warning rule is missing")
+	case rules.warning != nil:
+		drift = append(drift, alerts.Diff(*rules.warning, *warning)...)
+	}
+	if rules.warning == nil && alerts.FindWarningChild(group.Rules, uid) != nil {
+		drift = append(drift, "a warning rule was added")
+	}
+	// The group's interval, even one evaluate_every can't name.
+	if want := alerts.IntervalSeconds(strVal(state.EvaluateEvery)); main.RuleGroup == alerts.GroupName(uid) && group.Interval != want {
+		drift = append(drift, fmt.Sprintf("rule group interval: want %ds, have %ds", want, group.Interval))
+	}
+	state.InSync = types.BoolValue(len(drift) == 0)
+	switch {
+	case len(drift) > 0 && importing:
+		resp.Diagnostics.AddWarning("Imported alert will be rewritten by the next apply",
+			fmt.Sprintf("Alert %q isn't stored exactly as this provider writes it (%s). The first apply rewrites it, "+
+				"moving it and its warning rule into the rule group %q; an alert made in the alert editor always "+
+				"differs at least in its rule group.", uid, strings.Join(drift, "; "), alerts.GroupName(uid)))
+	case len(drift) > 0:
+		resp.Diagnostics.AddWarning("Alert changed outside Terraform",
+			fmt.Sprintf("Alert %q differs from its configuration (%s). The next apply writes it back.", uid, strings.Join(drift, "; ")))
+	}
+	state.Managed = r.readLock(ctx, main.FolderUID, uid, strVal(state.WarningUID), &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// mergeDrift copies into state the fields a change outside Terraform maps
+// back to: title, folder, labels and contact points, the annotations,
+// is_paused and evaluate_every. The rest shows up as in_sync = false.
+func (r *AlertResource) mergeDrift(state *AlertResourceModel, server alerts.Spec, main alerts.Rule, intervalSecs int64) {
+	state.Title = types.StringValue(main.Title)
+	state.Folder = types.StringValue(main.FolderUID)
+	state.IsPaused = types.BoolValue(main.IsPaused)
+	cps, labels := server.ContactPoints, server.Labels
+	if server.Labels == nil {
+		// FromRules failed before reading labels: split them here.
+		labels = map[string]string{}
+		for k, v := range main.Labels {
+			if k == "kfuse_policy" || k == "kfuse_policy_group" {
+				continue
+			}
+			if v == "true" {
+				cps = append(cps, k)
+			} else {
+				labels[k] = v
+			}
+		}
+	}
+	state.ContactPoints = stringSetOf(cps)
+	state.Labels = stringMapOf(labels)
+	ann := func(cur types.String, key string) types.String {
+		v := main.Annotations[key]
+		if v == "" && cur.IsNull() {
+			return cur
+		}
+		return types.StringValue(v)
+	}
+	state.Summary = ann(state.Summary, "summary")
+	state.Description = ann(state.Description, "description")
+	state.RunbookURL = ann(state.RunbookURL, "runbook_url")
+	every := ""
+	for _, e := range alerts.EvalIntervals {
+		if alerts.IntervalSeconds(e) == intervalSecs {
+			every = e
+		}
+	}
+	if every != "" {
+		state.EvaluateEvery = types.StringValue(every)
+	}
+}
+
+func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state AlertResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	uid := plan.UID.ValueString()
+	plan.ID = plan.UID
+	s, _ := plan.spec(ctx, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	current, err := r.getRule(ctx, uid)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to update alert", err.Error())
+		return
+	}
+	// The created stamp is kept, as the editor keeps it on an edit.
+	s.Created = client.AlertCreatedStamp(time.Now())
+	if current != nil && current.Annotations["created"] != "" {
+		s.Created = current.Annotations["created"]
+	}
+	rules, err := r.build(ctx, s)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to update alert", err.Error())
+		return
+	}
+	ours := []string{uid}
+	if w := strVal(state.WarningUID); w != "" {
+		ours = append(ours, w)
+	}
+	// The write replaces the destination group and moves any rule using a
+	// uid it names: only this alert's own rules may be there or use them.
+	if w := strVal(plan.WarningUID); w != "" && !contains(ours, w) && !r.checkUIDsFree(ctx, "update", &resp.Diagnostics, w) {
+		return
+	}
+	if !r.checkGroupOwned(ctx, "update", s.FolderUID, uid, ours, &resp.Diagnostics) {
+		return
+	}
+	if err := r.writeGroup(ctx, s, rules); err != nil {
+		resp.Diagnostics.AddError("Failed to update alert", err.Error())
+		return
+	}
+	// A folder move (or a group change made in the editor) leaves the old
+	// group behind when Grafana didn't move the rules with the write.
+	if current != nil && (current.FolderUID != s.FolderUID || current.RuleGroup != alerts.GroupName(uid)) {
+		if err := r.removeRules(ctx, current.FolderUID, current.RuleGroup, uid, ours...); err != nil {
+			resp.Diagnostics.AddError("Failed to clean up the alert's previous rule group", err.Error())
+			return
+		}
+	}
+	// A warning rule that is no longer configured, wherever it is.
+	if old := strVal(state.WarningUID); old != "" && old != strVal(plan.WarningUID) {
+		if err := r.deleteRule(ctx, old); err != nil {
+			resp.Diagnostics.AddError("Failed to delete the alert's warning rule", err.Error())
+			return
+		}
+	}
+	plan.InSync = types.BoolValue(true)
+	plan.Managed = r.lock(ctx, s.FolderUID, uid, strVal(plan.WarningUID), lockObject, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *AlertResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state AlertResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	uid := state.UID.ValueString()
+	ours := []string{uid}
+	if w := strVal(state.WarningUID); w != "" {
+		ours = append(ours, w)
+	}
+	main, err := r.getRule(ctx, uid)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to delete alert", err.Error())
+		return
+	}
+	folder, group := strVal(state.Folder), alerts.GroupName(uid)
+	if main != nil {
+		folder, group = main.FolderUID, main.RuleGroup
+	}
+	if err := r.removeRules(ctx, folder, group, uid, ours...); err != nil {
+		resp.Diagnostics.AddError("Failed to delete alert", err.Error())
+		return
+	}
+	// Rules that were somewhere else (moved in the editor).
+	for _, u := range ours {
+		if err := r.deleteRule(ctx, u); err != nil {
+			resp.Diagnostics.AddError("Failed to delete alert", err.Error())
+			return
+		}
+	}
+	// The markers go with the rules: user-mgmt-service unmarks deleted rules
+	// and groups.
+}
+
+// alertLocks are the markers of an alert: its group, its rule and its
+// warning rule.
+func alertLocks(folderUID, uid, warningUID string) [][2]string {
+	locks := [][2]string{
+		{client.ManagedTypeAlertRuleGroup, client.AlertRuleGroupKey(folderUID, alerts.GroupName(uid))},
+		{client.ManagedTypeAlertRule, uid},
+	}
+	if warningUID != "" {
+		locks = append(locks, [2]string{client.ManagedTypeAlertRule, warningUID})
+	}
+	return locks
+}
+
+// lock sets the alert's markers with lockAfterCreate or lockObject. (The
+// group write already marks them; this also covers an import, whose first
+// apply locks it.) A folder move's old group marker is user-mgmt-service's
+// to remove.
+func (r *AlertResource) lock(ctx context.Context, folderUID, uid, warningUID string,
+	set func(context.Context, *client.Client, string, string, *diag.Diagnostics) types.Bool, diags *diag.Diagnostics) types.Bool {
+	for _, l := range alertLocks(folderUID, uid, warningUID) {
+		if !set(ctx, r.client, l[0], l[1], diags).ValueBool() {
+			return types.BoolValue(false)
+		}
+	}
+	return types.BoolValue(true)
+}
+
+// readLock reports the alert as locked when its group and every rule are.
+func (r *AlertResource) readLock(ctx context.Context, folderUID, uid, warningUID string, diags *diag.Diagnostics) types.Bool {
+	for _, l := range alertLocks(folderUID, uid, warningUID) {
+		locked := readLocked(ctx, r.client, l[0], l[1], diags)
+		if !locked.ValueBool() {
+			return locked
+		}
+	}
+	return types.BoolValue(true)
+}
+
+func (r *AlertResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !alertUIDRE.MatchString(req.ID) || len(req.ID) > 40 {
+		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("%q isn't an alert rule uid.", req.ID))
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+}

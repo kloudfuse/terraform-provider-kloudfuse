@@ -1,0 +1,323 @@
+// @vitest-environment jsdom
+//
+// Generates the kloudfuse_alert parity fixtures
+// (internal/alerts/testdata/firebird) from firebird's own code. run.sh copies
+// this file into a firebird checkout at
+// src/screens/AlertCreate/tfParity.fixtures.test.tsx, runs it with vitest,
+// and removes it again; it is never committed to firebird.
+//
+// Each case goes through the alert editor's real submit (AlertCreateForm):
+// only Form is stubbed, and it submits just the fields the real layout shows,
+// as the real Form does. The payload saveAlert receives is then given the
+// group and uids the provider assigns, and the warning rule is built with
+// firebird's buildWarningPayload, as saveAlert builds it.
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import * as mocks from './alertCreateTestMocks'
+import { activateQueryParsers } from '@/test/activateQueryParsers'
+import type { FormValues } from '@/components/Form/types'
+import { layoutFieldNames } from '@/components/Form/useFormState'
+import { buildChangeExpr, changeExprRejection } from '@/domains/metrics/detectionExpr'
+
+const OUT = process.env.TF_ALERT_FIXTURES_OUT ?? ''
+
+const state = vi.hoisted(() => ({ overrides: {} as Record<string, unknown>, minStep: 15 }))
+const saveAlert = vi.hoisted(() => vi.fn(async (_args: unknown) => ({ uid: '' })))
+vi.mock('@/domains/alerts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/domains/alerts')>()),
+  fetchDatasourceStepSecs: async () => state.minStep,
+  resolveAlertDatasource: async () => ({ name: 'KfuseDatasource', type: 'prometheus', uid: 'kfuse-ds' }),
+  saveAlert,
+}))
+vi.mock('@/domains/folders/api', () => mocks.folderApi)
+vi.mock('@/domains/folders/useFolderCanEdit', () => mocks.folderCanEdit)
+vi.mock('@/contexts/ConfigContext', (importOriginal) => mocks.configContext(importOriginal))
+vi.mock('@/contexts/SettingsContext', (importOriginal) => mocks.settingsContext(importOriginal))
+vi.mock('@/contexts/ToastContext', () => mocks.toastContext)
+vi.mock('./AlertCreatePreview', () => mocks.alertCreatePreview)
+vi.mock('@/components/TimeRangePicker/TimeRangePicker', () => mocks.timeRangePicker)
+type Field = { visible?: (v: FormValues) => boolean }
+vi.mock('@/components/Form/Form', () => ({
+  // The real form submits only the fields its layout shows (getVisibleValues).
+  Form: ({ fields, layout, onChange, onSubmit, values }: { fields: Record<string, Field>; layout: never; onChange: (v: FormValues) => void; onSubmit: (v: FormValues) => void; values: FormValues }) => {
+    const visible = () => {
+      const out: FormValues = {}
+      for (const name of layoutFieldNames(layout)) {
+        const f = fields[name]
+        if (f && (f.visible ? f.visible(values) : true)) out[name] = values[name]
+      }
+      return out
+    }
+    return (
+      <>
+        <button onClick={() => onChange({ ...values, ...state.overrides })} type="button">Apply</button>
+        <button onClick={() => onSubmit(visible())} type="button">Create</button>
+      </>
+    )
+  },
+}))
+
+mocks.stubResizeObserver()
+
+const { AlertCreate } = await import('./AlertCreate')
+const alerts = await import('@/domains/alerts')
+
+beforeAll(activateQueryParsers)
+afterEach(cleanup)
+
+// A case in the provider's vocabulary (what the HCL says). parity_test.go
+// reads `tf` back into a spec.
+type TfCase = {
+  name: string
+  minStepSecs?: number
+  tf: {
+    title: string
+    folder: string
+    query: string
+    detection?: { type: string; [k: string]: unknown }
+    condition: { reducer?: string; operator?: string; threshold?: number; recovery_threshold?: number }
+    window?: string
+    evaluate_every?: string
+    no_data_state?: string
+    exec_err_state?: string
+    warning?: { threshold: number; recovery_threshold?: number; contact_points?: string[] }
+    contact_points?: string[]
+    labels?: Record<string, string>
+    summary?: string
+    description?: string
+    runbook_url?: string
+    is_paused?: boolean
+  }
+}
+
+const SEASON_ORDINAL: Record<string, string> = { hourly: '0', daily: '1', weekly: '2' }
+const SEASON_SECS: Record<string, string> = { hourly: '3600', daily: '86400', weekly: '604800' }
+const FORECAST_INTERVAL_DEFAULT: Record<string, number> = { hourly: 600, daily: 1200, weekly: 3600 }
+const durSecs = (d: string): number => {
+  const m = /^(\d+)([smh])$/.exec(d)
+  if (!m) throw new Error(d)
+  return Number(m[1]) * ({ s: 1, m: 60, h: 3600 } as Record<string, number>)[m[2]]
+}
+
+// The form values a user would pick for the same alert.
+const formValues = (c: TfCase): Record<string, unknown> => {
+  const t = c.tf
+  const d = t.detection ?? { type: 'threshold' }
+  const v: Record<string, unknown> = {
+    alertType: d.type,
+    contactPoints: t.contact_points ?? [],
+    description: t.description ?? '',
+    every: t.evaluate_every ?? '1m',
+    execErrState: t.exec_err_state ?? 'Error',
+    folderUid: t.folder,
+    for: t.window ?? '5m',
+    isPaused: t.is_paused ?? false,
+    labels: Object.entries(t.labels ?? {}).map(([key, value]) => ({ key, value })),
+    name: t.title,
+    noDataState: t.no_data_state ?? 'NoData',
+    operator: t.condition.operator ?? 'gt',
+    query: { formulas: [], targets: [{ expr: t.query, refId: 'A' }] },
+    recoveryValue: t.condition.recovery_threshold != null ? String(t.condition.recovery_threshold) : '',
+    reducer: t.condition.reducer ?? 'last',
+    runbookUrl: t.runbook_url ?? '',
+    summary: t.summary ?? '',
+    value: t.condition.threshold != null ? String(t.condition.threshold) : '',
+    warningContactPoints: t.warning?.contact_points ?? [],
+    warningRecoveryValue: t.warning?.recovery_threshold != null ? String(t.warning.recovery_threshold) : '',
+    warningValue: t.warning ? String(t.warning.threshold) : '',
+  }
+  if (d.type === 'change') {
+    v.changeType = d.change_type ?? 'change'
+    v.changeComparisonPeriod = d.compare_to ?? '1h'
+  }
+  if (d.type === 'outliers') v.outlierTolerance = d.tolerance ?? '0.6'
+  if (d.type === 'forecast') {
+    v.forecastAlgorithm = d.algorithm
+    v.forecastDuration = d.duration ?? '1d'
+    const season = (d.seasonality as string) ?? 'daily'
+    v.forecastSeasonality = SEASON_ORDINAL[season]
+    v.forecastInterval = String(d.interval ? durSecs(d.interval as string) : FORECAST_INTERVAL_DEFAULT[season])
+  }
+  if (d.type === 'anomaly') {
+    v.anomalyAlgorithm = d.algorithm
+    v.anomalyBound = d.bound ?? '1'
+    v.anomalyBand = d.band ?? 'both'
+    v.anomalyWindow = d.window ?? '5m'
+    const season = (d.seasonality as string) ?? 'hourly'
+    v.anomalySeasonality = SEASON_SECS[season]
+    v.anomalyProphetSeasonality = SEASON_ORDINAL[season]
+  }
+  return v
+}
+
+const base = { title: 'High CPU', folder: 'folder-1', contact_points: ['oncall'], labels: { team: 'sre' } }
+const Q = 'avg(cpu_usage{env="prod"})'
+const CASES: TfCase[] = [
+  { name: 'threshold_basic', tf: { ...base, query: Q, condition: { threshold: 90 } } },
+  {
+    name: 'threshold_recovery_annotations',
+    tf: {
+      ...base, query: Q, condition: { reducer: 'max', operator: 'gt', threshold: 90.5, recovery_threshold: 80 },
+      window: '10m', evaluate_every: '5m', no_data_state: 'Alerting', exec_err_state: 'OK',
+      contact_points: ['oncall', 'slack-sre'], labels: { team: 'sre', severity: 'critical' },
+      summary: 'CPU high on {{ $labels.host }}', description: 'More than 90% for a while', runbook_url: 'https://runbooks.example.com/cpu',
+      is_paused: true,
+    },
+  },
+  { name: 'threshold_no_contacts_no_labels', tf: { title: 'Bare', folder: 'folder-1', query: 'up', condition: { operator: 'lt', threshold: 1 } } },
+  { name: 'threshold_evaluate_as_zero', tf: { ...base, query: 'sum(rate(errors_total[5m]))', condition: { operator: 'lt', threshold: 5, recovery_threshold: 10 }, no_data_state: 'EvaluateAsZero' } },
+  { name: 'threshold_lte_recovery', tf: { ...base, query: Q, condition: { operator: 'lte', threshold: 3, recovery_threshold: 4 } } },
+  { name: 'threshold_gte_mean_1h', tf: { ...base, query: Q, condition: { reducer: 'mean', operator: 'gte', threshold: 0.25 }, window: '1h', evaluate_every: '30m' } },
+  { name: 'threshold_median_15m_keeplast', tf: { ...base, query: Q, condition: { reducer: 'median', threshold: 7 }, window: '15m', evaluate_every: '15m', no_data_state: 'KeepLast', exec_err_state: 'KeepLast' } },
+  { name: 'threshold_min_count_sum', tf: { ...base, query: Q, condition: { reducer: 'count', threshold: 3 }, window: '30m', evaluate_every: '10m' } },
+  { name: 'threshold_window_1m', tf: { ...base, query: Q, condition: { reducer: 'min', threshold: -5 }, window: '1m', evaluate_every: '1h' } },
+  { name: 'threshold_minstep_60', minStepSecs: 60, tf: { ...base, query: Q, condition: { reducer: 'sum', threshold: 100 } } },
+  { name: 'threshold_macro', tf: { ...base, query: 'sum(rate(http_requests_total{code=~"5.."}[$__rate_interval])) by (service)', condition: { threshold: 1 } } },
+  { name: 'threshold_binary', tf: { ...base, query: 'sum(rate(a[5m])) / sum(rate(b[5m])) * 100', condition: { threshold: 50 } } },
+  { name: 'threshold_warning', tf: { ...base, query: Q, condition: { threshold: 90, recovery_threshold: 80 }, warning: { threshold: 75, recovery_threshold: 70, contact_points: ['warn-cp'] } } },
+  { name: 'threshold_warning_plain', tf: { ...base, query: Q, condition: { operator: 'lt', threshold: 10 }, warning: { threshold: 20 } } },
+  { name: 'threshold_warning_recovery_only_on_main', tf: { ...base, query: Q, condition: { threshold: 90, recovery_threshold: 85 }, warning: { threshold: 80, contact_points: ['oncall', 'warn-cp'] } } },
+  { name: 'threshold_warning_true_label', tf: { ...base, labels: { team: 'sre', paging: 'true' }, query: Q, condition: { threshold: 90 }, warning: { threshold: 75, contact_points: ['warn-cp'] } } },
+  { name: 'threshold_warning_eval_zero_paused', tf: { ...base, query: Q, condition: { threshold: 90 }, no_data_state: 'EvaluateAsZero', is_paused: true, warning: { threshold: 75.5, recovery_threshold: 60 } } },
+  { name: 'change_abs', tf: { ...base, query: 'avg(m)', detection: { type: 'change' }, condition: { threshold: 10 } } },
+  { name: 'change_percent_binary', tf: { ...base, query: 'sum(rate(a[5m])) / sum(rate(b[5m]))', detection: { type: 'change', change_type: 'change_percent', compare_to: '1d' }, condition: { reducer: 'mean', operator: 'lt', threshold: -0.2 } } },
+  { name: 'change_existing_offset', tf: { ...base, query: 'rate(m[5m] offset 1d)', detection: { type: 'change', compare_to: '1h' }, condition: { threshold: 1 } } },
+  { name: 'change_macro', tf: { ...base, query: 'avg(rate(edge_latency_count[$__rate_interval]))', detection: { type: 'change', change_type: 'change_percent', compare_to: '30m' }, condition: { threshold: 0.5 }, window: '15m' } },
+  { name: 'change_subquery', tf: { ...base, query: 'max_over_time(rate(m[5m])[1h:1m])', detection: { type: 'change', compare_to: '7d' }, condition: { operator: 'gte', threshold: 2 } } },
+  { name: 'outliers_default', tf: { ...base, query: 'avg by (pod) (rate(cpu[5m]))', detection: { type: 'outliers' }, condition: { reducer: 'max' } } },
+  { name: 'outliers_eval_zero', tf: { ...base, query: 'avg by (pod) (rate(cpu[5m]))', detection: { type: 'outliers', tolerance: '1.5' }, condition: { operator: 'gte' }, no_data_state: 'EvaluateAsZero', window: '10m' } },
+  { name: 'forecast_linear', tf: { ...base, query: 'disk_used_bytes', detection: { type: 'forecast', algorithm: 'linear', duration: '4h' }, condition: { threshold: 100 } } },
+  { name: 'forecast_linear_binary_3d', tf: { ...base, query: 'disk_used / disk_total', detection: { type: 'forecast', algorithm: 'linear', duration: '3d' }, condition: { threshold: 0.9 }, window: '1h' } },
+  { name: 'forecast_linear_7d', tf: { ...base, query: 'queue_depth', detection: { type: 'forecast', algorithm: 'linear', duration: '7d' }, condition: { operator: 'lt', threshold: 5 } } },
+  { name: 'forecast_seasonal_daily', tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'forecast', algorithm: 'seasonal', duration: '2d', seasonality: 'daily' }, condition: { threshold: 1000 } } },
+  { name: 'forecast_seasonal_weekly_lt', tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'forecast', algorithm: 'seasonal', duration: '1w', seasonality: 'weekly' }, condition: { operator: 'lt', threshold: 10 } } },
+  { name: 'forecast_seasonal_hourly_interval', tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'forecast', algorithm: 'seasonal', duration: '12h', seasonality: 'hourly', interval: '5m' }, condition: { operator: 'gte', threshold: 10 } } },
+  { name: 'forecast_seasonal_minstep', minStepSecs: 2000, tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'forecast', algorithm: 'seasonal', duration: '3w', seasonality: 'daily', interval: '30m' }, condition: { threshold: 10 } } },
+  { name: 'anomaly_basic', tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'anomaly', algorithm: 'basic', bound: '2', band: 'upper', window: '1h' }, condition: { threshold: 20 } } },
+  { name: 'anomaly_agile', tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'anomaly', algorithm: 'agile', bound: '3', band: 'lower' }, condition: { threshold: 5.5 }, window: '30m' } },
+  { name: 'anomaly_robust_daily', tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'anomaly', algorithm: 'robust', seasonality: 'daily', window: '30m' }, condition: { threshold: 10 } } },
+  { name: 'anomaly_robust_minstep', minStepSecs: 120, tf: { ...base, query: 'sum(rate(requests_total[5m]))', detection: { type: 'anomaly', algorithm: 'robust', band: 'upper' }, condition: { threshold: 10 } } },
+  { name: 'anomaly_agile_robust_weekly', tf: { ...base, query: 'sum(rate(requests_total[$__rate_interval]))', detection: { type: 'anomaly', algorithm: 'agile-robust', seasonality: 'weekly', bound: '2' }, condition: { threshold: 15 }, window: '1h', evaluate_every: '5m' } },
+]
+
+// change_exprs.json: buildChangeExpr and changeExprRejection over firebird's
+// own test bases and a few more.
+const CHANGE_BASES: Array<[string, 'change' | 'change_percent', string]> = [
+  ['default_zero(avg(container_cpu_usage))', 'change', '1h'],
+  ['avg(m)', 'change', '1h'],
+  ['sum(rate(m[5m]))', 'change', '1h'],
+  ['avg(rate(edge_latency_count[$__rate_interval]))', 'change', '1h'],
+  ['rate(m{a="b"}[$__interval])', 'change', '1h'],
+  ['rate(a[5m]) / rate(b[$__rate_interval])', 'change', '1h'],
+  ['sum(a) - sum(b)', 'change', '1h'],
+  ['rate(a[5m]) / b', 'change', '1h'],
+  ['a + b offset 5m', 'change', '1h'],
+  ['rate(m[5m] offset 1d)', 'change', '1h'],
+  ['m offset 30m', 'change_percent', '30m'],
+  ['m offset $o', 'change', '1h'],
+  ['m offset -5m', 'change', '1h'],
+  ['m offset 500ms', 'change', '1h'],
+  ['m offset $__interval', 'change', '1h'],
+  ['rate(m[5m])[1h:] offset $o', 'change', '1h'],
+  ['sum(a) + sum(b)', 'change', '1h'],
+  ['sum(a) > 5', 'change', '1h'],
+  ['sum(a) or sum(b)', 'change', '1h'],
+  ['sum(a) / sum(b)', 'change_percent', '1h'],
+  ['max_over_time(m[1h:1m])', 'change', '1h'],
+  ['max_over_time(rate(m[5m])[1h:1m])', 'change', '1h'],
+  ['max_over_time(avg(m)[1h:1m])', 'change', '1h'],
+  ['max_over_time(m[$__range:$__interval])', 'change', '1h'],
+  ['max_over_time(rate(m[${win}])[$__range:])', 'change', '1h'],
+  ['default_zero(sum(rate(m[$__rate_interval])))', 'change', '1h'],
+  ['avg(m{pod=~"[a-z]+"})', 'change', '1h'],
+  ['avg(\n  rate(m[5m]) # window[1h]\n)', 'change', '1h'],
+  ['m', 'change', '1h'],
+  ['vector(1)', 'change', '1d'],
+  ['1 + 1', 'change', '1d'],
+  ['m{', 'change_percent', '1d'],
+  ['vector(1)[1h:]', 'change', '1d'],
+  ['avg(m{pod="x"})', 'change', '1h'],
+  ['default_zero(avg(m))', 'change_percent', '1h'],
+  ['avg by (host)(m)', 'change', '1h'],
+  ['sum without (pod, zone) (m{a="b"})', 'change', '1h'],
+  ['avg(m) by (host)', 'change', '1h'],
+  ['avg(rate(m[$__rate_interval]))', 'change_percent', '1d'],
+  ['(m)', 'change', '1h'],
+  ['-m', 'change', '1h'],
+  ['m @ 1609746000', 'change', '1h'],
+  ['histogram_quantile(0.99, sum by (le) (rate(h_bucket[5m])))', 'change_percent', '7d'],
+  ['m offset 1h30m', 'change', '30m'],
+  ['m offset 1w', 'change', '1d'],
+  ['{__name__="m", job="x"}', 'change', '1h'],
+  ['m{job="x"} offset 5m + n', 'change', '2h'],
+  ['sum(rate(m[5m])) * $__interval_ms', 'change', '1h'],
+  ['dbscan(m, 0.6, 1, 1)', 'change', '1h'],
+  ['m and on(job) n', 'change', '1h'],
+]
+
+const open = async (c: TfCase) => {
+  saveAlert.mockClear()
+  state.minStep = c.minStepSecs ?? 15
+  state.overrides = formValues(c)
+  const draft = { alertDraft: { alertType: 'threshold', streamType: 'metrics', targets: [{ expr: c.tf.query, refId: 'A' }] } }
+  await act(async () => {
+    render(<MemoryRouter initialEntries={[{ pathname: '/alerts/create', state: draft }]}><AlertCreate /></MemoryRouter>)
+  })
+  // Twice: a seasonality change resets the forecast interval, as a user would then pick it again.
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Apply' })))
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Apply' })))
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Create' })))
+}
+
+const MAIN_UID = 'main-uid'
+const WARN_UID = 'main-uid-w'
+
+describe('terraform parity fixtures', () => {
+  it('has somewhere to write', () => {
+    expect(OUT, 'set TF_ALERT_FIXTURES_OUT (run.sh does)').not.toBe('')
+    mkdirSync(OUT, { recursive: true })
+  })
+
+  it('writes every case', async () => {
+    for (const c of CASES) {
+      await open(c)
+      expect(saveAlert, c.name).toHaveBeenCalledTimes(1)
+      const args = saveAlert.mock.calls[0][0] as {
+        evalInterval: string
+        payload: Record<string, unknown> & { annotations: Record<string, string>; labels: Record<string, string> }
+        warning?: { contactPoints: string[]; recoveryValue?: number; value: number }
+      }
+      // What saveAlert does before writing, with the group and uids the provider assigns.
+      const payload = { ...args.payload } as typeof args.payload
+      payload.labels = alerts.withoutPolicyRoutingLabels(payload.labels)
+      payload.annotations = alerts.withoutPolicyGroupAnnotation(payload.annotations)
+      payload.ruleGroup = `tf_${MAIN_UID}`
+      payload.uid = MAIN_UID
+      const baseLabels = { ...payload.labels }
+      let warning: Record<string, unknown> | null = null
+      if (args.warning) {
+        const w = alerts.buildWarningPayload(payload as never, MAIN_UID, args.warning.value, args.warning.contactPoints, baseLabels, args.warning.recoveryValue) as unknown as Record<string, unknown>
+        w.uid = WARN_UID
+        warning = w
+      }
+      writeFileSync(`${OUT}/${c.name}.json`, `${JSON.stringify({
+        name: c.name,
+        minStepSecs: c.minStepSecs ?? 15,
+        tf: c.tf,
+        expected: { evalInterval: args.evalInterval, main: payload, warning },
+      }, null, 2)}\n`)
+      cleanup()
+    }
+  }, 120_000)
+
+  it('writes change-expression cases', () => {
+    const out = CHANGE_BASES.map(([expr, type, period]) => ({
+      expr, type, period,
+      built: buildChangeExpr(expr, type, period),
+      rejection: changeExprRejection(expr, period),
+    }))
+    writeFileSync(`${OUT}/change_exprs.json`, `${JSON.stringify(out, null, 2)}\n`)
+  })
+})
