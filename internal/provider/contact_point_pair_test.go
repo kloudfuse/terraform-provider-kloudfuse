@@ -387,3 +387,113 @@ func TestWithoutSecrets(t *testing.T) {
 		t.Errorf("got %s, want %s", b, want)
 	}
 }
+
+// A rename that fails partway, and whose undo fails too, leaves the
+// integrations split between the two names: state follows the new name, Read
+// finds them under either, and the next apply finishes the rename (instead
+// of the resource being dropped or the apply failing on the taken name).
+func TestContactPoint_RenameUndoFailureFinishedNextApply(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration { type = "email" }
+  integration { type = "webhook" }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("oncall")},
+			{
+				// The first integration is renamed; the second write fails, and
+				// so does renaming the first one back.
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						n.failContactPointPutsAfter = n.contactPointPuts + 1
+						n.keepFailingContactPointPuts = true
+					})
+				},
+				Config:      cfg("pager"),
+				ExpectError: regexp.MustCompile(`(?s)split between "oncall" and "pager".*tracks it under "pager"`),
+			},
+			{
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						n.failContactPointPutsAfter = -1
+						n.keepFailingContactPointPuts = false
+					})
+					if len(ums.integrationsNamed("oncall")) != 1 || len(ums.integrationsNamed("pager")) != 1 {
+						t.Errorf("not split: oncall %d, pager %d", len(ums.integrationsNamed("oncall")), len(ums.integrationsNamed("pager")))
+					}
+				},
+				Config: cfg("pager"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(cpAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: func(*terraform.State) error {
+					if len(ums.integrationsNamed("pager")) != 2 || len(ums.integrationsNamed("oncall")) != 0 ||
+						ums.routeOf("pager") == nil || ums.routeOf("oncall") != nil {
+						return fmt.Errorf("rename not finished")
+					}
+					return nil
+				},
+			},
+			{Config: cfg("pager"), PlanOnly: true},
+		},
+	})
+}
+
+// Renaming and removing an integration in one apply: when deleting the
+// removed one (still under the old name) fails, the next apply deletes it.
+func TestContactPoint_RenameWithRemovalDeleteFailure(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string, webhook bool) string {
+		w := ""
+		if webhook {
+			w = "\n  integration { type = \"webhook\" }"
+		}
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration { type = "email" }` + w + `
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("oncall", true)},
+			{
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						for _, ci := range n.integrations {
+							if ci.Type == "webhook" {
+								n.failContactPointDelete = ci.UID
+							}
+						}
+					})
+				},
+				Config:      cfg("pager", false),
+				ExpectError: regexp.MustCompile(`Failed to delete contact point integration`),
+			},
+			{
+				PreConfig: func() { ums.withNotif(func(n *fakeNotifications) { n.failContactPointDelete = "" }) },
+				Config:    cfg("pager", false),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(cpAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: func(*terraform.State) error {
+					if len(ums.integrationsNamed("pager")) != 1 || len(ums.integrationsNamed("oncall")) != 0 {
+						return fmt.Errorf("leftover integration: oncall %d, pager %d",
+							len(ums.integrationsNamed("oncall")), len(ums.integrationsNamed("pager")))
+					}
+					return nil
+				},
+			},
+			{Config: cfg("pager", false), PlanOnly: true},
+		},
+	})
+}

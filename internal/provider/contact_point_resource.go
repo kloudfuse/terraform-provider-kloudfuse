@@ -626,7 +626,7 @@ func (r *ContactPointResource) Read(ctx context.Context, req resource.ReadReques
 	if name == "" {
 		name = state.ID.ValueString()
 	}
-	server, err := r.client.ListContactPointIntegrations(ctx, name)
+	server, err := r.integrationsOf(ctx, name, getPendingRename(ctx, req.Private.GetKey))
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read contact point", err.Error())
 		return
@@ -680,8 +680,9 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 	// integrations were renamed, then relabelling or retiring the old route
 	// failed; see failAfterRename).
 	var routeFrom []string
-	if p := getPendingRename(ctx, req.Private.GetKey); p != nil && p.From != to {
-		routeFrom = append(routeFrom, p.From)
+	pending := getPendingRename(ctx, req.Private.GetKey)
+	if pending != nil && pending.From != to {
+		routeFrom = append(routeFrom, pending.From)
 	}
 	if renaming {
 		routeFrom = append(routeFrom, from)
@@ -740,8 +741,9 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 		}
 	}
 
-	// Current integrations, to keep secrets the configuration doesn't mention.
-	current, err := r.client.ListContactPointIntegrations(ctx, from)
+	// Current integrations, to keep secrets the configuration doesn't mention
+	// (with those an unfinished rename left under the old name).
+	current, err := r.integrationsOf(ctx, from, pending)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read contact point", err.Error())
 		return
@@ -794,8 +796,24 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 			}
 		}
 		if len(failed) > 0 {
-			return fmt.Sprintf("%s. Undoing the partial rename also failed for integrations %s: the contact point is "+
-				"split between %q and %q until the next apply.", cause, strings.Join(failed, ", "), from, to)
+			// Split between the two names: track it under the new one, with the
+			// old one pending, so Read finds the integrations under either name
+			// and the next apply finishes the rename (as after a routing
+			// failure). Blocks not written yet have no integration to track.
+			saved := plan
+			saved.Integrations = nil
+			for _, m := range plan.Integrations {
+				if !m.UID.IsUnknown() && !m.UID.IsNull() {
+					saved.Integrations = append(saved.Integrations, m)
+				}
+			}
+			saved.Routed, saved.Managed = types.BoolValue(false), types.BoolValue(false)
+			raw, _ := json.Marshal(pendingRename{From: from, To: to})
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, raw)...)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &saved)...)
+			return fmt.Sprintf("%s. Undoing the partial rename also failed for integrations %s, so the contact point is "+
+				"split between %q and %q. Terraform now tracks it under %q; the next apply finishes the rename.",
+				cause, strings.Join(failed, ", "), from, to, to)
 		}
 		return fmt.Sprintf("%s. The rename was undone; %q is unchanged.", cause, from)
 	}
@@ -869,13 +887,20 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 			return
 		}
 	}
-	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, nil)...)
 	for _, uid := range removed {
 		if err := r.client.DeleteContactPointIntegration(ctx, uid); err != nil && !client.IsNotFound(err) {
+			if len(routeFrom) > 0 {
+				// A removed integration still carries the old name (it wasn't
+				// renamed): keep that name pending so Read lists it and the
+				// next apply deletes it.
+				raw, _ := json.Marshal(pendingRename{From: routeFrom[len(routeFrom)-1], To: to})
+				resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, raw)...)
+			}
 			failAfterRename(true, "Failed to delete contact point integration", err.Error())
 			return
 		}
 	}
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, nil)...)
 	if len(routeFrom) == 0 {
 		if err := r.upsertRoute(ctx, to, mutes); err != nil {
 			failAfterRename(false, "Failed to write the contact point's route", err.Error())
@@ -927,7 +952,7 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 
-	server, err := r.client.ListContactPointIntegrations(ctx, name)
+	server, err := r.integrationsOf(ctx, name, getPendingRename(ctx, req.Private.GetKey))
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read contact point", err.Error())
 		return
@@ -964,6 +989,31 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 			return
 		}
 	}
+}
+
+// integrationsOf lists the contact point's integrations: those named name
+// and, after a rename that didn't finish (p), any still under the old name
+// (not renamed back by a failed undo, or removed from the configuration but
+// not yet deleted).
+func (r *ContactPointResource) integrationsOf(ctx context.Context, name string, p *pendingRename) ([]client.ContactPointIntegration, error) {
+	out, err := r.client.ListContactPointIntegrations(ctx, name)
+	if err != nil || p == nil || p.From == name {
+		return out, err
+	}
+	old, err := r.client.ListContactPointIntegrations(ctx, p.From)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, ci := range out {
+		seen[ci.UID] = true
+	}
+	for _, ci := range old {
+		if !seen[ci.UID] {
+			out = append(out, ci)
+		}
+	}
+	return out, nil
 }
 
 func (r *ContactPointResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {

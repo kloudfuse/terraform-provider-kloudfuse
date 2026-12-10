@@ -56,6 +56,11 @@ type fakeNotifications struct {
 	// succeeded (-1: never), unapplied, with 500.
 	failContactPointPutsAfter int
 	contactPointPuts          int
+	// keepFailingContactPointPuts keeps failing them after the first failure
+	// (so a rollback's writes fail too).
+	keepFailingContactPointPuts bool
+	// failContactPointDelete fails deletes of that integration uid with 500.
+	failContactPointDelete string
 	// loseContactPointPutResponse applies the next contact point PUT, then
 	// answers 500 (a write that landed though the client saw a failure).
 	loseContactPointPutResponse bool
@@ -285,7 +290,9 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if n.failContactPointPutsAfter >= 0 && n.contactPointPuts >= n.failContactPointPutsAfter {
-			n.failContactPointPutsAfter = -1
+			if !n.keepFailingContactPointPuts {
+				n.failContactPointPutsAfter = -1
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "boom"})
 			return
 		}
@@ -331,6 +338,10 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 		stored := n.integration(seg[0])
 		if stored == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"message": "contact point not found"})
+			return
+		}
+		if n.failContactPointDelete == stored.UID {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "boom"})
 			return
 		}
 		last := true
