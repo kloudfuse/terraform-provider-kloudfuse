@@ -139,8 +139,10 @@ func joinRegexAlternatives(filters []Filter) []Filter {
 }
 
 // splitRegexAlternatives is joinRegexAlternatives' inverse: the
-// alternatives of a pattern that is (a)|(b)|..., each a whole group, and
-// nil for any other pattern.
+// alternatives of a pattern that is (a)|(b)|..., each a whole plain group,
+// and nil for any other pattern. A group starting with (? is a
+// non-capturing or flag group, (?:a) or (?i:a), which the join never
+// writes: split, its parts would not be patterns on their own.
 func splitRegexAlternatives(v string) []string {
 	var parts []string
 	depth, start, inClass := 0, 0, false
@@ -172,7 +174,7 @@ func splitRegexAlternatives(v string) []string {
 	parts = append(parts, v[start:])
 	out := make([]string, len(parts))
 	for i, p := range parts {
-		if len(p) < 2 || p[0] != '(' || p[len(p)-1] != ')' || !wholeGroup(p) {
+		if len(p) < 2 || p[0] != '(' || p[len(p)-1] != ')' || strings.HasPrefix(p, "(?") || !wholeGroup(p) {
 			return nil
 		}
 		out[i] = p[1 : len(p)-1]
