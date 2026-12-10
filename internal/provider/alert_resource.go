@@ -253,7 +253,9 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 					"notification policy tree is skipped, so while this is set the `contact_points` labels don't route " +
 					"it. The alert editor writes it for a rule that names a direct receiver; import reads it so the " +
 					"first apply keeps that routing. The warning rule inherits it, unless `warning.contact_points` " +
-					"names anything other than this receiver alone.",
+					"names anything other than this receiver alone. The durations are Prometheus durations " +
+					"(`30s`, `5m`, `1h30m`, `1d`) compared by value: Grafana reads them back in canonical form " +
+					"(`24h` as `1d`, `90m` as `1h30m`), which isn't a change.",
 				Optional: true,
 				Attributes: map[string]schema.Attribute{
 					"receiver": schema.StringAttribute{
