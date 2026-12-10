@@ -193,6 +193,8 @@ func (p *KloudfuseProvider) Resources(ctx context.Context) []func() resource.Res
 		NewScheduledSearchResource, NewScheduledViewResource,
 		NewFavoriteFacetResource,
 		NewLookupTableResource,
+		NewRumApplicationResource,
+		NewRumCustomFacetResource,
 	}
 }
 

@@ -1,6 +1,9 @@
 # Declare once per install. Creating it is refused while rules already exist
 # (import them instead: terraform import kloudfuse_remap_config.this default),
-# and destroying it clears them.
+# and destroying it clears them. Needs the remap config database
+# (Helm value global.logs.remap.configDb.enabled = true); without it the
+# ingester uses the chart's YAML rules and Kloudfuse reports this resource
+# as unavailable.
 resource "kloudfuse_remap_config" "this" {
   rules = [
     {

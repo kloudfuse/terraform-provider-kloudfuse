@@ -40,6 +40,9 @@ type ConfigGraphQLError struct {
 	Message string
 	// Code is extensions.code, when the server sets one.
 	Code string
+	// ErrorType is extensions.errorType, which services rendering errors
+	// with kfuse-golib's kferr set (NOT_FOUND, CONFLICT, BAD_REQUEST, ...).
+	ErrorType string
 }
 
 func (e *ConfigGraphQLError) Error() string { return e.Message }
@@ -49,6 +52,20 @@ func (e *ConfigGraphQLError) Error() string { return e.Message }
 func IsConfigManagedByTerraform(err error) bool {
 	var e *ConfigGraphQLError
 	return errors.As(err, &e) && e.Code == ConfigGraphQLCodeManagedByTerraform
+}
+
+// IsGraphQLNotFound reports whether err is a GraphQL error saying the
+// object doesn't exist (kferr's errorType NOT_FOUND, or code NOT_FOUND).
+func IsGraphQLNotFound(err error) bool {
+	var e *ConfigGraphQLError
+	return errors.As(err, &e) && (e.ErrorType == "NOT_FOUND" || e.Code == "NOT_FOUND")
+}
+
+// IsGraphQLConflict reports whether err is a GraphQL error saying the
+// object already exists (kferr's errorType CONFLICT, or code CONFLICT).
+func IsGraphQLConflict(err error) bool {
+	var e *ConfigGraphQLError
+	return errors.As(err, &e) && (e.ErrorType == "CONFLICT" || e.Code == "CONFLICT")
 }
 
 // ConfigGraphQL runs a query or mutation on config-mgmt-service and decodes
@@ -82,7 +99,8 @@ type graphQLResponse struct {
 	Errors []struct {
 		Message    string `json:"message"`
 		Extensions struct {
-			Code string `json:"code"`
+			Code      string `json:"code"`
+			ErrorType string `json:"errorType"`
 		} `json:"extensions"`
 	} `json:"errors"`
 }
@@ -100,7 +118,7 @@ func (resp *graphQLResponse) result(err error, field string, out any) error {
 		return err
 	}
 	if len(resp.Errors) > 0 {
-		return &ConfigGraphQLError{Message: resp.Errors[0].Message, Code: resp.Errors[0].Extensions.Code}
+		return &ConfigGraphQLError{Message: resp.Errors[0].Message, Code: resp.Errors[0].Extensions.Code, ErrorType: resp.Errors[0].Extensions.ErrorType}
 	}
 	raw, ok := resp.Data[field]
 	if !ok || out == nil {
@@ -120,13 +138,14 @@ func configGraphQLErrorFromBody(err error) *ConfigGraphQLError {
 		Errors []struct {
 			Message    string `json:"message"`
 			Extensions struct {
-				Code string `json:"code"`
+				Code      string `json:"code"`
+				ErrorType string `json:"errorType"`
 			} `json:"extensions"`
 		} `json:"errors"`
 	}
 	// A body that isn't a GraphQL envelope isn't one: the caller keeps the HTTP error.
 	if err := json.Unmarshal([]byte(apiErr.RawBody), &env); err == nil && len(env.Errors) > 0 {
-		return &ConfigGraphQLError{Message: env.Errors[0].Message, Code: env.Errors[0].Extensions.Code}
+		return &ConfigGraphQLError{Message: env.Errors[0].Message, Code: env.Errors[0].Extensions.Code, ErrorType: env.Errors[0].Extensions.ErrorType}
 	}
 	return nil
 }

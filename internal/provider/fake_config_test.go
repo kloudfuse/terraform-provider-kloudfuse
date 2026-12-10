@@ -24,7 +24,9 @@ import (
 type configOp func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr)
 
 // configErr is a GraphQL error; code is extensions.code ("" for none).
-type configErr struct{ msg, code string }
+// errType is extensions.errorType, which only the RUM fake renders (as
+// rum-query-service's kferr presenter does).
+type configErr struct{ msg, code, errType string }
 
 // configOps maps a root field (createDerivedMetric, ...) to its handler.
 var configOps = map[string]configOp{}
