@@ -41,6 +41,9 @@ const privateKeyPendingRename = "pending_rename"
 type pendingRename struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+	// UIDs (contact points only) are the contact point's integrations when
+	// the rename was left unfinished: only these are adopted from From.
+	UIDs []string `json:"uids,omitempty"`
 }
 
 func getPendingRename(ctx context.Context, get func(context.Context, string) ([]byte, diag.Diagnostics)) *pendingRename {

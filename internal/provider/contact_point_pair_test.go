@@ -575,3 +575,78 @@ resource "kloudfuse_contact_point" "test" {
 		},
 	})
 }
+
+// While a rename's routing is unfinished, another contact point created
+// under the old name isn't read as part of this one: its integration isn't
+// adopted (and deleted), and its route and the rules labelled with that name
+// are left to it.
+func TestContactPoint_PendingRenameOldNameRetaken(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "a@example.com" })
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("oncall"),
+				Check: func(*terraform.State) error {
+					seedRule(ums, "r1", "High CPU", map[string]any{"oncall": "true"}, map[string]any{})
+					ums.mu.Lock()
+					ums.conflictOnRulePut = "r1"
+					ums.mu.Unlock()
+					return nil
+				},
+			},
+			{
+				Config:      cfg("oncall-primary"),
+				ExpectError: regexp.MustCompile(`Failed to move the contact point's routing`),
+			},
+			{
+				// Someone creates a new "oncall" contact point; r1 is now its rule.
+				PreConfig: func() {
+					ums.mu.Lock()
+					ums.conflictOnRulePut = ""
+					ums.mu.Unlock()
+					seedIntegrations(ums, "oncall", client.ContactPointIntegration{
+						UID: "other", Type: "slack", Settings: map[string]any{"recipient": "#other"},
+					})
+				},
+				Config: cfg("oncall-primary"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(cpAddr, "integration.#", "1"),
+					func(*terraform.State) error {
+						if o := ums.integrationsNamed("oncall"); len(o) != 1 || o[0].UID != "other" {
+							return fmt.Errorf("oncall integrations = %+v", o)
+						}
+						if p := ums.integrationsNamed("oncall-primary"); len(p) != 1 || p[0].Type != "email" {
+							return fmt.Errorf("oncall-primary integrations = %+v", p)
+						}
+						if l := ums.rule("r1").Labels(); l["oncall"] != "true" || l["oncall-primary"] != nil {
+							return fmt.Errorf("r1 labels = %v", l)
+						}
+						if ums.routeOf("oncall") == nil || ums.routeOf("oncall-primary") == nil {
+							return fmt.Errorf("routes changed")
+						}
+						return nil
+					},
+				),
+			},
+			{Config: cfg("oncall-primary"), PlanOnly: true},
+		},
+		CheckDestroy: func(*terraform.State) error {
+			if o := ums.integrationsNamed("oncall"); len(o) != 1 || ums.routeOf("oncall") == nil {
+				return fmt.Errorf("destroy removed the other contact point: %+v", o)
+			}
+			return nil
+		},
+	})
+}
