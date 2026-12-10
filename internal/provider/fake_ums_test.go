@@ -108,6 +108,8 @@ type fakeUMS struct {
 	// counts its mutations.
 	configStates map[string]any
 	configWrites int
+	// logsWrites counts logs-query-service mutations (fake_logs_test.go).
+	logsWrites int
 	// failConfigOps makes the next n calls of a config-mgmt-service root
 	// field (pauseMetricShapingRule, ...) answer a GraphQL error, unapplied.
 	failConfigOps map[string]int
@@ -239,6 +241,10 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(seg) == 3 && seg[0] == "config" && seg[1] == "graph" && seg[2] == "api" && r.Method == http.MethodPost {
 		f.serveConfigGraph(w, r)
+		return
+	}
+	if len(seg) == 1 && seg[0] == "query" && r.Method == http.MethodPost {
+		f.serveLogsGraph(w, r)
 		return
 	}
 	if len(seg) == 2 && seg[0] == "rbac" && seg[1] == "managed-objects" && r.Method == http.MethodGet {
@@ -1399,6 +1405,9 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_rate_control_policy", "resource"},
 	{"kloudfuse_remap_config", "resource"},
 	{"kloudfuse_ingest_key", "resource"},
+	{"kloudfuse_scheduled_search", "resource"}, {"kloudfuse_scheduled_view", "resource"},
+	{"kloudfuse_favorite_facet", "resource"},
+	{"kloudfuse_lookup_table", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1749,6 +1758,8 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypeSLO:           true,
 	client.ManagedTypeDerivedMetric: true, client.ManagedTypeMetricShapingRule: true, client.ManagedTypeRateControlPolicy: true,
 	client.ManagedTypeRemapConfig: true, client.ManagedTypeIngestKey: true,
+	client.ManagedTypeScheduledSearch: true, client.ManagedTypeScheduledView: true,
+	client.ManagedTypeFavoriteFacet: true, client.ManagedTypeLookupTable: true,
 }
 
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
