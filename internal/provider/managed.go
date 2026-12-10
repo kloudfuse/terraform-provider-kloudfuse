@@ -109,7 +109,9 @@ func refuseIfLocked(ctx context.Context, c *client.Client, entityType, name, wha
 		diags.AddError("Already managed by Terraform",
 			fmt.Sprintf("The %s is already locked as managed by Terraform, so another configuration, workspace or "+
 				"provider alias manages it. Manage it there, or remove it from there and import it here with: "+
-				"terraform import <address> %q", what, importID))
+				"terraform import <address> %q. A replacement with create_before_destroy (including -replace) also "+
+				"lands here, because the new instance would take over what the old one still holds and destroying the "+
+				"old one would then remove it; drop create_before_destroy from this resource.", what, importID))
 		return true
 	}
 	return false

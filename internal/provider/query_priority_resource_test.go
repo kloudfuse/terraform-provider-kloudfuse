@@ -609,6 +609,49 @@ func TestQueryPriorityResource_RowsGoneIsDrift(t *testing.T) {
 	})
 }
 
+// An owner deleted outside Terraform takes its rows with it. The resource
+// stays in state (only Delete removes the lock), so apply says what happened
+// and how to get out; removing the block then destroys it and the lock.
+func TestQueryPriorityResource_OwnerDeletedOutside(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	key := client.ManagedTypeQueryPriority + "/user:alice@example.com"
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "user"
+  entity_name = "alice@example.com"
+  slots       = [{ class = "interactive", stream = "*", priority = "high" }]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: expectMarked(ums, client.ManagedTypeQueryPriority, "user:alice@example.com")},
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					delete(ums.users, "alice@example.com")
+					delete(ums.qp, client.EntityTypeUser+"|alice@example.com") // UMS DeleteByEntity
+					ums.mu.Unlock()
+				},
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)No user named "alice@example.com".*deleted outside Terraform.*remove this\s+kloudfuse_query_priority`),
+			},
+			{
+				Config: providerConfig(ums.URL()),
+				Check: func(*terraform.State) error {
+					ums.mu.Lock()
+					defer ums.mu.Unlock()
+					if ums.markers[key] {
+						return fmt.Errorf("marker %s left after the resource was removed", key)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
 // Create refuses rows or class defaults that already carry the marker:
 // another configuration, workspace or provider alias manages them, and
 // destroying one owner would remove what the other still manages.

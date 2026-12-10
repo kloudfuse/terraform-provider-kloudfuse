@@ -1174,6 +1174,12 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 			http.Error(w, "Failed to read query priority", http.StatusInternalServerError)
 			return
 		}
+		// UMS looks users up by email for a GET (404 if unknown); teams and
+		// service accounts are read by name without a lookup.
+		if _, ok := f.users[strings.ToLower(name)]; entityType == client.EntityTypeUser && !ok {
+			http.Error(w, fmt.Sprintf("User '%s' not found", name), http.StatusNotFound)
+			return
+		}
 		out := struct {
 			EntityType string            `json:"entity_type"`
 			EntityName string            `json:"entity_name"`

@@ -106,7 +106,10 @@ func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaR
 			"owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's " +
 			"own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages " +
 			"them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't " +
-			"manage the user, team or service account itself. Destroying the resource removes the rows and the lock.\n\n" +
+			"manage the user, team or service account itself. Destroying the resource removes the rows and the lock. " +
+			"If the user, team or service account is deleted outside Terraform, the resource stays and apply fails " +
+			"until it exists again or the resource is removed from the configuration. With `create_before_destroy`, a " +
+			"replacement for the same entity (`-replace`) is refused: both instances would hold the same rows.\n\n" +
 			"Creating the resource fails if the entity already has rows (set in the UI, say), or if the rows are " +
 			"already locked, that is, managed by another configuration, workspace or provider alias; import them " +
 			"instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse " +
@@ -319,6 +322,17 @@ func (r *QueryPriorityResource) ImportState(ctx context.Context, req resource.Im
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("entity_name"), name)...)
 }
 
+// unknownOwnerDetail explains a missing owner. Owners deleted outside
+// Terraform are the usual cause: Read keeps the resource (with no slots)
+// rather than drop it, because only Delete removes the rows' lock, so the
+// way out is to destroy the resource or bring the owner back.
+func unknownOwnerDetail(plan *QueryPriorityResourceModel) string {
+	typ, name := plan.EntityType.ValueString(), plan.EntityName.ValueString()
+	return fmt.Sprintf("No %s named %q. If it was deleted outside Terraform, create it again, or remove this "+
+		"kloudfuse_query_priority from the configuration; destroying it also removes the lock on that %s's "+
+		"query priority.", strings.ReplaceAll(typ, "_", " "), name, strings.ReplaceAll(typ, "_", " "))
+}
+
 // apply makes the entity's rows exactly the planned slots, then reads them
 // back into the model. On create it refuses an entity that already has rows
 // (set in the UI, or by another configuration) rather than overwriting
@@ -335,14 +349,17 @@ func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityRe
 			return
 		}
 		if sa == nil {
-			diags.AddAttributeError(path.Root("entity_name"), "Unknown service account",
-				fmt.Sprintf("No service account named %q.", name))
+			diags.AddAttributeError(path.Root("entity_name"), "Unknown service account", unknownOwnerDetail(plan))
 			return
 		}
 	}
 
 	have, err := r.client.GetQueryPriority(ctx, entityType, name)
 	if err != nil {
+		if client.IsNotFound(err) { // users: UMS answers 404 for an unknown user
+			diags.AddAttributeError(path.Root("entity_name"), "Unknown entity", unknownOwnerDetail(plan))
+			return
+		}
 		diags.AddError("Failed to read query priority", err.Error())
 		return
 	}
@@ -371,8 +388,7 @@ func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityRe
 		}
 		if err := r.client.UpdateQueryPriority(ctx, entityType, name, u); err != nil {
 			if client.IsNotFound(err) {
-				diags.AddAttributeError(path.Root("entity_name"), "Unknown entity",
-					fmt.Sprintf("No %s named %q.", plan.EntityType.ValueString(), name))
+				diags.AddAttributeError(path.Root("entity_name"), "Unknown entity", unknownOwnerDetail(plan))
 				return
 			}
 			diags.AddError("Failed to update query priority", err.Error())
