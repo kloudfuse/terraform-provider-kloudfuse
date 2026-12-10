@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -157,7 +158,10 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 								"to one existing integration (useful for two integrations of the same type whose " +
 								"secrets aren't in the configuration), or to choose a new integration's uid. When " +
 								"it isn't set, blocks are matched to the existing integrations by type, preferring " +
-								"one whose settings match, not by position; see the resource description.",
+								"one whose settings match, not by position; see the resource description. When a " +
+								"block's settings don't single out one integration of its type (say, one of two " +
+								"Slack integrations removed and the other's settings changed), the plan fails and " +
+								"asks for `uid` rather than guess.",
 							Optional:      true,
 							Computed:      true,
 							PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -248,14 +252,25 @@ var integrationUIDRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
 //
 //  1. a block that sets uid takes that integration (which must have the
 //     same type; a uid not in state is a new integration created with it);
-//  2. a block takes the first unpaired integration of its type whose
-//     settings are the block's, and whose secure_settings (as configured
-//     earlier) match the block's; then, the same with settings that carry
-//     every key the block sets with the same value;
-//  3. a block takes the first unpaired integration of its type, in state
-//     order.
+//  2. an unchanged block takes the first unpaired integration of its type
+//     whose settings are exactly the block's, and whose secure_settings (as
+//     configured earlier) match the block's: the integration's settings
+//     stay as they are, so no secret goes with other settings;
+//  3. any other block takes the integration of its type that shares the
+//     most settings values with it (see sharedSettings), when that
+//     integration is the block's only best one and the block is the
+//     integration's only best one;
+//  4. the one block of a type left takes the one integration of that type
+//     left (an edit of it).
 //
-// Integrations left unpaired are deleted by the apply.
+// Anything else is a guess: a block left with more than one integration of
+// its type to choose from (say, one of two Slack integrations removed and
+// the other's settings edited), or one integration left for more than one
+// block. Pairing the wrong one would write the block's settings onto an
+// integration whose stored secrets then go with them, while the plan shows
+// only a settings change. So the plan fails and asks for `uid` instead.
+// Blocks of a type with no integration left are created; integrations left
+// unpaired are deleted by the apply.
 func pairIntegrations(config, state []IntegrationModel) ([]types.String, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	out := make([]types.String, len(config))
@@ -288,32 +303,132 @@ func pairIntegrations(config, state []IntegrationModel) ([]types.String, diag.Di
 			}
 		}
 	}
-	pick := func(match func(c, st IntegrationModel) bool) {
-		for i, c := range config {
-			if done[i] {
-				continue
-			}
-			for j, st := range state {
-				if used[j] || st.UID.IsNull() || st.UID.IsUnknown() ||
-					!strings.EqualFold(st.Type.ValueString(), c.Type.ValueString()) || !match(c, st) {
-					continue
-				}
+	// candidate: state integration j is unpaired and of block c's type.
+	candidate := func(c IntegrationModel, j int) bool {
+		st := state[j]
+		return !used[j] && !st.UID.IsNull() && !st.UID.IsUnknown() &&
+			strings.EqualFold(st.Type.ValueString(), c.Type.ValueString())
+	}
+	for i, c := range config {
+		if done[i] {
+			continue
+		}
+		for j, st := range state {
+			if candidate(c, j) && sameSettings(c, st) && sameSecureSettings(c, st) {
 				used[j], done[i] = true, true
 				out[i] = st.UID
 				break
 			}
 		}
 	}
-	pick(func(c, st IntegrationModel) bool { return sameSettings(c, st, true) && sameSecureSettings(c, st) })
-	pick(func(c, st IntegrationModel) bool { return sameSettings(c, st, false) && sameSecureSettings(c, st) })
-	pick(func(c, st IntegrationModel) bool { return true })
+	for progress := true; progress; {
+		progress = false
+		for i, c := range config {
+			if done[i] {
+				continue
+			}
+			best, bestScore, tie := -1, 0, false
+			for j := range state {
+				if !candidate(c, j) {
+					continue
+				}
+				switch score := sharedSettings(c, state[j]); {
+				case score > bestScore:
+					best, bestScore, tie = j, score, false
+				case score == bestScore && score > 0:
+					tie = true
+				}
+			}
+			if best < 0 || tie {
+				continue
+			}
+			unique := true
+			for k, other := range config {
+				if k != i && !done[k] && candidate(other, best) && sharedSettings(other, state[best]) >= bestScore {
+					unique = false
+					break
+				}
+			}
+			if unique {
+				used[best], done[i] = true, true
+				out[i] = state[best].UID
+				progress = true
+			}
+		}
+	}
+	// What's left, by type.
+	blocksOf, leftOf := map[string][]int{}, map[string][]int{}
+	var typeOrder []string
+	for i, c := range config {
+		if done[i] {
+			continue
+		}
+		t := strings.ToLower(c.Type.ValueString())
+		if _, seen := blocksOf[t]; !seen {
+			typeOrder = append(typeOrder, t)
+		}
+		blocksOf[t] = append(blocksOf[t], i)
+	}
+	for _, t := range typeOrder {
+		blocks := blocksOf[t]
+		for j := range state {
+			if candidate(config[blocks[0]], j) {
+				leftOf[t] = append(leftOf[t], j)
+			}
+		}
+		left := leftOf[t]
+		switch {
+		case len(left) == 0:
+			// created
+		case len(blocks) == 1 && len(left) == 1:
+			used[left[0]] = true
+			out[blocks[0]] = state[left[0]].UID
+		default:
+			uids := make([]string, len(left))
+			for n, j := range left {
+				uids[n] = strconv.Quote(state[j].UID.ValueString())
+			}
+			for _, i := range blocks {
+				diags.AddAttributeError(path.Root("integration").AtListIndex(i).AtName("uid"),
+					"Can't tell which integration this block updates",
+					fmt.Sprintf("This %s block could update any of the existing %s integrations %s: its settings "+
+						"don't match one of them. Updating the wrong one would keep that integration's stored "+
+						"secrets (a webhook URL or token not in the configuration) with this block's settings. "+
+						"Set `uid` to the integration this block updates (`terraform state show` lists them), or "+
+						"to a new uid to create a new integration.", config[i].Type.ValueString(),
+						config[i].Type.ValueString(), strings.Join(uids, ", ")))
+			}
+		}
+	}
 	return out, diags
 }
 
-// sameSettings: every key the block's settings set has that value in the
-// integration's settings as last read, and (exact) no other key is set
-// there. Unknown settings never match.
-func sameSettings(c, st IntegrationModel, exact bool) bool {
+// sharedSettings counts the settings keys the block sets to the value the
+// integration has as last read, plus one when the block sets
+// secure_settings and they are the ones state recorded for it.
+func sharedSettings(c, st IntegrationModel) int {
+	n := 0
+	if !c.Settings.IsUnknown() && !c.Settings.IsNull() {
+		var want, have map[string]any
+		if json.Unmarshal([]byte(c.Settings.ValueString()), &want) == nil &&
+			json.Unmarshal([]byte(st.Settings.ValueString()), &have) == nil {
+			for k, v := range want {
+				if hv, ok := have[k]; ok && reflect.DeepEqual(normalizeJSON(v), normalizeJSON(hv)) {
+					n++
+				}
+			}
+		}
+	}
+	if !c.SecureSettings.IsNull() && !c.SecureSettings.IsUnknown() && len(c.SecureSettings.Elements()) > 0 &&
+		c.SecureSettings.Equal(st.SecureSettings) {
+		n++
+	}
+	return n
+}
+
+// sameSettings: the block's settings are the integration's settings as last
+// read (same keys, same values). Unknown settings never match.
+func sameSettings(c, st IntegrationModel) bool {
 	if c.Settings.IsUnknown() {
 		return false
 	}
@@ -322,7 +437,7 @@ func sameSettings(c, st IntegrationModel, exact bool) bool {
 		json.Unmarshal([]byte(st.Settings.ValueString()), &have) != nil {
 		return false
 	}
-	if exact && len(want) != len(have) {
+	if len(want) != len(have) {
 		return false
 	}
 	for k, v := range want {

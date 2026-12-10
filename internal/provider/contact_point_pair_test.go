@@ -1,0 +1,283 @@
+package provider
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+func pairModel(uid, typ, settings string) IntegrationModel {
+	m := IntegrationModel{
+		UID:            types.StringNull(),
+		Type:           types.StringValue(typ),
+		Settings:       types.StringValue(settings),
+		SecureSettings: types.MapNull(types.StringType),
+	}
+	if uid != "" {
+		m.UID = types.StringValue(uid)
+	}
+	return m
+}
+
+// pairIntegrations never guesses between same-type integrations: a block
+// either has one integration its settings point to, or is the only block
+// left for the only integration of its type left; otherwise the plan fails
+// and asks for uid.
+func TestPairIntegrations(t *testing.T) {
+	slackA := pairModel("a", "slack", `{"recipient":"#a"}`)
+	slackB := pairModel("b", "slack", `{"recipient":"#b"}`)
+	email := pairModel("e", "email", `{"addresses":"x@example.com"}`)
+	block := func(typ, settings string) IntegrationModel { return pairModel("", typ, settings) }
+	unknown := "?"
+	for _, tc := range []struct {
+		name   string
+		state  []IntegrationModel
+		config []IntegrationModel
+		want   []string // planned uids; "?" is unknown (created)
+		errs   int      // blocks refused
+	}{
+		{
+			name:   "unchanged, reordered",
+			state:  []IntegrationModel{slackA, slackB},
+			config: []IntegrationModel{block("slack", `{"recipient":"#b"}`), block("slack", `{"recipient":"#a"}`)},
+			want:   []string{"b", "a"},
+		},
+		{
+			name:   "first removed, second unchanged",
+			state:  []IntegrationModel{slackA, slackB},
+			config: []IntegrationModel{block("slack", `{"recipient":"#b"}`)},
+			want:   []string{"b"},
+		},
+		{
+			// The review's case: B's block goes to B, not to A's uid.
+			name:   "first removed, key added to second",
+			state:  []IntegrationModel{slackA, slackB},
+			config: []IntegrationModel{block("slack", `{"recipient":"#b","username":"x"}`)},
+			want:   []string{"b"},
+		},
+		{
+			name:  "swapped, key added to each",
+			state: []IntegrationModel{slackA, slackB},
+			config: []IntegrationModel{
+				block("slack", `{"recipient":"#b","username":"x"}`),
+				block("slack", `{"recipient":"#a","username":"y"}`),
+			},
+			want: []string{"b", "a"},
+		},
+		{
+			name:   "first removed, second's settings all changed",
+			state:  []IntegrationModel{slackA, slackB},
+			config: []IntegrationModel{block("slack", `{"recipient":"#c"}`)},
+			want:   []string{unknown},
+			errs:   1,
+		},
+		{
+			name:  "swapped, both changed",
+			state: []IntegrationModel{slackA, slackB},
+			config: []IntegrationModel{
+				block("slack", `{"recipient":"#c"}`),
+				block("slack", `{"recipient":"#d"}`),
+			},
+			want: []string{unknown, unknown},
+			errs: 2,
+		},
+		{
+			name:  "one unchanged, the other changed",
+			state: []IntegrationModel{slackA, slackB},
+			config: []IntegrationModel{
+				block("slack", `{"recipient":"#c"}`),
+				block("slack", `{"recipient":"#a"}`),
+			},
+			want: []string{"b", "a"},
+		},
+		{
+			name:   "only one of its type, changed",
+			state:  []IntegrationModel{slackA, email},
+			config: []IntegrationModel{block("email", `{"addresses":"y@example.com"}`), block("slack", `{"recipient":"#z"}`)},
+			want:   []string{"e", "a"},
+		},
+		{
+			// Which of the two is the edit and which the new one?
+			name:   "one integration left, changed, and a block added",
+			state:  []IntegrationModel{slackA},
+			config: []IntegrationModel{block("slack", `{"recipient":"#c"}`), block("slack", `{"recipient":"#d"}`)},
+			want:   []string{unknown, unknown},
+			errs:   2,
+		},
+		{
+			name:   "block added beside an unchanged one",
+			state:  []IntegrationModel{slackA},
+			config: []IntegrationModel{block("slack", `{"recipient":"#c"}`), block("slack", `{"recipient":"#a"}`)},
+			want:   []string{unknown, "a"},
+		},
+		{
+			// Two blocks share the best match: neither takes it.
+			name:  "tie for one integration",
+			state: []IntegrationModel{pairModel("a", "slack", `{"recipient":"#a","username":"u"}`), slackB},
+			config: []IntegrationModel{
+				block("slack", `{"recipient":"#a","username":"v"}`),
+				block("slack", `{"recipient":"#c","username":"u"}`),
+			},
+			want: []string{unknown, unknown},
+			errs: 2,
+		},
+		{
+			name:   "configured uid settles it",
+			state:  []IntegrationModel{slackA, slackB},
+			config: []IntegrationModel{pairModel("a", "slack", `{"recipient":"#c"}`)},
+			want:   []string{"a"},
+		},
+		{
+			name:   "new type",
+			state:  []IntegrationModel{slackA},
+			config: []IntegrationModel{block("email", `{}`)},
+			want:   []string{unknown},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, diags := pairIntegrations(tc.config, tc.state)
+			var uids []string
+			for _, u := range got {
+				if u.IsUnknown() {
+					uids = append(uids, unknown)
+				} else {
+					uids = append(uids, u.ValueString())
+				}
+			}
+			if strings.Join(uids, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("uids = %v, want %v", uids, tc.want)
+			}
+			if diags.ErrorsCount() != tc.errs {
+				t.Errorf("errors = %d, want %d: %v", diags.ErrorsCount(), tc.errs, diags)
+			}
+		})
+	}
+}
+
+// Removing one of two Slack integrations whose webhooks aren't in the
+// configuration and editing the other in the same apply: when the edited
+// block's settings still point to its integration, that one is updated (with
+// its own webhook) and the other deleted; when they don't, the plan fails
+// and asks for uid instead of writing the settings onto the other
+// integration's webhook. Swapping the blocks and editing both keeps each
+// webhook with its own settings.
+func TestContactPoint_RemoveOrReorderWithEdit(t *testing.T) {
+	seed := func(ums *fakeUMS) {
+		seedIntegrations(ums, "team",
+			client.ContactPointIntegration{UID: "a", Type: "slack", Settings: map[string]any{"recipient": "#a", "url": "https://hooks.slack.test/a"}},
+			client.ContactPointIntegration{UID: "b", Type: "slack", Settings: map[string]any{"recipient": "#b", "url": "https://hooks.slack.test/b"}},
+		)
+	}
+	block := func(uid, settings string) string {
+		u := ""
+		if uid != "" {
+			u = "\n    uid      = \"" + uid + "\""
+		}
+		return `
+  integration {` + u + `
+    type     = "slack"
+    settings = jsonencode(` + settings + `)
+  }`
+	}
+	cfg := func(ums *fakeUMS, blocks ...string) string {
+		return providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "team"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "team"` + strings.Join(blocks, "") + `
+}
+`
+	}
+	// want: uid -> recipient, url, for the integrations left.
+	check := func(ums *fakeUMS, want map[string][2]string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			ints := ums.integrationsNamed("team")
+			if len(ints) != len(want) {
+				return fmt.Errorf("integrations = %+v", ints)
+			}
+			for _, ci := range ints {
+				w, ok := want[ci.UID]
+				if !ok || ci.Settings["recipient"] != w[0] || ci.Settings["url"] != w[1] {
+					return fmt.Errorf("integrations = %+v", ints)
+				}
+			}
+			return nil
+		}
+	}
+	uidAt := func(i int, want string) plancheck.PlanCheck {
+		return plancheck.ExpectKnownValue(cpAddr, tfjsonpath.New("integration").AtSliceIndex(i).AtMapKey("uid"),
+			knownvalue.StringExact(want))
+	}
+
+	t.Run("remove and edit", func(t *testing.T) {
+		ums := newFakeUMS(t)
+		seed(ums)
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{Config: cfg(ums, block("", `{ recipient = "#a" }`), block("", `{ recipient = "#b" }`))},
+				{
+					Config:           cfg(ums, block("", `{ recipient = "#b", username = "x" }`)),
+					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{uidAt(0, "b")}},
+					Check:            check(ums, map[string][2]string{"b": {"#b", "https://hooks.slack.test/b"}}),
+				},
+			},
+		})
+	})
+
+	t.Run("remove and edit beyond recognition", func(t *testing.T) {
+		ums := newFakeUMS(t)
+		seed(ums)
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{Config: cfg(ums, block("", `{ recipient = "#a" }`), block("", `{ recipient = "#b" }`))},
+				{
+					Config:      cfg(ums, block("", `{ recipient = "#c" }`)),
+					ExpectError: regexp.MustCompile(`(?s)Can.t tell which integration this block updates.*"a",\s+"b".*uid`),
+				},
+				{
+					Config: cfg(ums, block("b", `{ recipient = "#c" }`)),
+					Check:  check(ums, map[string][2]string{"b": {"#c", "https://hooks.slack.test/b"}}),
+				},
+			},
+		})
+	})
+
+	t.Run("reorder and edit", func(t *testing.T) {
+		ums := newFakeUMS(t)
+		seed(ums)
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{Config: cfg(ums, block("", `{ recipient = "#a" }`), block("", `{ recipient = "#b" }`))},
+				{
+					Config: cfg(ums,
+						block("", `{ recipient = "#b", username = "x" }`),
+						block("", `{ recipient = "#a", username = "y" }`)),
+					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{uidAt(0, "b"), uidAt(1, "a")}},
+					Check: check(ums, map[string][2]string{
+						"a": {"#a", "https://hooks.slack.test/a"},
+						"b": {"#b", "https://hooks.slack.test/b"},
+					}),
+				},
+				{
+					Config:      cfg(ums, block("", `{ recipient = "#d" }`), block("", `{ recipient = "#c" }`)),
+					ExpectError: regexp.MustCompile(`Can't tell which integration this block updates`),
+				},
+			},
+		})
+	})
+}
