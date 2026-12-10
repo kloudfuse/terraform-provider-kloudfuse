@@ -1,4 +1,6 @@
-## Unreleased
+## 0.1.0 (December 10, 2026)
+
+First release. Requires a Kloudfuse release that includes the "Managed by Terraform" support in user-mgmt-service and the owning services; every run checks this and stops on an install without it.
 
 FEATURES:
 
@@ -25,3 +27,15 @@ FEATURES:
 * `kloudfuse_alert`: the events stream (`events { filter { ... } group_by = [...] count_unique = "..." limit = {...} }`) with threshold detection, written as the events query builder writes it: the GraphQL query the alerts datasource runs, and the `extraData` the editors reopen.
 * `kloudfuse_alert`: the traces stream (`traces { span_filter = "..." filter { ... } aggregate = "p99" measure = "duration_ns" group_by = [...] }`, or `errors_only = true` for the APM Errors chart's query) with threshold detection, written as the traces query builder writes it: the GraphQL query KfuseTraceAlertsDatasource runs, and the legacy filter state the editors reopen. Filters take `=`, `!=`, `=~`, `!~`, `exists`, `not_exists`, duration bounds (`>=`, `<=` on `duration_ns`/`duration_ms`) and `$.` JSON paths. Imports traces alerts the builder wrote; formulas and trace-id searches are refused.
 * `kloudfuse_alert`: the RUM stream (`rum { application = "..." event_type = "VIEW" filter { ... } aggregate = "p75" measure = "view.largest_contentful_paint" group_by = [...] limit = {...} }`) with threshold detection, written as the RUM query builder writes it: the GraphQL timeSeries query KfuseRumAlertsDatasource runs, and the extraData (scope under `rumSpecificData`) the editors reopen. Filters take `=`, `!=`, `=~`, `!~`, and `>=`/`<=` on numeric measures. Imports RUM alerts the builder wrote; alerts started from a RUM performance chart (error, crash, slow-render or frozen-frame rate) are refused. **New data source:** `kloudfuse_rum_application`, which finds one RUM application (id, type) by name.
+* **New resource:** `kloudfuse_contact_point`: one or more integrations sharing a name, with the root notification route the Kloudfuse UI gives a contact point. Integration blocks are matched by `uid`, or by type when that's unambiguous, never by position; when it's ambiguous the plan asks for `uid`, so a secret never moves to another integration. **New data source:** `kloudfuse_contact_point`, to reference a contact point created in the UI.
+* **New resource:** `kloudfuse_mute_timing` (a suppress schedule in the UI) and `kloudfuse_message_template` (notification templates).
+* **New resource:** `kloudfuse_slo`: availability, latency or custom objectives over a 1, 7 or 30 day window, as the SLO editor creates them.
+* **New resource:** `kloudfuse_saved_query`: a saved FuseQL log query.
+* **New resources** for metrics and ingest: `kloudfuse_derived_metric`, `kloudfuse_metric_shaping_rule`, `kloudfuse_rate_control_policy` (a stream's policy and class label rules, written so traffic never routes to a missing class), `kloudfuse_remap_config` and `kloudfuse_ingest_key` (zero-gap rotation with a second key).
+* **New resources** for logs: `kloudfuse_scheduled_search`, `kloudfuse_scheduled_view`, `kloudfuse_favorite_facet` and `kloudfuse_lookup_table` (rows uploaded from a CSV file).
+* **New resources** for RUM: `kloudfuse_rum_application` and `kloudfuse_rum_custom_facet`.
+* **New resource:** `kloudfuse_archives`: the install's ordered list of log archives. Creating it never changes or deletes an existing archive, and destroying it deletes only the archives in state.
+* **New resource:** `kloudfuse_llm_model_price`: prices for LLM Observability cost, adding a model or overriding a built-in price. Model names containing `/` aren't supported yet.
+* Team and policy names follow the Kloudfuse UI's rules.
+* An object deleted outside Terraform while still marked as managed fails the refresh with both ways out (`terraform state rm`, or detaching the marker) instead of being dropped and recreated; one only hidden from the token by folder access stays in state.
+* Releases are signed: `terraform-provider-kloudfuse_<version>_SHA256SUMS` comes with a detached GPG signature (`.sig`), key fingerprint `F1DBBB8D16E312C7BFE572E76307D7FA97371106`.
