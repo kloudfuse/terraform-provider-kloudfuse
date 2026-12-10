@@ -77,6 +77,7 @@ type TeamResourceModel struct {
 	Email    types.String `tfsdk:"email"`
 	Members  types.Set    `tfsdk:"members"`
 	Policies types.Set    `tfsdk:"policies"`
+	Managed  types.Bool   `tfsdk:"managed"`
 }
 
 func (r *TeamResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -92,6 +93,7 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"can't change the team's members, policy assignments or query priority either, even when Terraform doesn't " +
 			"manage them.",
 		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `name`.",
 				Computed:            true,
@@ -151,11 +153,16 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 	}
 }
 
-// ModifyPlan marks id unknown when the team is renamed (id is the name, and
+// ModifyPlan refuses to plan the team if the install reports teams as
+// unavailable, and marks id unknown when the team is renamed (id is the name, and
 // UseStateForUnknown would otherwise plan the old one), and when an
 // unconfirmed rename left assignments to clean up, so Update runs.
 func (r *TeamResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	if req.Plan.Raw.IsNull() {
+		return // destroy: always allowed
+	}
+	requirePlanAvailable(ctx, r.client, "kloudfuse_team", req, resp)
+	if resp.Diagnostics.HasError() || req.State.Raw.IsNull() {
 		return
 	}
 	var planName, stateName types.String
@@ -207,6 +214,7 @@ func (r *TeamResource) Create(ctx context.Context, req resource.CreateRequest, r
 	partial.ID = types.StringValue(name)
 	partial.Members = nullIfUnknown(plan.Members)
 	partial.Policies = nullIfUnknown(plan.Policies)
+	partial.Managed = types.BoolValue(false) // not locked yet
 	resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -220,6 +228,7 @@ func (r *TeamResource) Create(ctx context.Context, req resource.CreateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeGroup, name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -327,6 +336,7 @@ func (r *TeamResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeGroup, newName, &resp.Diagnostics)
 	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("members"), &plan.Members, planned.Members, &resp.Diagnostics)
 	keepPlannedIfUnconfigured(ctx, req.Config, path.Root("policies"), &plan.Policies, planned.Policies, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -655,6 +665,7 @@ func (r *TeamResource) readInto(ctx context.Context, name string, m *TeamResourc
 		diags.AddError("Failed to read team policies", err.Error())
 		return
 	}
+	m.Managed = readLocked(ctx, r.client, client.ManagedTypeGroup, name, diags)
 
 	known := map[string]string{}
 	if !m.Members.IsNull() && !m.Members.IsUnknown() {

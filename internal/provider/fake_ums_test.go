@@ -58,6 +58,19 @@ type fakeUMS struct {
 	// fail with 503 before taking effect (a transient error).
 	dropWritePuts int
 
+	// Capabilities and lock settings (see serveCapabilities).
+	capsMissing      bool              // the capabilities query doesn't exist (422, like gqlgen)
+	capsAPIVersion   int               // 0 = 1
+	capsUnavailable  map[string]string // type -> reason
+	capsOmit         map[string]bool   // types not listed at all
+	lockMissing      bool              // no /rbac/managed-objects endpoint
+	capsRequestCount int
+
+	// markers holds "Managed by Terraform" locks, keyed "type/name".
+	markers map[string]bool
+	// failMarks makes the next n lock PUTs return 500.
+	failMarks int
+
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
 	// failGets makes the next n policy GETs return 500 (not retried).
@@ -169,6 +182,22 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seg = append(seg, d)
+	}
+	if len(seg) == 3 && seg[0] == "config" && seg[1] == "graph" && seg[2] == "api" && r.Method == http.MethodPost {
+		f.serveCapabilities(w)
+		return
+	}
+	if len(seg) == 2 && seg[0] == "rbac" && seg[1] == "managed-objects" && r.Method == http.MethodGet {
+		if f.lockMissing {
+			http.Error(w, "404 page not found", http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"managed_objects":[],"total":0}`))
+		return
+	}
+	if len(seg) == 4 && seg[0] == "rbac" && seg[1] == "managed-objects" {
+		f.serveMarker(w, r, seg[2], seg[3])
+		return
 	}
 	// Grafana's GET /api/serviceaccounts/{id}, through UMS's /grafana proxy:
 	// the one place the login is returned for an exact account.
@@ -418,6 +447,15 @@ func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []strin
 				return
 			}
 			delete(f.teams, name) // mappings stay under the old name (UMS behaviour)
+			// UMS moves the lock with the name and drops any stale one on
+			// the new name.
+			oldKey, newKey := client.ManagedTypeGroup+"/"+name, client.ManagedTypeGroup+"/"+req.Name
+			if f.markers[oldKey] {
+				f.markers[newKey] = true
+			} else {
+				delete(f.markers, newKey)
+			}
+			delete(f.markers, oldKey)
 		}
 		team.email = req.Email
 		f.teams[req.Name] = team
@@ -1243,4 +1281,102 @@ func (f *fakeUMS) addUserMapping(policy, email string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.mappings[mappingKey{policy, client.EntityTypeUser, strings.ToLower(email)}] = true
+}
+
+// allResourceTypes is what a current install reports.
+var allResourceTypes = []struct{ typ, kind string }{
+	{"kloudfuse_folder", "data_source"},
+	{"kloudfuse_policy", "resource"},
+	{"kloudfuse_team", "resource"},
+	{"kloudfuse_service_account", "resource"},
+	{"kloudfuse_service_account_token", "resource"},
+	{"kloudfuse_query_priority", "resource"},
+	{"kloudfuse_query_class_defaults", "resource"},
+	{"kloudfuse_user", "resource"},
+}
+
+// capabilitiesJSON builds a capabilities response.
+func capabilitiesJSON(apiVersion int, unavailable map[string]string, omit map[string]bool) []byte {
+	if apiVersion == 0 {
+		apiVersion = 1
+	}
+	var res []map[string]any
+	for _, t := range allResourceTypes {
+		if omit[t.typ] {
+			continue
+		}
+		e := map[string]any{"type": t.typ, "kind": t.kind, "schemaVersion": 1, "available": true, "reason": nil}
+		if reason, ok := unavailable[t.typ]; ok {
+			e["available"], e["reason"] = false, reason
+		}
+		res = append(res, e)
+	}
+	out, _ := json.Marshal(map[string]any{"data": map[string]any{"capabilities": map[string]any{
+		"kfuseVersion": "4.4.0", "apiVersion": apiVersion, "features": []string{}, "resources": res,
+	}}})
+	return out
+}
+
+// serveCapabilities answers the capabilities GraphQL query.
+func (f *fakeUMS) serveCapabilities(w http.ResponseWriter) {
+	f.capsRequestCount++
+	if f.capsMissing {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"errors":[{"message":"Cannot query field \"capabilities\" on type \"Query\".","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}],"data":null}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(capabilitiesJSON(f.capsAPIVersion, f.capsUnavailable, f.capsOmit))
+}
+
+// serveMarker serves PUT/GET/DELETE /rbac/managed-objects/{type}/{name}.
+func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
+	key := typ + "/" + name
+	switch r.Method {
+	case http.MethodPut:
+		if r.Header.Get("X-Kloudfuse-Managed-By") != "terraform" {
+			http.Error(w, "the Terraform header is required", http.StatusBadRequest)
+			return
+		}
+		if f.failMarks > 0 {
+			f.failMarks--
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		if f.markers == nil {
+			f.markers = map[string]bool{}
+		}
+		f.markers[key] = true
+		_, _ = w.Write([]byte(`{"entity_type":"` + typ + `","entity_name":"` + name + `","managed_by":"terraform"}`))
+	case http.MethodGet:
+		if !f.markers[key] {
+			http.Error(w, "not managed", http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"entity_type":"` + typ + `","entity_name":"` + name + `","managed_by":"terraform"}`))
+	case http.MethodDelete:
+		if !f.markers[key] {
+			http.Error(w, "not managed", http.StatusNotFound)
+			return
+		}
+		delete(f.markers, key)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+// isMarked reports whether the object carries the lock.
+func (f *fakeUMS) isMarked(typ, name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.markers[typ+"/"+name]
+}
+
+// detachMarker removes a lock, as an admin's "Detach from Terraform" would.
+func (f *fakeUMS) detachMarker(typ, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.markers, typ+"/"+name)
 }

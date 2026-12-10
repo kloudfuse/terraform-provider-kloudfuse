@@ -25,6 +25,7 @@ import (
 
 var (
 	_ resource.Resource                   = &PolicyResource{}
+	_ resource.ResourceWithModifyPlan     = &PolicyResource{}
 	_ resource.ResourceWithConfigure      = &PolicyResource{}
 	_ resource.ResourceWithImportState    = &PolicyResource{}
 	_ resource.ResourceWithValidateConfig = &PolicyResource{}
@@ -47,6 +48,7 @@ type PolicyResourceModel struct {
 	Type    types.String `tfsdk:"type"`
 	Streams types.Set    `tfsdk:"streams"`
 	Filters types.List   `tfsdk:"filters"`
+	Managed types.Bool   `tfsdk:"managed"`
 }
 
 // PolicyFilterModel is one data filter.
@@ -78,6 +80,7 @@ func (r *PolicyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 		MarkdownDescription: "An RBAC policy: which data streams it covers and, for `custom` policies, " +
 			"which label filters restrict the data. Assign policies to teams, users and service accounts.",
 		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `name`.",
 				Computed:            true,
@@ -167,6 +170,15 @@ func (r *PolicyResource) ValidateConfig(ctx context.Context, req resource.Valida
 	}
 }
 
+// ModifyPlan refuses to plan the resource if the install reports it as
+// unavailable. Destroy plans are always allowed.
+func (r *PolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requirePlanAvailable(ctx, r.client, "kloudfuse_policy", req, resp)
+}
+
 func (r *PolicyResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {
 		return
@@ -206,7 +218,10 @@ func (r *PolicyResource) Create(ctx context.Context, req resource.CreateRequest,
 	// The policy exists now. Save it to state before reading it back, so a
 	// failed read leaves it tracked (Terraform marks it tainted and replaces
 	// it next time) instead of orphaned and blocking the next create with 409.
+	// managed is known false until the lock is set, so the early state has no
+	// unknown value left in it.
 	plan.ID = types.StringValue(p.Name)
+	plan.Managed = types.BoolValue(false)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -216,6 +231,7 @@ func (r *PolicyResource) Create(ctx context.Context, req resource.CreateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypePolicy, p.Name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -241,6 +257,7 @@ func (r *PolicyResource) Read(ctx context.Context, req resource.ReadRequest, res
 	}
 
 	resp.Diagnostics.Append(state.fromAPI(p)...)
+	state.Managed = readLocked(ctx, r.client, client.ManagedTypePolicy, name, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -275,6 +292,7 @@ func (r *PolicyResource) Update(ctx context.Context, req resource.UpdateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypePolicy, p.Name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

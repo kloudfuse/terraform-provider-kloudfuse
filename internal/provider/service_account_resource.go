@@ -24,6 +24,7 @@ import (
 
 var (
 	_ resource.Resource                = &ServiceAccountResource{}
+	_ resource.ResourceWithModifyPlan  = &ServiceAccountResource{}
 	_ resource.ResourceWithConfigure   = &ServiceAccountResource{}
 	_ resource.ResourceWithImportState = &ServiceAccountResource{}
 )
@@ -55,6 +56,7 @@ type ServiceAccountResourceModel struct {
 	Policies  types.Set    `tfsdk:"policies"`
 	Login     types.String `tfsdk:"login"`
 	GrafanaID types.Int64  `tfsdk:"grafana_id"`
+	Managed   types.Bool   `tfsdk:"managed"`
 }
 
 func (r *ServiceAccountResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -66,6 +68,7 @@ func (r *ServiceAccountResource) Schema(ctx context.Context, req resource.Schema
 		MarkdownDescription: "A service account: a non-human identity for automation, which authenticates with " +
 			"`kloudfuse_service_account_token` tokens. Shown under Service Accounts in the Kloudfuse UI.",
 		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `name`.",
 				Computed:            true,
@@ -115,6 +118,15 @@ func (r *ServiceAccountResource) Schema(ctx context.Context, req resource.Schema
 	}
 }
 
+// ModifyPlan refuses to plan the resource if the install reports it as
+// unavailable. Destroy plans are always allowed.
+func (r *ServiceAccountResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requirePlanAvailable(ctx, r.client, "kloudfuse_service_account", req, resp)
+}
+
 func (r *ServiceAccountResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {
 		return
@@ -162,6 +174,7 @@ func (r *ServiceAccountResource) Create(ctx context.Context, req resource.Create
 	partial.Policies = nullIfUnknown(plan.Policies)
 	partial.Login = types.StringNull()
 	partial.GrafanaID = types.Int64Null()
+	partial.Managed = types.BoolValue(false) // not locked yet
 	resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -175,6 +188,7 @@ func (r *ServiceAccountResource) Create(ctx context.Context, req resource.Create
 		resp.Diagnostics.AddError("Service account missing after create", fmt.Sprintf("Created %q but can't find it.", name))
 		return
 	}
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeServiceAccount, name, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -244,6 +258,7 @@ func (r *ServiceAccountResource) Update(ctx context.Context, req resource.Update
 		}
 		return
 	}
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeServiceAccount, name, &resp.Diagnostics)
 	// Unconfigured role and policies were planned from state; keep that, so a
 	// change on the server since the plan shows on the next refresh instead
 	// of failing the apply as an inconsistent result.
@@ -354,6 +369,7 @@ func (r *ServiceAccountResource) readInto(ctx context.Context, name string, m *S
 	m.Login = types.StringValue(r.login(ctx, sa, m, diags))
 	m.GrafanaID = types.Int64Value(sa.LocalGrafanaID)
 	m.Policies = stringSet(policies, diags)
+	m.Managed = readLocked(ctx, r.client, client.ManagedTypeServiceAccount, sa.Name, diags)
 	return true
 }
 

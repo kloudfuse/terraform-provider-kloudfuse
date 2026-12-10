@@ -19,6 +19,7 @@ import (
 
 var (
 	_ resource.Resource                   = &QueryClassDefaultsResource{}
+	_ resource.ResourceWithModifyPlan     = &QueryClassDefaultsResource{}
 	_ resource.ResourceWithConfigure      = &QueryClassDefaultsResource{}
 	_ resource.ResourceWithImportState    = &QueryClassDefaultsResource{}
 	_ resource.ResourceWithValidateConfig = &QueryClassDefaultsResource{}
@@ -105,6 +106,15 @@ func (r *QueryClassDefaultsResource) ValidateConfig(ctx context.Context, req res
 			fmt.Sprintf("Each class needs a stream = \"*\" row, which the server never removes; missing for: %s.",
 				strings.Join(missing, ", ")))
 	}
+}
+
+// ModifyPlan refuses to plan the resource if the install reports it as
+// unavailable. Destroy plans are always allowed.
+func (r *QueryClassDefaultsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requirePlanAvailable(ctx, r.client, "kloudfuse_query_class_defaults", req, resp)
 }
 
 func (r *QueryClassDefaultsResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

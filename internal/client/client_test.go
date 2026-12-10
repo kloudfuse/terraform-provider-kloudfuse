@@ -213,6 +213,104 @@ func TestDoOnceNeverRetries(t *testing.T) {
 	}
 }
 
+func TestGetCapabilities(t *testing.T) {
+	t.Run("ok and cached", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.URL.Path != "/config/graph/api" || r.Method != http.MethodPost {
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			}
+			_, _ = w.Write([]byte(`{"data":{"capabilities":{"kfuseVersion":"4.4.0","apiVersion":1,"features":[],"resources":[{"type":"kloudfuse_team","kind":"resource","schemaVersion":1,"available":true,"reason":null}]}}}`))
+		}))
+		defer srv.Close()
+		c := newTestClient(t, srv, -1)
+		for i := 0; i < 2; i++ {
+			caps, err := c.GetCapabilities(context.Background())
+			if err != nil || caps.KfuseVersion != "4.4.0" || caps.Lookup("kloudfuse_team", "resource") == nil {
+				t.Fatalf("caps=%+v err=%v", caps, err)
+			}
+		}
+		if calls.Load() != 1 {
+			t.Errorf("calls = %d, want 1 (cached)", calls.Load())
+		}
+	})
+	t.Run("missing query (gqlgen 422)", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"errors":[{"message":"Cannot query field \"capabilities\" on type \"Query\"."}],"data":null}`))
+		}))
+		defer srv.Close()
+		_, err := newTestClient(t, srv, -1).GetCapabilities(context.Background())
+		var unsupported *ErrCapabilitiesUnsupported
+		if !errors.As(err, &unsupported) {
+			t.Fatalf("err = %v, want ErrCapabilitiesUnsupported", err)
+		}
+	})
+	t.Run("404 names the full URL", func(t *testing.T) {
+		srv := httptest.NewServer(http.NotFoundHandler())
+		defer srv.Close()
+		c, err := New(Config{URL: srv.URL + "/kfuse", HTTPClient: srv.Client(), MaxRetries: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.GetCapabilities(context.Background())
+		var unsupported *ErrCapabilitiesUnsupported
+		if !errors.As(err, &unsupported) || !strings.Contains(err.Error(), srv.URL+"/kfuse/config/graph/api") {
+			t.Fatalf("err = %v, want ErrCapabilitiesUnsupported naming the full URL", err)
+		}
+	})
+	t.Run("missing query (200 with errors)", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"errors":[{"message":"Cannot query field \"capabilities\" on type \"Query\"."}]}`))
+		}))
+		defer srv.Close()
+		_, err := newTestClient(t, srv, -1).GetCapabilities(context.Background())
+		var unsupported *ErrCapabilitiesUnsupported
+		if !errors.As(err, &unsupported) {
+			t.Fatalf("err = %v, want ErrCapabilitiesUnsupported", err)
+		}
+	})
+	t.Run("other errors are not cached", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"capabilities":{"kfuseVersion":"4.4.0","apiVersion":1,"features":[],"resources":[]}}}`))
+		}))
+		defer srv.Close()
+		c := newTestClient(t, srv, -1)
+		if _, err := c.GetCapabilities(context.Background()); err == nil {
+			t.Fatal("want error on first call")
+		}
+		if _, err := c.GetCapabilities(context.Background()); err != nil {
+			t.Fatalf("second call: %v", err)
+		}
+	})
+}
+
+// The capabilities query is a POST but only reads, so transient failures
+// are retried like a GET.
+func TestGetCapabilitiesRetriesTransientErrors(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"capabilities":{"kfuseVersion":"4.4.0","apiVersion":1,"features":[],"resources":[]}}}`))
+	}))
+	defer srv.Close()
+	if _, err := newTestClient(t, srv, 3).GetCapabilities(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("calls = %d, want 3", calls.Load())
+	}
+}
+
 func TestRedirectNotFollowed(t *testing.T) {
 	var targetCalls atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

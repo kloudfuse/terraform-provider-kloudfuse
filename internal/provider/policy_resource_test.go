@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -412,6 +413,39 @@ resource "kloudfuse_policy" "test" {
 						return nil
 					},
 				),
+			},
+		},
+	})
+}
+
+// The state saved before the read-back has managed known (false): an unknown
+// left in it makes Terraform add "Provider returned invalid result object
+// after apply" to the read error.
+func TestPolicyResource_EarlySaveHasKnownManaged(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_policy" "test" {
+  name    = "flaky"
+  streams = ["logs"]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		ErrorCheck: func(err error) error {
+			msg := strings.Join(strings.Fields(err.Error()), " ")
+			if strings.Contains(msg, "Failed to read policy after write") && !strings.Contains(msg, "invalid result object") {
+				return nil
+			}
+			return err
+		},
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					ums.failGets = 1
+					ums.mu.Unlock()
+				},
+				Config: cfg,
 			},
 		},
 	})

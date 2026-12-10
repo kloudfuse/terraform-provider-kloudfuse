@@ -23,6 +23,7 @@ import (
 
 var (
 	_ resource.Resource                = &UserResource{}
+	_ resource.ResourceWithModifyPlan  = &UserResource{}
 	_ resource.ResourceWithConfigure   = &UserResource{}
 	_ resource.ResourceWithImportState = &UserResource{}
 )
@@ -67,6 +68,7 @@ type UserResourceModel struct {
 	Exists          types.Bool   `tfsdk:"exists"`
 	Login           types.String `tfsdk:"login"`
 	AuthType        types.String `tfsdk:"auth_type"`
+	Managed         types.Bool   `tfsdk:"managed"`
 }
 
 func (r *UserResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -89,6 +91,7 @@ func (r *UserResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"would be recreated at their next sign-in anyway). Set `delete_on_destroy` to remove the user from " +
 			"the organization as well; the policies are then removed only once the user is gone.",
 		Attributes: map[string]schema.Attribute{
+			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `email`.",
 				Computed:            true,
@@ -154,6 +157,15 @@ func (r *UserResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 	}
 }
 
+// ModifyPlan refuses to plan the resource if the install reports it as
+// unavailable. Destroy plans are always allowed.
+func (r *UserResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	requirePlanAvailable(ctx, r.client, "kloudfuse_user", req, resp)
+}
+
 func (r *UserResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {
 		return
@@ -182,6 +194,7 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 	partial.Policies = nullIfUnknown(plan.Policies)
 	partial.Exists = types.BoolValue(false)
 	partial.Login, partial.AuthType = types.StringNull(), types.StringNull()
+	partial.Managed = types.BoolValue(false) // not locked yet
 	resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -192,6 +205,9 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Lock by email whether or not the user has signed in yet, so the
+	// policies are protected too (they're stored by email).
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeUser, plan.Email.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -219,6 +235,9 @@ func (r *UserResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Lock by email whether or not the user has signed in yet, so the
+	// policies are protected too (they're stored by email).
+	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeUser, plan.Email.ValueString(), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -246,6 +265,18 @@ func (r *UserResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	// manage are left alone.
 	if managed {
 		removeAllPolicyAssignments(ctx, r.client, client.EntityTypeUser, email, &resp.Diagnostics)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The user stays (unless deleted above, which drops the lock with it), so
+	// remove the "Managed by Terraform" lock: Terraform no longer manages
+	// them, and the UI must be able to change them again.
+	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeUser, email); err != nil {
+		resp.Diagnostics.AddError("Failed to unlock user",
+			fmt.Sprintf("%s is no longer managed by Terraform, but the \"Managed by Terraform\" lock couldn't be "+
+				"removed, so the user can't be changed in the UI. An admin can detach them there. Error: %s", email, err))
 	}
 }
 
@@ -395,6 +426,7 @@ func (r *UserResource) readInto(ctx context.Context, m *UserResourceModel, diags
 	}
 	m.ID, m.Email = types.StringValue(email), types.StringValue(email)
 	m.Policies = stringSet(policies, diags)
+	m.Managed = readLocked(ctx, r.client, client.ManagedTypeUser, email, diags)
 
 	u, err := r.client.GetUser(ctx, email)
 	switch {
