@@ -9,14 +9,16 @@
 #   that changes the release setup, builds a snapshot: the same files,
 #   unsigned, uploaded as a workflow artifact only.
 #
-# Signing: add the repository secrets GPG_PRIVATE_KEY (ASCII-armored) and
-# PASSPHRASE. Without them a tag release fails, unless the repository variable
+# Signing: the secrets GPG_PRIVATE_KEY (ASCII-armored) and PASSPHRASE belong
+# to the "release" environment, not the repository, so only this job (after
+# the environment's reviewers approve it) gets them; see RELEASING.md.
+# Without them a tag release fails, unless the repository variable
 # ALLOW_UNSIGNED_RELEASE is set to "true"; then it builds unsigned files and
 # the draft's title and notes say UNSIGNED. The Terraform Registry needs them
 # signed.
 #
-# The release job runs in the "release" environment, so required reviewers or
-# a tag restriction can be attached to it in the repository settings.
+# The release job runs in the "release" environment, which requires a
+# reviewer to approve each run (Settings > Environments > release).
 name: Release
 
 on:
