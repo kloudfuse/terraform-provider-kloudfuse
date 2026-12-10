@@ -303,7 +303,7 @@ func (r *RemapConfigResource) ModifyPlan(ctx context.Context, req resource.Modif
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_remap_config", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_remap_config", req, resp)
 }
 
 func (r *RemapConfigResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

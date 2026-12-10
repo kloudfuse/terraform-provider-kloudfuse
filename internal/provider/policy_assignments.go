@@ -4,11 +4,22 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
+
+// policyNamesValidator checks the elements of a team's, service account's or
+// user's policies set. Policy names go into the mapping request path, so "."
+// and ".." are refused: a proxy or router can normalize them away and send
+// the request to another route.
+func policyNamesValidator() validator.Set {
+	return setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1), stringvalidator.NoneOf(".", ".."))
+}
 
 // reconcilePolicyAssignments makes the policies directly assigned to an
 // entity exactly want.
