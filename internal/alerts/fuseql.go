@@ -123,6 +123,11 @@ func offset(s *scanner.Scanner, text string) int {
 	return p
 }
 
+// HasAutoRollup reports whether a FuseQL query has a `timeslice auto`
+// bucket (or `timeslice(field) auto`), read with the lexer, so the words in a
+// quoted string or a comment don't count.
+func HasAutoRollup(text string) bool { return len(autoRollupSpans(text)) > 0 }
+
 // autoRollupSpans returns where `auto` stands as a timeslice bucket.
 func autoRollupSpans(text string) [][2]int {
 	toks := lexFuseQL(text)

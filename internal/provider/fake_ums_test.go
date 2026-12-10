@@ -114,6 +114,8 @@ type fakeUMS struct {
 	configWrites int
 	// logsWrites counts logs-query-service mutations (fake_logs_test.go).
 	logsWrites int
+	// beffeState is beffe's saved queries (fake_beffe_test.go).
+	beffeState *fakeBeffe
 	// failConfigOps makes the next n calls of a config-mgmt-service root
 	// field (pauseMetricShapingRule, ...) answer a GraphQL error, unapplied.
 	failConfigOps map[string]int
@@ -277,6 +279,10 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(seg) == 3 && seg[0] == "rum" && seg[1] == "graph" && seg[2] == "api" && r.Method == http.MethodPost {
 		f.serveRumQuery(w, r)
+		return
+	}
+	if len(seg) >= 2 && seg[0] == "beffe" && seg[1] == "workbooks" {
+		f.serveWorkbooks(w, r, seg[2:])
 		return
 	}
 	if len(seg) == 2 && seg[0] == "conf" && seg[1] == "config.json" && r.Method == http.MethodGet {
@@ -1424,6 +1430,7 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_rum_custom_facet", "resource"},
 	{"kloudfuse_archives", "resource"},
 	{"kloudfuse_llm_model_price", "resource"},
+	{"kloudfuse_saved_query", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1778,6 +1785,7 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypeFavoriteFacet: true, client.ManagedTypeLookupTable: true,
 	client.ManagedTypeRumApplication: true, client.ManagedTypeRumCustomFacet: true,
 	client.ManagedTypeArchiveConfig: true, client.ManagedTypeLlmModelPrice: true,
+	client.ManagedTypeSavedQuery: true,
 }
 
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
