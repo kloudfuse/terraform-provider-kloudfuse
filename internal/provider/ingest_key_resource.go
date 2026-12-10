@@ -83,9 +83,14 @@ func (r *IngestKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 			"Kloudfuse keeps only its hash and never returns it. The lock also blocks adding or deleting tokens in the " +
 			"UI (an admin can detach the key first), and tokens other than Terraform's aren't modelled. To rotate the " +
 			"token, change `token_name` or `token_expires_at`: Terraform adds a new token to the key, then deletes the " +
-			"old one, so the key, its labels and its other tokens stay, and data sent with the old token is refused " +
-			"from then on. Replacing the resource (`terraform apply -replace=...`) instead deletes the key with all its " +
-			"tokens, and creates a new key with a new id. Keys " +
+			"old one, all in the same apply, so the key, its labels and its other tokens stay, and data sent with the old " +
+			"token is refused from then on, before senders can have the new one. To rotate without that gap, run two " +
+			"keys side by side: add a second `kloudfuse_ingest_key` with the same `labels` and a new `display_name` " +
+			"(display names are unique) and apply, so both tokens work; move the senders to the new key's `token`; then " +
+			"remove the old key from the configuration and apply. The new key has a new id, so update anything that " +
+			"matches the old one (such as a rate-control label rule on `api_key`). Replacing the resource " +
+			"(`terraform apply -replace=...`) instead deletes the key with all its tokens, and creates a new key with a " +
+			"new id. Keys " +
 			"defined in the operator's YAML configuration are read-only and can't be imported.",
 		Attributes: map[string]schema.Attribute{
 			"managed": managedAttribute(),
@@ -117,7 +122,7 @@ func (r *IngestKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 			"token_name": schema.StringAttribute{
 				MarkdownDescription: "Name of the token Terraform creates with the key. Defaults to `terraform`. At most 64 " +
 					"characters, without surrounding spaces. Changing it rotates the token: a new token is added to the " +
-					"key, then the old one is deleted. After an import it's only recorded, since Terraform didn't create " +
+					"key, then the old one is deleted, in the same apply (see the resource description for a rotation without a gap). After an import it's only recorded, since Terraform didn't create " +
 					"the key's tokens.",
 				Optional: true,
 				Computed: true,
