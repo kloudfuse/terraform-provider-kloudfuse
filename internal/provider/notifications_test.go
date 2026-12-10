@@ -912,6 +912,69 @@ resource "kloudfuse_contact_point" "test" {
 	})
 }
 
+// An import lists integrations by type, then uid; a configuration in
+// another order (here two webhooks whose random uids sort the other way, and
+// whose secrets aren't in the configuration) pairs each block with its own
+// integration: the apply updates both in place, no secret moves, and the
+// next plan is empty.
+func TestContactPoint_ImportOrderDiffersFromConfig(t *testing.T) {
+	ums := newFakeUMS(t)
+	seedIntegrations(ums, "hooks",
+		client.ContactPointIntegration{UID: "zz9", Type: "webhook", Settings: map[string]any{"url": "https://first.test", "password": "secret-first"}},
+		client.ContactPointIntegration{UID: "aa1", Type: "webhook", Settings: map[string]any{"url": "https://second.test", "password": "secret-second"}},
+		client.ContactPointIntegration{UID: "mm5", Type: "email", Settings: map[string]any{"addresses": "a@example.com"}},
+	)
+	cfg := providerConfig(ums.URL()) + `
+import {
+  to = kloudfuse_contact_point.test
+  id = "hooks"
+}
+resource "kloudfuse_contact_point" "test" {
+  name = "hooks"
+  integration {
+    type     = "webhook"
+    settings = jsonencode({ url = "https://first.test" })
+  }
+  integration {
+    type     = "webhook"
+    settings = jsonencode({ url = "https://second.test" })
+  }
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "a@example.com" })
+  }
+}
+`
+	uidAt := func(i int, want string) plancheck.PlanCheck {
+		return plancheck.ExpectKnownValue(cpAddr, tfjsonpath.New("integration").AtSliceIndex(i).AtMapKey("uid"),
+			knownvalue.StringExact(want))
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(cpAddr, plancheck.ResourceActionUpdate),
+					uidAt(0, "zz9"), uidAt(1, "aa1"), uidAt(2, "mm5"),
+				}},
+				Check: func(*terraform.State) error {
+					got := map[string]client.ContactPointIntegration{}
+					for _, ci := range ums.integrationsNamed("hooks") {
+						got[ci.UID] = ci
+					}
+					if len(got) != 3 || got["zz9"].Settings["password"] != "secret-first" || got["zz9"].Settings["url"] != "https://first.test" ||
+						got["aa1"].Settings["password"] != "secret-second" || got["aa1"].Settings["url"] != "https://second.test" {
+						return fmt.Errorf("integrations = %+v", got)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
 func TestContactPoint_ExistingNameRefused(t *testing.T) {
 	ums := newFakeUMS(t)
 	resource.UnitTest(t, resource.TestCase{
@@ -1499,6 +1562,10 @@ resource "kloudfuse_message_template" "t" {
   template = "{{ define \"tfacc` + suffix + `\" }}{{ .Status }}{{ end }}"
 }
 
+# Integrations in type order (email, webhook), the order an import lists
+# them in: ImportStateVerify compares the list position by position. (In any
+# other order an apply would only reorder them in place; see
+# TestContactPoint_ImportOrderDiffersFromConfig.)
 resource "kloudfuse_contact_point" "c" {
   name         = "` + name + `"
   mute_timings = [kloudfuse_mute_timing.m.name]
