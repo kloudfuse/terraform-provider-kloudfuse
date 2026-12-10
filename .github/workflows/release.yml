@@ -1,0 +1,129 @@
+# Builds the provider's release files with GoReleaser: one zip per OS and
+# architecture, a SHA256SUMS file, and its GPG signature, named the way
+# `terraform init` and the Terraform Registry expect.
+#
+# - Pushing a tag like v1.2.3 builds a release from it and attaches the files
+#   to a *draft* GitHub release, for a person to check and publish. Re-running
+#   it replaces that draft rather than adding a second one.
+# - Running the workflow by hand (from any branch or tag), or a pull request
+#   that changes the release setup, builds a snapshot: the same files,
+#   unsigned, uploaded as a workflow artifact only.
+#
+# Signing: add the repository secrets GPG_PRIVATE_KEY (ASCII-armored) and
+# PASSPHRASE. Without them a tag release fails, unless the repository variable
+# ALLOW_UNSIGNED_RELEASE is set to "true"; then it builds unsigned files and
+# the draft's title and notes say UNSIGNED. The Terraform Registry needs them
+# signed.
+#
+# The release job runs in the "release" environment, so required reviewers or
+# a tag restriction can be attached to it in the repository settings.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.goreleaser.yml'
+      - '.github/workflows/release.yml'
+      - 'terraform-registry-manifest.json'
+      - 'scripts/stage-snapshot-manifest.sh'
+      - 'GNUmakefile'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: GoReleaser
+    # Only a pushed tag gets write access and the signing key. Snapshot runs
+    # build pull-request code (whose .goreleaser.yml hooks run commands), so
+    # they get neither. A manual run with a tag selected is a snapshot too.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      # Creating the draft release.
+      contents: write
+    steps:
+      # Decides signed vs unsigned without exposing the key to later steps.
+      - name: Check for a signing key
+        id: signing
+        env:
+          HAS_KEY: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+          ALLOW_UNSIGNED: ${{ vars.ALLOW_UNSIGNED_RELEASE }}
+        run: |
+          if [ "$HAS_KEY" = "true" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$ALLOW_UNSIGNED" = "true" ]; then
+            echo "::warning::GPG_PRIVATE_KEY is not set; building an UNSIGNED draft release (ALLOW_UNSIGNED_RELEASE=true)."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::GPG_PRIVATE_KEY is not set. Add the signing secrets, or set the repository variable ALLOW_UNSIGNED_RELEASE=true to build an unsigned draft."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # GoReleaser reads the tag and commit history.
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - name: Import GPG key
+        id: import_gpg
+        if: steps.signing.outputs.signed == 'true'
+        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.PASSPHRASE }}
+      - name: Release
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          # Keep in step with the snapshot job and GNUmakefile.
+          version: 'v2.20.3'
+          # Unsigned (--skip=sign) only when the check above allowed it.
+          args: release --clean ${{ steps.signing.outputs.signed != 'true' && '--skip=sign' || '' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
+          # Read by release.name_template / header in .goreleaser.yml.
+          RELEASE_UNSIGNED: ${{ steps.signing.outputs.signed != 'true' && 'true' || '' }}
+
+  snapshot:
+    name: GoReleaser snapshot
+    if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Read-only, no secrets: this builds whatever the pull request contains.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # Don't leave the token in .git/config for the build's hooks to find.
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      - name: Snapshot
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: 'v2.20.3'
+          args: release --snapshot --clean --skip=sign
+      - name: Add the registry manifest
+        run: ./scripts/stage-snapshot-manifest.sh
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: |
+            dist/*.zip
+            dist/*_SHA256SUMS*
+            dist/*_manifest.json
+          if-no-files-found: error

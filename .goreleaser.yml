@@ -51,6 +51,9 @@ checksum:
   algorithm: sha256
 signs:
   - artifacts: checksum
+    # The release workflow passes --skip=sign only when no signing key is
+    # configured and ALLOW_UNSIGNED_RELEASE=true (see
+    # .github/workflows/release.yml).
     args:
       # if you are using this in a GitHub action or some other automated pipeline, you 
       # need to pass the batch flag to indicate its not interactive.
@@ -65,7 +68,15 @@ release:
   extra_files:
     - glob: 'terraform-registry-manifest.json'
       name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'
-  # If you want to manually examine the release before its live, uncomment this line:
-  # draft: true
+  # A person checks the files and publishes the release.
+  draft: true
+  # A re-run of the workflow for the same tag replaces its draft.
+  replace_existing_draft: true
+  # The release workflow sets RELEASE_UNSIGNED when it built without a signing
+  # key (only allowed with ALLOW_UNSIGNED_RELEASE=true), so nobody publishes
+  # an unsigned draft by mistake.
+  name_template: '{{ .Tag }}{{ if index .Env "RELEASE_UNSIGNED" }} (UNSIGNED - do not publish to the Registry){{ end }}'
+  header: |
+    {{ if index .Env "RELEASE_UNSIGNED" }}**UNSIGNED BUILD.** These files have no GPG signature (`SHA256SUMS.sig` is missing), so the Terraform Registry will reject them. Do not publish this draft; configure the signing secrets and re-run the tag.{{ end }}
 changelog:
   disable: true
