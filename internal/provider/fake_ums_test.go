@@ -1741,10 +1741,19 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypeQueryClassDefaults: true, client.ManagedTypeQueryPriority: true,
 }
 
+func fakeManagedTypeNames() []string {
+	var out []string
+	for t := range fakeManagedTypes {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
 	key := typ + "/" + name
 	if !fakeManagedTypes[typ] {
-		http.Error(w, "invalid entity type", http.StatusBadRequest)
+		http.Error(w, "invalid entity_type, must be one of: "+strings.Join(fakeManagedTypeNames(), ", "), http.StatusBadRequest)
 		return
 	}
 	switch r.Method {

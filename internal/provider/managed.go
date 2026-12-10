@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -73,10 +74,12 @@ func lockFailureDetail(entityType, name string, err error) string {
 }
 
 // markerErrorDetail describes a managed-objects error. user-mgmt-service
-// answers 400 for a marker type it doesn't know, which means the install
-// predates locking that kind of object.
+// answers 400 "invalid entity_type, must be one of: ..." for a marker type it
+// doesn't know (managed_object_handler.go managedObjectVars), which means the
+// install predates locking that kind of object. Other 400s (a missing
+// header, an empty name) keep their own message.
 func markerErrorDetail(entityType string, err error) string {
-	if client.IsBadRequest(err) {
+	if client.IsBadRequest(err) && strings.Contains(err.Error(), "invalid entity_type") {
 		return fmt.Sprintf("%s (this Kloudfuse release can't lock %s objects; upgrade Kloudfuse to use this resource)", err, entityType)
 	}
 	return err.Error()
