@@ -6,7 +6,9 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -58,23 +60,53 @@ func checkInstall(ctx context.Context, c *client.Client, diags *diag.Diagnostics
 // (callers return early on destroy plans, which are always allowed). When
 // the plan is a no-op for a resource already in state, an unavailable type
 // is reported as a warning instead: nothing would be sent to the install, and
-// failing would block every plan in the workspace. Creating or changing the
-// resource still fails.
-func requirePlanAvailable(ctx context.Context, c *client.Client, typ string, req resource.ModifyPlanRequest, diags *diag.Diagnostics) {
-	if req.State.Raw.IsNull() || !req.Plan.Raw.Equal(req.State.Raw) {
-		requireAvailable(ctx, c, typ, kindResource, diags)
+// failing would block every plan in the workspace. A plan whose only change
+// is re-setting the "Managed by Terraform" lock (managed = false -> true,
+// after an import or a detach in the UI) counts as a no-op too: the lock is
+// left as it is, so the plan is empty, and the next plan once the type is
+// available again sets it. Creating or changing the resource still fails.
+func requirePlanAvailable(ctx context.Context, c *client.Client, typ string, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() {
+		requireAvailable(ctx, c, typ, kindResource, &resp.Diagnostics)
 		return
+	}
+	relockOnly := false
+	if !req.Plan.Raw.Equal(req.State.Raw) {
+		relockOnly = onlyRelocks(ctx, req)
+		if !relockOnly {
+			requireAvailable(ctx, c, typ, kindResource, &resp.Diagnostics)
+			return
+		}
 	}
 	var local diag.Diagnostics
 	requireAvailable(ctx, c, typ, kindResource, &local)
+	if local.HasError() && relockOnly {
+		var managed types.Bool
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("managed"), &managed)...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("managed"), managed)...)
+	}
 	for _, d := range local {
 		if d.Severity() == diag.SeverityError {
-			diags.AddWarning(d.Summary(), d.Detail()+
+			resp.Diagnostics.AddWarning(d.Summary(), d.Detail()+
 				" The plan doesn't change this resource, so it isn't refused; creating or changing it will be.")
 			continue
 		}
-		diags.Append(d)
+		resp.Diagnostics.Append(d)
 	}
+}
+
+// onlyRelocks reports whether the plan differs from the state only in the
+// "managed" attribute (false or null in state, true in the plan).
+func onlyRelocks(ctx context.Context, req resource.ModifyPlanRequest) bool {
+	var stateManaged types.Bool
+	if d := req.State.GetAttribute(ctx, path.Root("managed"), &stateManaged); d.HasError() {
+		return false // the resource has no "managed" attribute
+	}
+	plan := req.Plan
+	if d := plan.SetAttribute(ctx, path.Root("managed"), stateManaged); d.HasError() {
+		return false
+	}
+	return plan.Raw.Equal(req.State.Raw)
 }
 
 // requireAvailable adds an error if the install reports typ (of the given

@@ -4,7 +4,7 @@ page_title: "kloudfuse_archives Resource - kloudfuse"
 subcategory: ""
 description: |-
   Every log archive on the install, as one ordered list: the log archives the UI lists, which copy matching logs to the install's archive bucket for later hydration. There is one list per install, so declare this resource once.
-  It owns every archive, but creating it never deletes one: when the install has archives that aren't in the configuration (or are, with another prefix), the plan and the apply fail, naming them. Import the resource to adopt them (terraform import kloudfuse_archives.<name> default); the plan then shows any deletion. Once it's managed, an archive created in the UI shows as a change that deletes it; an apply deletes only archives its plan showed, and fails, changing nothing, on one created since the plan. Destroying the resource deletes the archives in its state. Deleting an archive never deletes what it has already written: its objects stay in the bucket.
+  It owns every archive, but creating it never deletes or changes one: when the install has archives that aren't in the configuration (or are, with another prefix), or are configured differently (filters, index_logs, compression_format, enabled or order), the plan and the apply fail, naming them. Import the resource to adopt them (terraform import kloudfuse_archives.<name> default); the plan then shows what changes. Once it's managed, an archive created in the UI shows as a change that deletes it; an apply deletes only archives its plan showed, and fails, changing nothing, on one created (or recreated with another prefix) since the plan. Destroying the resource deletes the archives in its state. Deleting an archive never deletes what it has already written: its objects stay in the bucket.
   The order of the archive blocks is the routing priority: each log goes to the first archive whose filters match, and to no other. The bucket and its credentials are Helm values, not part of this resource. Needs the logs stream, log archiving and remap enabled.
 ---
 
@@ -12,17 +12,18 @@ description: |-
 
 Every log archive on the install, as one ordered list: the log archives the UI lists, which copy matching logs to the install's archive bucket for later hydration. There is one list per install, so declare this resource once.
 
-It owns **every** archive, but creating it never deletes one: when the install has archives that aren't in the configuration (or are, with another prefix), the plan and the apply fail, naming them. Import the resource to adopt them (`terraform import kloudfuse_archives.<name> default`); the plan then shows any deletion. Once it's managed, an archive created in the UI shows as a change that deletes it; an apply deletes only archives its plan showed, and fails, changing nothing, on one created since the plan. Destroying the resource deletes the archives in its state. Deleting an archive never deletes what it has already written: its objects stay in the bucket.
+It owns **every** archive, but creating it never deletes or changes one: when the install has archives that aren't in the configuration (or are, with another prefix), or are configured differently (filters, `index_logs`, `compression_format`, `enabled` or order), the plan and the apply fail, naming them. Import the resource to adopt them (`terraform import kloudfuse_archives.<name> default`); the plan then shows what changes. Once it's managed, an archive created in the UI shows as a change that deletes it; an apply deletes only archives its plan showed, and fails, changing nothing, on one created (or recreated with another prefix) since the plan. Destroying the resource deletes the archives in its state. Deleting an archive never deletes what it has already written: its objects stay in the bucket.
 
 The order of the `archive` blocks is the routing priority: each log goes to the **first** archive whose filters match, and to no other. The bucket and its credentials are Helm values, not part of this resource. Needs the logs stream, log archiving and remap enabled.
 
 ## Example Usage
 
 ```terraform
-# Declare once per install: it owns every archive. Creating it deletes the
-# archives that aren't configured (import first to keep them), and
-# destroying it deletes them all; archived objects stay in the bucket. The
-# bucket and its credentials are Helm values.
+# Declare once per install: it owns every archive. Creating it is refused
+# while the install has archives that aren't configured exactly like this
+# (import the resource first to adopt them), and destroying it deletes the
+# archives in its state; archived objects stay in the bucket. The bucket and
+# its credentials are Helm values.
 #
 # Order is routing priority: each log goes to the first archive whose
 # filters all match.

@@ -97,7 +97,9 @@ const (
 
 func TestArchives_Lifecycle(t *testing.T) {
 	ums := newFakeUMS(t)
-	ums.withArchives(func(s *fakeArchives) { s.add("a", "team/a") })
+	ums.withArchives(func(s *fakeArchives) {
+		s.add("a", "team/a", client.ArchiveCondition{Field: "source", Op: "==", Value: "a"})
+	})
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		CheckDestroy: func(*terraform.State) (err error) {
@@ -113,7 +115,7 @@ func TestArchives_Lifecycle(t *testing.T) {
 		},
 		Steps: []resource.TestStep{
 			{
-				// a exists with the same prefix: kept, and its filter set.
+				// a exists as configured: adopted unchanged.
 				Config: archivesConfig(ums.URL(), archiveBlock("a", archiveA), archiveBlock("b", archiveB)),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(archivesAddr, "id", "default"),
@@ -128,7 +130,7 @@ func TestArchives_Lifecycle(t *testing.T) {
 					resource.TestCheckResourceAttr(archivesAddr, "archive.1.prefix", ""),
 					resource.TestCheckResourceAttr(archivesAddr, "archive.1.filter.1.op", "In"),
 					expectArchives(ums, "a,b:stopped"),
-					expectArchiveOps(ums, "patch a", "create b@1", "stop b"),
+					expectArchiveOps(ums, "create b@1", "stop b"),
 					expectMarked(ums, client.ManagedTypeArchiveConfig, "default"),
 					checkArchives(ums, func(s *fakeArchives) error {
 						b := s.list[1]
@@ -385,7 +387,7 @@ func TestArchives_CreateRefusesUnlisted(t *testing.T) {
 			{
 				PreConfig:   func() { clearArchiveOps(ums) },
 				Config:      cfg,
-				ExpectError: regexp.MustCompile(`(?s)Archives exist that aren't in the configuration.*"ui", "a".*terraform import`),
+				ExpectError: regexp.MustCompile(`(?s)Archives exist that differ from the configuration.*"ui", "a".*terraform\s+import`),
 				Check:       expectArchiveOps(ums),
 			},
 			{
@@ -427,11 +429,13 @@ func TestArchives_ReconcileDeletesOnlyKnown(t *testing.T) {
 	r := &ArchivesResource{client: c}
 	want := []archiveSpec{{ArchiveCreate: client.ArchiveCreate{Name: "b", Filters: client.ArchiveFilters{Conditions: []client.ArchiveCondition{}}, IndexLogs: true, CompressionFormat: "zstd"}, Enabled: true}}
 	for _, tc := range []struct {
-		known map[string]bool
+		known map[string]string
 		want  string
 	}{
-		{nil, "Archives exist that aren't in the configuration"},
-		{map[string]bool{"a": true}, "Archives changed since the plan"},
+		{nil, "Archives exist that differ from the configuration"},
+		{map[string]string{"a": ""}, "Archives changed since the plan"},
+		// In the state with another prefix: recreated since the plan.
+		{map[string]string{"a": "", "late": "old"}, "Archives changed since the plan"},
 	} {
 		clearArchiveOps(ums)
 		var diags diag.Diagnostics
@@ -446,7 +450,7 @@ func TestArchives_ReconcileDeletesOnlyKnown(t *testing.T) {
 		})
 	}
 	var diags diag.Diagnostics
-	r.reconcile(context.Background(), want, map[string]bool{"a": true, "late": true}, &diags)
+	r.reconcile(context.Background(), want, map[string]string{"a": "", "late": ""}, &diags)
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
@@ -743,5 +747,178 @@ removed {
 }
 `},
 		},
+	})
+}
+
+// onSecondList changes the archives when the second list of the step is
+// read: in an apply step the first is the plan's refresh and the second
+// the apply's own read (Update's or Delete's), so fn runs between the
+// plan and its apply.
+func onSecondList(ums *fakeUMS, fn func(s *fakeArchives)) func() {
+	return func() {
+		ums.withArchives(func(s *fakeArchives) {
+			s.lists, s.ops = 0, nil
+			s.onList = func(n int, s *fakeArchives) {
+				if n == 2 {
+					fn(s)
+					s.onList = nil
+				}
+			}
+		})
+	}
+}
+
+// An apply deletes only archives its plan showed: one created since the
+// plan, or deleted and recreated with another prefix since, fails the apply
+// before any change.
+func TestArchives_UpdateRefusesChangesSincePlan(t *testing.T) {
+	ums := newFakeUMS(t)
+	both := archivesConfig(ums.URL(), archiveBlock("a", ""), archiveBlock("b", ""))
+	onlyA := archivesConfig(ums.URL(), archiveBlock("a", ""))
+	noChange := checkArchives(ums, func(s *fakeArchives) error {
+		if len(s.ops) != 0 {
+			return fmt.Errorf("ops = %q, want none", s.ops)
+		}
+		return nil
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: both, Check: expectArchives(ums, "a,b")},
+			{
+				// b is recreated under another prefix after the plan that
+				// deletes b (with its old prefix).
+				PreConfig: onSecondList(ums, func(s *fakeArchives) {
+					s.list[s.index("b")].Prefix = "elsewhere"
+				}),
+				Config:      onlyA,
+				ExpectError: regexp.MustCompile(`(?s)Archives changed since the plan.*"b"`),
+			},
+			{
+				PreConfig: func() { ums.withArchives(func(s *fakeArchives) { s.onList = nil }) },
+				Config:    both, PlanOnly: true, ExpectNonEmptyPlan: true, Check: noChange,
+			},
+			{Config: both, Check: checkArchives(ums, func(s *fakeArchives) error {
+				if p := s.list[s.index("b")].Prefix; p != "" {
+					return fmt.Errorf("b prefix = %q, want \"\" (recreated by the apply)", p)
+				}
+				return nil
+			})},
+			{
+				// late is created after the plan.
+				PreConfig:   onSecondList(ums, func(s *fakeArchives) { s.add("late", "") }),
+				Config:      onlyA,
+				ExpectError: regexp.MustCompile(`(?s)Archives changed since the plan.*"late"`),
+			},
+			{
+				PreConfig: func() {
+					ums.withArchives(func(s *fakeArchives) {
+						if got := s.summary(); got != "a,b,late" || len(s.ops) != 0 {
+							t.Fatalf("archives = %q, ops = %q after a refused apply", got, s.ops)
+						}
+					})
+				},
+				Config: onlyA, Check: expectArchives(ums, "a"),
+			},
+		},
+	})
+}
+
+// Destroy deletes only the archives in its state: one created since the
+// plan, or recreated with another prefix, is left in place.
+func TestArchives_DestroyLeavesArchivesNotInState(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := archivesConfig(ums.URL(), archiveBlock("a", ""), archiveBlock("b", ""))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			var err error
+			ums.withArchives(func(s *fakeArchives) {
+				if got := s.summary(); got != "b,late" || !slices.Equal(s.ops, []string{"delete a"}) {
+					err = fmt.Errorf("archives = %q, ops = %q; want b,late left and only a deleted", got, s.ops)
+				}
+				if ums.markers[client.ManagedTypeArchiveConfig+"/"+client.ArchiveConfigMarkerName] {
+					err = fmt.Errorf("marker still set after destroy")
+				}
+			})
+			return err
+		},
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: expectArchives(ums, "a,b")},
+			{
+				PreConfig: onSecondList(ums, func(s *fakeArchives) {
+					s.list[s.index("b")].Prefix = "elsewhere"
+					s.add("late", "")
+				}),
+				Config:  cfg,
+				Destroy: true,
+			},
+		},
+	})
+}
+
+// Creating the resource changes no existing archive: one configured with
+// other filters, settings or order fails the plan (and Create, should the
+// plan's check be skipped); one configured exactly as it is is adopted.
+func TestArchives_CreateRefusesChangingExisting(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withArchives(func(s *fakeArchives) {
+		s.add("a", "team/a")
+		s.add("b", "")
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// a's filter differs.
+				PreConfig:   func() { clearArchiveOps(ums) },
+				Config:      archivesConfig(ums.URL(), archiveBlock("a", archiveA), archiveBlock("b", "")),
+				ExpectError: regexp.MustCompile(`(?s)Archives exist that differ from the configuration.*configured\s+differently.*"a"`),
+				Check:       expectArchiveOps(ums),
+			},
+			{
+				// The order differs.
+				Config:      archivesConfig(ums.URL(), archiveBlock("b", ""), archiveBlock("a", "    prefix = \"team/a\"\n")),
+				ExpectError: regexp.MustCompile(`(?s)configured\s+differently.*would be changed`),
+			},
+			{
+				// As they are, plus a new one: adopted, only c created.
+				PreConfig: func() {
+					ums.withArchives(func(s *fakeArchives) {
+						if len(s.ops) != 0 {
+							t.Fatalf("ops = %q after refused creates", s.ops)
+						}
+					})
+				},
+				Config: archivesConfig(ums.URL(), archiveBlock("a", "    prefix = \"team/a\"\n"), archiveBlock("b", ""), archiveBlock("c", "")),
+				Check:  expectArchiveOps(ums, "create c@2"),
+			},
+		},
+	})
+
+	// Create checks again, in case the plan's check was skipped.
+	c, err := client.New(client.Config{URL: ums.URL(), Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ArchivesResource{client: c}
+	ums.withArchives(func(s *fakeArchives) {
+		s.list = nil
+		s.add("a", "team/a")
+		s.add("b", "")
+	})
+	spec := func(name, prefix, compression string) archiveSpec {
+		return archiveSpec{ArchiveCreate: client.ArchiveCreate{Name: name, Prefix: prefix, Filters: client.ArchiveFilters{Conditions: []client.ArchiveCondition{}}, IndexLogs: true, CompressionFormat: compression}, Enabled: true}
+	}
+	clearArchiveOps(ums)
+	var diags diag.Diagnostics
+	r.reconcile(context.Background(), []archiveSpec{spec("a", "team/a", "gzip"), spec("b", "", "zstd"), spec("c", "", "zstd")}, nil, &diags)
+	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), `would be changed: "a"`) {
+		t.Errorf("diags %v, want a refusal naming \"a\" as changed", diags)
+	}
+	ums.withArchives(func(s *fakeArchives) {
+		if len(s.ops) != 0 {
+			t.Errorf("ops %q, want none", s.ops)
+		}
 	})
 }

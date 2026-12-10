@@ -50,3 +50,30 @@ func TestImport_RumLimitDirectionChecked(t *testing.T) {
 	}
 	t.Fatal("fixture rum_group_count not found")
 }
+
+// Several =~ values join into one " OR " chip; a value ending in " OR"
+// would split back differently and is refused. A value that
+// holds " OR " itself splits into the same alternatives and is kept.
+func TestRum_RegexValuesSplitBack(t *testing.T) {
+	refused := func(values ...string) bool {
+		s := Spec{Title: "t", FolderUID: "f", Stream: Rum{EventType: "VIEW",
+			Filters: []Filter{{Attribute: "view.name", Operator: FilterRegex, Values: values}}},
+			Detection: Detection{Type: TypeThreshold}, Condition: Condition{Operator: "gt", Threshold: ptr(1.0)}}
+		for _, err := range s.Validate() {
+			if strings.Contains(err.Error(), "remove the trailing OR") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, v := range [][]string{{"x OR", "y"}, {"a", "b OR", "c"}} {
+		if !refused(v...) {
+			t.Errorf("%q accepted", v)
+		}
+	}
+	for _, v := range [][]string{{"x OR"}, {"a OR b", "c"}, {"a", "b"}, {"x", "OR y"}} {
+		if refused(v...) {
+			t.Errorf("%q refused", v)
+		}
+	}
+}

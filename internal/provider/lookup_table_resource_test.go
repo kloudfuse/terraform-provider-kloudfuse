@@ -475,9 +475,9 @@ func TestLookupTable_DeletedOutsideTerraform(t *testing.T) {
 	})
 }
 
-// logs-query-service answers no list at all when it can't reach Pinot's
-// controller: the table stays in the state (the refresh fails), and the next
-// apply doesn't try to create it again.
+// getLookUpTables fails when it can't read Pinot (logs-query-service#1041):
+// the table stays in the state (the refresh fails), marked or not, and the
+// next apply doesn't try to create it again.
 func TestLookupTable_PinotDownKeepsState(t *testing.T) {
 	ums := newFakeUMS(t)
 	csv := writeCSV(t, t.TempDir(), "regions.csv", regionsCSV)
@@ -492,9 +492,96 @@ func TestLookupTable_PinotDownKeepsState(t *testing.T) {
 			{
 				PreConfig:   setDown(true),
 				Config:      cfg,
-				ExpectError: regexp.MustCompile(`(?s)didn't return lookup table "regions".*Pinot`),
+				ExpectError: regexp.MustCompile(`(?s)Failed to read lookup table.*Could not list the lookup tables`),
 			},
-			{PreConfig: setDown(false), Config: cfg, PlanOnly: true},
+			{
+				// Unmarked (as after an import): still an error, not dropped.
+				PreConfig: func() {
+					ums.detachMarker(client.ManagedTypeLookupTable, "regions")
+					setDown(true)()
+				},
+				Config:      cfg,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Could not list the lookup tables`),
+			},
+			{PreConfig: setDown(false), Config: cfg, Check: resource.TestCheckResourceAttr(lookupTableAddr, "managed", "true")},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// A table in a folder the token can't see is left out of the list: while
+// marked it stays in the state rather than being created over.
+func TestLookupTable_HiddenFolderKeepsState(t *testing.T) {
+	ums := newFakeUMS(t)
+	csv := writeCSV(t, t.TempDir(), "regions.csv", regionsCSV)
+	cfg := lookupTableConfig(ums.URL(), lookupTableBody(csv, "f1"))
+	hide := func(hidden bool) func() {
+		return func() {
+			ums.withLookupTables(func(s *fakeLookupTables) { s.hiddenFolders = map[string]bool{"f1": hidden} })
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig:   hide(true),
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)didn't return lookup table "regions".*can't see\s+its folder`),
+			},
+			{PreConfig: hide(false), Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// A create that fails, with the list failing too right after, can't tell
+// whether the table was made: it says so and how to adopt it.
+func TestLookupTable_CreateFailsAndListFails(t *testing.T) {
+	ums := newFakeUMS(t)
+	csv := writeCSV(t, t.TempDir(), "regions.csv", regionsCSV)
+	cfg := lookupTableConfig(ums.URL(), lookupTableBody(csv, ""))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					ums.withLookupTables(func(s *fakeLookupTables) {
+						s.failCreateAfterStore, s.pinotDownAfterFailedCreate = true, true
+					})
+				},
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)may have been created incompletely.*Could not list.*terraform import <address> regions`),
+			},
+			{
+				// Not in the state; the table exists, so the next create
+				// refuses it and points to import.
+				PreConfig: func() {
+					ums.withLookupTables(func(s *fakeLookupTables) {
+						s.failCreateAfterStore, s.pinotDownAfterFailedCreate, s.pinotDown = false, false, false
+					})
+				},
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Lookup table already exists`),
+			},
+			{
+				// Imported, the next apply uploads the file again.
+				Config:             cfg,
+				ResourceName:       lookupTableAddr,
+				ImportState:        true,
+				ImportStateId:      "regions",
+				ImportStatePersist: true,
+			},
+			{
+				Config: cfg,
+				Check: checkLookupTable(ums, "regions", func(tb *fakeLookupTable, _ map[string]any) error {
+					if tb.uploads != 2 {
+						return fmt.Errorf("uploads = %d, want 2 (the file uploaded again after the import)", tb.uploads)
+					}
+					return nil
+				}),
+			},
+			{Config: cfg, PlanOnly: true},
 		},
 	})
 }
