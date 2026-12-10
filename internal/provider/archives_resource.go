@@ -106,12 +106,13 @@ func (r *ArchivesResource) Schema(ctx context.Context, req resource.SchemaReques
 		MarkdownDescription: "Every log archive on the install, as one ordered list: the log archives the UI " +
 			"lists, which copy matching logs to the install's archive bucket for later hydration. There is one " +
 			"list per install, so declare this resource once.\n\n" +
-			"It owns **every** archive, but creating it never deletes one: when the install has archives that " +
-			"aren't in the configuration (or are, with another prefix), the plan and the apply fail, naming them. " +
-			"Import the resource to adopt them (`terraform import kloudfuse_archives.<name> " + archivesID + "`); " +
-			"the plan then shows any deletion. Once it's managed, an archive created in the UI shows as a change " +
-			"that deletes it; an apply deletes only archives its plan showed, and fails, changing nothing, on one " +
-			"created since the plan. Destroying the resource deletes the archives in its state. Deleting an " +
+			"It owns **every** archive, but creating it never deletes or changes one: when the install has " +
+			"archives that aren't in the configuration (or are, with another prefix), or are configured " +
+			"differently (filters, `index_logs`, `compression_format`, `enabled` or order), the plan and the apply " +
+			"fail, naming them. Import the resource to adopt them (`terraform import kloudfuse_archives.<name> " +
+			archivesID + "`); the plan then shows what changes. Once it's managed, an archive created in the UI " +
+			"shows as a change that deletes it; an apply deletes only archives its plan showed, and fails, " +
+			"changing nothing, on one created (or recreated with another prefix) since the plan. Destroying the resource deletes the archives in its state. Deleting an " +
 			"archive never deletes what it has already written: its objects stay in the bucket.\n\n" +
 			"The order of the `archive` blocks is the routing priority: each log goes to the **first** archive " +
 			"whose filters match, and to no other. The bucket and its credentials are Helm values, not part of " +
@@ -321,7 +322,7 @@ func (r *ArchivesResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_archives", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_archives", req, resp)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -340,17 +341,30 @@ func (r *ArchivesResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		if r.client == nil {
 			return
 		}
-		// Best effort: a failure here fails the apply anyway.
+		// Best effort: a failure here fails the apply anyway, and Create
+		// checks again before any change.
 		have, err := r.client.ListArchives(ctx)
 		if err != nil {
 			return
 		}
 		want := map[string]archiveModel{}
+		known := true
 		for _, a := range planned {
 			if a.Name.IsUnknown() {
 				return // can't tell which archives stay
 			}
 			want[a.Name.ValueString()] = a
+			known = known && archiveModelKnown(ctx, a)
+		}
+		if known {
+			specs := plan.specs(ctx, &resp.Diagnostics)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			if gone, changed := createConflicts(planArchiveChanges(have, specs)); len(gone)+len(changed) > 0 {
+				resp.Diagnostics.AddError("Archives exist that differ from the configuration", createConflictsDetail(gone, changed))
+			}
+			return
 		}
 		var gone []string
 		for _, h := range have {
@@ -363,7 +377,7 @@ func (r *ArchivesResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 			}
 		}
 		if len(gone) > 0 {
-			resp.Diagnostics.AddError("Archives exist that aren't in the configuration", unlistedArchivesDetail(gone))
+			resp.Diagnostics.AddError("Archives exist that differ from the configuration", createConflictsDetail(gone, nil))
 		}
 		return
 	}
@@ -413,14 +427,71 @@ func (r *ArchivesResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	}
 }
 
-// unlistedArchivesDetail explains why creating the resource refuses to
-// start while archives it would delete exist.
-func unlistedArchivesDetail(names []string) string {
-	return fmt.Sprintf("kloudfuse_archives owns every archive on the install, and creating it doesn't delete "+
-		"archives: these %d exist, and the configuration doesn't have them (or has them with another prefix): %s. "+
-		"Import the resource to adopt the install's archives (terraform import <address> %s), then the plan shows "+
-		"what changes, deletions included. Or add them to the configuration as they are.",
-		len(names), quoteList(names), archivesID)
+// archiveModelKnown is whether everything planArchiveChanges compares in
+// a planned archive is known.
+func archiveModelKnown(ctx context.Context, a archiveModel) bool {
+	if a.Name.IsUnknown() || a.Prefix.IsUnknown() || a.IndexLogs.IsUnknown() || a.CompressionFormat.IsUnknown() ||
+		a.Enabled.IsUnknown() || a.Filter.IsUnknown() {
+		return false
+	}
+	var filters []archiveFilterModel
+	if d := a.Filter.ElementsAs(ctx, &filters, false); d.HasError() {
+		return false
+	}
+	for _, f := range filters {
+		if f.Field.IsUnknown() || f.Op.IsUnknown() || f.Value.IsUnknown() {
+			return false
+		}
+	}
+	return true
+}
+
+// createConflicts is what creating the resource would do to archives that
+// already exist: delete them (not configured, or configured with another
+// prefix), or change them (filters, index_logs, compression, enabled, or
+// their order). A create's plan shows none of that, so Create refuses both.
+func createConflicts(ch archiveChanges) (gone, changed []string) {
+	gone = ch.deletes
+	seen := map[string]bool{}
+	add := func(n string) {
+		if !seen[n] {
+			seen[n] = true
+			changed = append(changed, n)
+		}
+	}
+	for _, p := range ch.patches {
+		add(p.name)
+	}
+	for _, n := range ch.stops {
+		add(n)
+	}
+	for _, n := range ch.starts {
+		add(n)
+	}
+	for _, st := range ch.steps {
+		if st.create == nil {
+			add(st.name)
+		}
+	}
+	return gone, changed
+}
+
+// createConflictsDetail explains why creating the resource refuses to
+// start while archives it would delete or change exist.
+func createConflictsDetail(gone, changed []string) string {
+	var what []string
+	if len(gone) > 0 {
+		what = append(what, fmt.Sprintf("these %d aren't in the configuration (or are, with another prefix), so "+
+			"they would be deleted: %s", len(gone), quoteList(gone)))
+	}
+	if len(changed) > 0 {
+		what = append(what, fmt.Sprintf("these %d are configured differently (filters, index_logs, "+
+			"compression_format, enabled or order), so they would be changed: %s", len(changed), quoteList(changed)))
+	}
+	return fmt.Sprintf("kloudfuse_archives owns every archive on the install, and creating it changes no existing "+
+		"archive, since a create's plan can't show it: %s. Import the resource to adopt the install's archives "+
+		"(terraform import <address> %s), then the plan shows what changes. Or configure them as they are.",
+		strings.Join(what, "; "), archivesID)
 }
 
 func quoteList(names []string) string {
@@ -728,33 +799,39 @@ func archiveWriteError(err error) string {
 	return err.Error()
 }
 
-// reconcile turns the install's archives into want. known is the names of
-// the archives in the prior state, the only ones it may delete: nil (for
-// Create) deletes none. An archive that would be deleted and isn't known (on
-// the install, but not in the configuration or the plan) fails it before
-// any change.
-func (r *ArchivesResource) reconcile(ctx context.Context, want []archiveSpec, known map[string]bool, diags *diag.Diagnostics) {
+// reconcile turns the install's archives into want. known maps the archives
+// in the prior state to their prefixes (normalized): only those, still with
+// that prefix, may be deleted. With known nil (Create) no existing archive
+// may be deleted or changed. Anything else fails it before any change.
+func (r *ArchivesResource) reconcile(ctx context.Context, want []archiveSpec, known map[string]string, diags *diag.Diagnostics) {
 	have, err := r.client.ListArchives(ctx)
 	if err != nil {
 		diags.AddError("Failed to read the archives", err.Error())
 		return
 	}
 	ch := planArchiveChanges(have, want)
+	if known == nil {
+		if gone, changed := createConflicts(ch); len(gone)+len(changed) > 0 {
+			diags.AddError("Archives exist that differ from the configuration", createConflictsDetail(gone, changed))
+			return
+		}
+	}
+	livePrefix := make(map[string]string, len(have))
+	for _, h := range have {
+		livePrefix[h.Name] = normalizeArchivePrefix(h.Prefix)
+	}
 	var unknown []string
 	for _, n := range ch.deletes {
-		if !known[n] {
+		if p, ok := known[n]; !ok || p != livePrefix[n] {
 			unknown = append(unknown, n)
 		}
 	}
-	switch {
-	case len(unknown) > 0 && known == nil:
-		diags.AddError("Archives exist that aren't in the configuration", unlistedArchivesDetail(unknown))
-		return
-	case len(unknown) > 0:
+	if len(unknown) > 0 {
 		diags.AddError("Archives changed since the plan",
-			fmt.Sprintf("These %d archives would be deleted, but weren't in the state the plan was made from (they "+
-				"were created, or recreated with another prefix, since): %s. Nothing was changed. Plan again: the "+
-				"plan then shows their deletion, or add them to the configuration.", len(unknown), quoteList(unknown)))
+			fmt.Sprintf("These %d archives would be deleted, but weren't in the state the plan was made from, or "+
+				"were there with another prefix (they were created, or recreated with another prefix, since): %s. "+
+				"Nothing was changed. Plan again: the plan then shows their deletion, or add them to the "+
+				"configuration.", len(unknown), quoteList(unknown)))
 		return
 	}
 	if err := applyArchiveChanges(ctx, r.client, ch); err != nil {
@@ -763,16 +840,17 @@ func (r *ArchivesResource) reconcile(ctx context.Context, want []archiveSpec, kn
 	}
 }
 
-// stateArchiveNames is the names of the archives in a state.
-func stateArchiveNames(ctx context.Context, m ArchivesResourceModel, diags *diag.Diagnostics) map[string]bool {
-	out := map[string]bool{}
+// stateArchives maps the archives in a state to their prefixes
+// (normalized).
+func stateArchives(ctx context.Context, m ArchivesResourceModel, diags *diag.Diagnostics) map[string]string {
+	out := map[string]string{}
 	if m.Archive.IsNull() || m.Archive.IsUnknown() {
 		return out
 	}
 	var archives []archiveModel
 	diags.Append(m.Archive.ElementsAs(ctx, &archives, false)...)
 	for _, a := range archives {
-		out[a.Name.ValueString()] = true
+		out[a.Name.ValueString()] = normalizeArchivePrefix(a.Prefix.ValueString())
 	}
 	return out
 }
@@ -828,7 +906,7 @@ func (r *ArchivesResource) Update(ctx context.Context, req resource.UpdateReques
 		return
 	}
 	want := plan.specs(ctx, &resp.Diagnostics)
-	known := stateArchiveNames(ctx, prior, &resp.Diagnostics)
+	known := stateArchives(ctx, prior, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -845,11 +923,12 @@ func (r *ArchivesResource) Update(ctx context.Context, req resource.UpdateReques
 }
 
 // Delete deletes the archives in the state and removes the lock. One
-// created since the plan (not in the state) is left, with a warning.
+// created since the plan (not in the state, or there with another prefix)
+// is left, with a warning.
 func (r *ArchivesResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var prior ArchivesResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	known := stateArchiveNames(ctx, prior, &resp.Diagnostics)
+	known := stateArchives(ctx, prior, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -861,7 +940,7 @@ func (r *ArchivesResource) Delete(ctx context.Context, req resource.DeleteReques
 	var deleted, left []string
 	// From the last, so no archive's priority shifts.
 	for i := len(have) - 1; i >= 0; i-- {
-		if !known[have[i].Name] {
+		if p, ok := known[have[i].Name]; !ok || p != normalizeArchivePrefix(have[i].Prefix) {
 			left = append(left, have[i].Name)
 			continue
 		}
@@ -880,8 +959,8 @@ func (r *ArchivesResource) Delete(ctx context.Context, req resource.DeleteReques
 	if len(left) > 0 {
 		slices.Reverse(left)
 		resp.Diagnostics.AddWarning("Archives left in place",
-			fmt.Sprintf("These %d archives weren't in the state the plan was made from (created since), so they "+
-				"weren't deleted: %s.", len(left), quoteList(left)))
+			fmt.Sprintf("These %d archives weren't in the state the plan was made from, or were there with another "+
+				"prefix (created or recreated since), so they weren't deleted: %s.", len(left), quoteList(left)))
 	}
 	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeArchiveConfig, client.ArchiveConfigMarkerName); err != nil {
 		resp.Diagnostics.AddWarning("Failed to remove the archives' Managed by Terraform marker",

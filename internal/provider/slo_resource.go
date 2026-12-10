@@ -158,7 +158,9 @@ func (r *SLOResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 			"time_window": schema.Int64Attribute{
 				MarkdownDescription: "The window, in days: `7` (the default) or `30`, or `1` where short windows are " +
 					"enabled (Kloudfuse would store `1` as `7` elsewhere, so the provider refuses it there). Changing it " +
-					"replaces the SLO.",
+					"replaces the SLO, deleting the old one first; Kloudfuse doesn't report whether short windows are " +
+					"enabled, so a change to `1` on an install without them deletes the SLO and then fails the create " +
+					"(the plan warns).",
 				Optional:      true,
 				Computed:      true,
 				Default:       int64default.StaticInt64(7),
@@ -333,7 +335,7 @@ func (r *SLOResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_slo", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_slo", req, resp)
 	if req.State.Raw.IsNull() {
 		return
 	}
@@ -344,6 +346,16 @@ func (r *SLOResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 	// folder couldn't be read) is read back after the edit.
 	if !plan.Folder.Equal(state.Folder) || (state.AlertFolderUID.IsNull() && !req.Plan.Raw.Equal(req.State.Raw)) {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("alert_folder_uid"), types.StringUnknown())...)
+	}
+	// Whether short windows are enabled is trace-query-service config that
+	// no API reports, so a move to 1 can't be checked here, and the
+	// replacement deletes the old SLO before the create can be refused.
+	if plan.TimeWindow.ValueInt64() == 1 && !state.TimeWindow.IsNull() && state.TimeWindow.ValueInt64() != 1 {
+		resp.Diagnostics.AddAttributeWarning(path.Root("time_window"), "Short SLO window not checked",
+			fmt.Sprintf("Changing time_window from %d to 1 replaces the SLO: the existing SLO and its alert rules are "+
+				"deleted first, and only then does Kloudfuse accept or refuse the 1-day window. If short windows aren't "+
+				"enabled on this install, the create fails and the SLO stays deleted until time_window is set back. "+
+				"Kloudfuse doesn't report that setting, so the provider can't check it at plan time.", state.TimeWindow.ValueInt64()))
 	}
 }
 
@@ -418,9 +430,14 @@ func (r *SLOResource) Create(ctx context.Context, req resource.CreateRequest, re
 	// createSLO answers the window it stored, which isn't always the one
 	// asked for: without short windows, 1 is stored as 7.
 	if int64(slo.TimeWindow) != plan.TimeWindow.ValueInt64() {
-		r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("time_window"), "SLO time window not supported",
+		if !r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("time_window"), "SLO time window not supported",
 			fmt.Sprintf("Kloudfuse stored time_window = %d as %d: short (1 day) windows aren't enabled on this install. "+
-				"Use 7 or 30.", plan.TimeWindow.ValueInt64(), slo.TimeWindow))
+				"Use 7 or 30.", plan.TimeWindow.ValueInt64(), slo.TimeWindow)) {
+			plan.TimeWindow = types.Int64Value(int64(slo.TimeWindow))
+			plan.AlertFolderUID = types.StringNull()
+			plan.Managed = types.BoolValue(false)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		}
 		return
 	}
 	// createSLO's alertFolder is the alert folder's title, and it has no
@@ -428,7 +445,10 @@ func (r *SLOResource) Create(ctx context.Context, req resource.CreateRequest, re
 	// refresh will see it.
 	readBack, ok := r.readBack(ctx, &plan, &resp.Diagnostics)
 	if ok && !readBack.Folder.Equal(plan.Folder) {
-		r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("folder"), "SLO folder not supported", sloFolderIgnored(plan.Folder, readBack.Folder))
+		if !r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("folder"), "SLO folder not supported", sloFolderIgnored(plan.Folder, readBack.Folder)) {
+			readBack.Managed = types.BoolValue(false)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &readBack)...)
+		}
 		return
 	}
 	if ok {
@@ -459,14 +479,20 @@ func (r *SLOResource) readBack(ctx context.Context, m *SLOResourceModel, diags *
 }
 
 // rollback deletes an SLO just created that can't converge with its
-// configuration, and reports why.
-func (r *SLOResource) rollback(ctx context.Context, id string, diags *diag.Diagnostics, attr path.Path, summary, detail string) {
-	if err := r.client.DeleteSLO(ctx, id); err != nil {
-		detail += fmt.Sprintf(" Deleting the SLO it created (%s) failed too, so delete it in the UI: %s", id, err)
+// configuration, reports why, and returns whether the delete worked. If it
+// didn't, the caller saves the SLO in state as it is: with the error,
+// Terraform keeps it tainted and the next apply replaces it, instead of
+// leaving an SLO and its alert rules that nothing tracks.
+func (r *SLOResource) rollback(ctx context.Context, id string, diags *diag.Diagnostics, attr path.Path, summary, detail string) bool {
+	err := r.client.DeleteSLO(ctx, id)
+	if err != nil {
+		detail += fmt.Sprintf(" Deleting the SLO it created (%s) failed too (%s), so it's saved in state as it is, "+
+			"and the next apply replaces it.", id, err)
 	} else {
 		detail += " The SLO it created was deleted."
 	}
 	diags.AddAttributeError(attr, summary, detail)
+	return err == nil
 }
 
 // sloFolderIgnored explains a folder Kloudfuse didn't file the SLO in.

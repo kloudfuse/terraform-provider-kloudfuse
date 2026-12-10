@@ -25,6 +25,8 @@ type fakeBeffe struct {
 	folderMappingOff bool
 	// hidden workbooks are in folders the caller can't see.
 	hidden map[string]bool
+	// deleteFails makes deletes fail with a 500.
+	deleteFails bool
 }
 
 func (f *fakeUMS) beffe() *fakeBeffe {
@@ -127,6 +129,10 @@ func (f *fakeUMS) serveWorkbooks(w http.ResponseWriter, r *http.Request, rest []
 		writeJSON(w, http.StatusOK, wb)
 	case len(rest) == 1 && r.Method == http.MethodDelete:
 		if locked(rest[0]) {
+			return
+		}
+		if b.deleteFails {
+			http.Error(w, `{"message":"delete failed"}`, http.StatusInternalServerError)
 			return
 		}
 		delete(b.workbooks, rest[0])

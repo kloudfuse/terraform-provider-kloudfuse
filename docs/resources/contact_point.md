@@ -62,7 +62,7 @@ resource "kloudfuse_contact_point" "oncall" {
 
 - `id` (String) Same as `name`.
 - `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
-- `routed` (Boolean) Whether the contact point's route is in the notification policy tree as configured. Reads `false` when the route was removed or changed outside Terraform (for example by a UI save of another contact point racing this one); the next apply restores it.
+- `routed` (Boolean) Whether the contact point's route is in the notification policy tree as configured. Reads `false` when the route was removed or changed outside Terraform (for example by a UI save of another contact point racing this one); the next apply restores it. Contact points in one Terraform run update the tree one at a time, but separate runs (two workspaces or configurations applying at once) aren't serialized: one can overwrite the other's route change, which then shows here.
 
 <a id="nestedblock--integration"></a>
 ### Nested Schema for `integration`
@@ -74,9 +74,9 @@ Required:
 Optional:
 
 - `disable_resolve_message` (Boolean) Don't send a message when the alert resolves.
-- `secure_settings` (Map of String, Sensitive) Secret settings (webhook URLs, tokens, passwords), merged into `settings` when written. Grafana never returns them, so changes made outside Terraform aren't detected. Removing a key here leaves the stored secret in place.
+- `secure_settings` (Map of String, Sensitive) Secret settings (webhook URLs, tokens, passwords), merged into `settings` when written. Grafana never returns them, so changes made outside Terraform aren't detected. Removing a key here leaves the stored secret in place. A secret inside an object takes its dotted path as the key (a webhook's `tlsConfig.clientKey`, `hmacConfig.secret` or `http_config.oauth2.client_secret`, SNS's `sigv4.secret_key`). Keep those here for as long as they're needed: Grafana (12.4) keeps a stored secret on an update only when it's a top-level setting, so an update without a nested one clears it.
 - `settings` (String) Non-secret settings as a JSON object (use `jsonencode`), in Grafana's format for the notifier type. Only the keys set here are compared on read, so defaults Grafana adds don't show as drift. A setting Grafana treats as secret (e.g. Slack's `url` or `token`, PagerDuty's `integrationKey`) is refused here: put it in `secure_settings`.
-- `uid` (String) Grafana's uid for the integration. Optional: set it to tie the block to one existing integration (useful for two integrations of the same type whose secrets aren't in the configuration), or to choose a new integration's uid. When it isn't set, blocks are matched to the existing integrations by type, preferring one whose settings match, not by position; see the resource description.
+- `uid` (String) Grafana's uid for the integration. Optional: set it to tie the block to one existing integration (useful for two integrations of the same type whose secrets aren't in the configuration), or to choose a new integration's uid. When it isn't set, blocks are matched to the existing integrations by type, preferring one whose settings match, not by position; see the resource description. When a block's settings don't single out one integration of its type (say, one of two Slack integrations removed and the other's settings changed), the plan fails and asks for `uid` rather than guess.
 
 ## Import
 

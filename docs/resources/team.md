@@ -4,14 +4,14 @@ page_title: "kloudfuse_team Resource - kloudfuse"
 subcategory: ""
 description: |-
   A team: a named set of users with policies assigned to it. Shown under Teams in the Kloudfuse UI.
-  members and policies are each managed only when set. Leave one out and Terraform reads it but never changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI can't change the team's members or policy assignments either, even when they're left out here.
+  members and policies are each managed only when set. Leave one out and Terraform reads it but never changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI can't change the team's members, policy assignments or query priority either, even when Terraform doesn't manage them.
 ---
 
 # kloudfuse_team (Resource)
 
 A team: a named set of users with policies assigned to it. Shown under Teams in the Kloudfuse UI.
 
-`members` and `policies` are each managed only when set. Leave one out and Terraform reads it but never changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI can't change the team's members or policy assignments either, even when they're left out here.
+`members` and `policies` are each managed only when set. Leave one out and Terraform reads it but never changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI can't change the team's members, policy assignments or query priority either, even when Terraform doesn't manage them.
 
 ## Example Usage
 
@@ -43,7 +43,7 @@ resource "kloudfuse_team" "sre" {
 
 ### Required
 
-- `name` (String) Unique team name: letters, digits, spaces and `_ - ( ) . : @ & # ,`, at most 128 characters, and not `.` or `..`. Renaming updates the team in place and moves its policy assignments to the new name. It fails while the team has query priority rows, except those of a `kloudfuse_query_priority` whose `entity_name` references this attribute, which Terraform replaces around the rename.
+- `name` (String) Unique team name: letters, digits, spaces and `_ - ( ) . : @ & # ,`, at most 128 characters, and not `.` or `..`. Renaming updates the team in place and moves its policy assignments to the new name. It fails while the team has query priority rows, except those of a `kloudfuse_query_priority` whose `entity_name` already references this attribute: Terraform destroys it (removing the rows) before the rename and creates it again after. That ordering doesn't hold if the `kloudfuse_query_priority` has `create_before_destroy` or a literal `entity_name`; then destroy it (or point `entity_name` at this attribute and drop `create_before_destroy`) in one apply and rename in the next. Rows not managed by Terraform may not be removable in the UI, since the team's lock covers its query priority: import them with `terraform import kloudfuse_query_priority.<name> team/<current team name>`, then destroy that resource or point its `entity_name` at this attribute, apply, and rename.
 
 ### Optional
 

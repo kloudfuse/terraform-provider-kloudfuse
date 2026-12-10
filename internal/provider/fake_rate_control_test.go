@@ -3,6 +3,8 @@ package provider
 import (
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -42,6 +44,39 @@ func (s *fakeRateControl) noteDrops(stream string) {
 			s.dropped = append(s.dropped, fmt.Sprintf("after %s: %s rules route to missing class %q", s.ops[len(s.ops)-1], stream, r.ClassName))
 		}
 	}
+}
+
+// labelRuleClassesError is config-mgmt-service's labelRuleClassesError
+// (internal/resolver/validation.go): a label rule must name the default
+// class, a custom class of the stream's stored policy, or a class the
+// stream's current rules already name. The policy write isn't checked.
+func (s *fakeRateControl) labelRuleClassesError(stream string, rules []client.RateControlLabelRule) *configErr {
+	if len(rules) == 0 {
+		return nil
+	}
+	known := map[string]bool{client.RateControlDefaultClass: true}
+	p := s.policies[stream]
+	if p != nil {
+		for _, c := range p.CustomClasses {
+			known[c.Name] = true
+		}
+	}
+	for _, r := range s.rules[stream] {
+		known[r.ClassName] = true
+	}
+	var missing []string
+	for _, r := range rules {
+		if q := strconv.Quote(r.ClassName); !known[r.ClassName] && !slices.Contains(missing, q) {
+			missing = append(missing, q)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if p == nil {
+		return &configErr{msg: fmt.Sprintf("Class label rules name %s, but %s has no rate control policy; create the policy with these classes first", strings.Join(missing, ", "), stream)}
+	}
+	return &configErr{msg: fmt.Sprintf("Class label rules name %s, which the %s rate control policy doesn't have; add the classes to the policy first", strings.Join(missing, ", "), stream)}
 }
 
 func (f *fakeUMS) rateControl() *fakeRateControl {
@@ -152,6 +187,9 @@ func init() {
 			}
 		}
 		s := f.rateControl()
+		if gerr := s.labelRuleClassesError(in.StreamType, in.LabelRules); gerr != nil {
+			return nil, gerr
+		}
 		s.rules[in.StreamType] = in.LabelRules
 		s.ops = append(s.ops, "addOrUpdateRateControlClassLabelRules "+in.StreamType)
 		s.noteDrops(in.StreamType)

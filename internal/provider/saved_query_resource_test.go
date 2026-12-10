@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
@@ -434,6 +435,55 @@ func TestSavedQuery_FolderMappingOff(t *testing.T) {
   folder = "f1"
 `),
 				ExpectError: regexp.MustCompile(`Saved query folder not supported`),
+			},
+		},
+	})
+}
+
+// A refused create whose cleanup delete fails too saves the saved query in
+// state, tainted, rather than leaving it untracked: the next apply replaces it.
+func TestSavedQuery_FolderMappingOffCleanupFails(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withBeffe(func(b *fakeBeffe) { b.folderMappingOff, b.deleteFails = true, true })
+	var firstID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: savedQueryConfig(ums.URL(), `
+  name   = "Filed"
+  query  = "*"
+  folder = "f1"
+`),
+				ExpectError: regexp.MustCompile(`(?s)failed\s+too.*saved\s+in\s+state\s+as\s+it\s+is`),
+			},
+			{
+				PreConfig: func() {
+					ums.withBeffe(func(b *fakeBeffe) {
+						if len(b.workbooks) != 1 {
+							t.Fatalf("want the saved query the cleanup couldn't delete, got %d", len(b.workbooks))
+						}
+						for id := range b.workbooks {
+							firstID = id
+						}
+						b.deleteFails = false
+					})
+				},
+				Config: savedQueryConfig(ums.URL(), `
+  name  = "Filed"
+  query = "*"
+`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(savedQueryAddr, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: func(*terraform.State) (err error) {
+					ums.withBeffe(func(b *fakeBeffe) {
+						if len(b.workbooks) != 1 || b.workbooks[firstID] != nil {
+							err = fmt.Errorf("the tainted saved query %s wasn't replaced: %d stored", firstID, len(b.workbooks))
+						}
+					})
+					return err
+				},
 			},
 		},
 	})

@@ -61,8 +61,9 @@ func (r *QueryClassDefaultsResource) Schema(ctx context.Context, req resource.Sc
 			"defaults are locked: the Global Query Priorities page can't change them. Destroying the resource stops " +
 			"managing the defaults, removes the lock and leaves the current values in place. Creating it fails if " +
 			"they're already locked, that is, managed by another configuration, workspace or provider alias, or if " +
-			"the defaults were changed from the values Kloudfuse ships with (unless they already match the " +
-			"configuration); import them instead.",
+			"the defaults were changed since install, in the UI or by another configuration (unless they already " +
+			"match the configuration); import them instead. Kloudfuse upgrades that retune the shipped defaults " +
+			"don't count as a change.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Always `" + classDefaultsID + "`.",
@@ -118,7 +119,7 @@ func (r *QueryClassDefaultsResource) ModifyPlan(ctx context.Context, req resourc
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_query_class_defaults", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_query_class_defaults", req, resp)
 }
 
 func (r *QueryClassDefaultsResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -217,12 +218,21 @@ func (r *QueryClassDefaultsResource) ImportState(ctx context.Context, req resour
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), classDefaultsID)...)
 }
 
-// shippedClassDefaults are the class defaults a Kloudfuse install starts
-// with (user-mgmt-service migration 000011_query_class_default_timeouts).
-var shippedClassDefaults = map[slotKey]slotValue{
-	{client.QueryClassInteractive, client.QueryStreamAll}: {priority: "medium", hasPrio: true, timeout: 180000, hasTimeout: true},
-	{client.QueryClassMachine, client.QueryStreamAll}:     {priority: "low", hasPrio: true, timeout: 90000, hasTimeout: true},
-	{client.QueryClassScheduled, client.QueryStreamAll}:   {priority: "high", hasPrio: true, timeout: 50000, hasTimeout: true},
+// classDefaultsCustomized reports whether anyone has written the class
+// defaults through the API (the UI, another configuration) since install.
+// UMS records the writer of every API write in updated_by, while the rows
+// its migrations seed or retune have none, and only the "*" rows are seeded.
+// Unlike comparing against the shipped values, this keeps working when a
+// later release retunes them.
+func classDefaultsCustomized(have client.QuerySlots) bool {
+	for _, streams := range have {
+		for stream, slot := range streams {
+			if stream != client.QueryStreamAll || slot.UpdatedBy != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func sameSlots(a, b map[slotKey]slotValue) bool {
@@ -242,9 +252,9 @@ func sameSlots(a, b map[slotKey]slotValue) bool {
 // rewritten in place when they change.
 //
 // The defaults always exist, so create can't refuse existing rows the way
-// other resources do. It refuses defaults someone has changed from the
-// shipped values (in the UI, or with another configuration) instead of
-// silently overwriting them, unless they already match the plan.
+// other resources do. It refuses defaults someone has written since install
+// (in the UI, or with another configuration) instead of silently
+// overwriting them, unless they already match the plan.
 func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClassDefaultsResourceModel, create bool, saved func() bool, diags *diag.Diagnostics) {
 	have, err := r.client.GetClassDefaults(ctx)
 	if err != nil {
@@ -255,9 +265,9 @@ func (r *QueryClassDefaultsResource) apply(ctx context.Context, plan *QueryClass
 	if diags.HasError() {
 		return
 	}
-	if current := slotsFromAPI(have); create && !sameSlots(current, shippedClassDefaults) && !sameSlots(current, want) {
+	if create && classDefaultsCustomized(have) && !sameSlots(slotsFromAPI(have), want) {
 		diags.AddError("Class defaults already customized",
-			fmt.Sprintf("The query class defaults were changed from the values Kloudfuse ships with, and creating this "+
+			fmt.Sprintf("The query class defaults were changed since install (in the UI, or with another configuration), and creating this "+
 				"resource would overwrite them. To manage them, import them with: terraform import <address> %q. "+
 				"If a failed apply of this resource left it tainted, run terraform untaint <address> instead.", classDefaultsID))
 		return

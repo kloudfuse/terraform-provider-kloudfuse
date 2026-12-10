@@ -113,7 +113,11 @@ func (r *QueryPriorityResource) Schema(ctx context.Context, req resource.SchemaR
 			"Creating the resource fails if the entity already has rows (set in the UI, say), or if the rows are " +
 			"already locked, that is, managed by another configuration, workspace or provider alias; import them " +
 			"instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse " +
-			"rejects them as an unknown user (unlike `kloudfuse_user` policies, which can be assigned in advance).",
+			"rejects them as an unknown user (unlike `kloudfuse_user` policies, which can be assigned in advance).\n\n" +
+			"Kloudfuse's update can set a row's fields but not clear one, so a change that drops a field from an " +
+			"existing row (for example `blocked` with `timeout_ms = 1000` to `blocked` alone) deletes the row and then " +
+			"writes it again. The second write is retried, but if it still fails the row stays missing, and its values " +
+			"inherited, until the next apply.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "`<entity_type>/<entity_name>`.",
@@ -185,7 +189,7 @@ func (r *QueryPriorityResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_query_priority", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_query_priority", req, resp)
 }
 
 func (r *QueryPriorityResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -382,11 +386,17 @@ func (r *QueryPriorityResource) apply(ctx context.Context, plan *QueryPriorityRe
 	if (len(deletes) > 0 || len(writes) > 0) && !saved() {
 		return
 	}
-	for _, u := range []client.QuerySlotsUpdate{deletes, writes} {
+	for i, u := range []client.QuerySlotsUpdate{deletes, writes} {
 		if len(u) == 0 {
 			continue
 		}
-		if err := r.client.UpdateQueryPriority(ctx, entityType, name, u); err != nil {
+		update := r.client.UpdateQueryPriority
+		if i == 1 && len(deletes) > 0 {
+			// Rows that lose a field were just deleted (a merge PUT can't
+			// clear one) and stay missing until this lands: retry it.
+			update = r.client.RewriteQueryPriority
+		}
+		if err := update(ctx, entityType, name, u); err != nil {
 			if client.IsNotFound(err) {
 				diags.AddAttributeError(path.Root("entity_name"), "Unknown entity", unknownOwnerDetail(plan))
 				return
