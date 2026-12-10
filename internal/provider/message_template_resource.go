@@ -71,7 +71,7 @@ func (r *MessageTemplateResource) ModifyPlan(ctx context.Context, req resource.M
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_message_template", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_message_template", req, resp)
 	// The uid is derived from the name: unknown when the name changes.
 	var plan, state MessageTemplateResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)

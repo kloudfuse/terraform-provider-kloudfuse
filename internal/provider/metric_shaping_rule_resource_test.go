@@ -797,3 +797,64 @@ func TestMetricShapingRule_CreatePauseFails(t *testing.T) {
 		},
 	})
 }
+
+// The keep_original write after the pause fails: the rule is deleted again
+// (or, if that fails too, saved tainted), and never drops the originals.
+func TestMetricShapingRule_CreateKeepOriginalFails(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fail   map[string]int
+		errRE  string
+		action plancheck.ResourceActionType
+	}{
+		{"deleted again", map[string]int{"updateMetricShapingRule": 1},
+			`(?s)Failed to set the new metric shaping rule's keep_original.*deleted again`, plancheck.ResourceActionCreate},
+		{"tainted", map[string]int{"updateMetricShapingRule": 1, "deleteMetricShapingRule": 1},
+			`(?s)Failed to set the new metric shaping rule's keep_original.*saved in\s+state as it is`, plancheck.ResourceActionDestroyBeforeCreate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			check := func(want int) func() error {
+				return func() error {
+					var n int
+					var d []string
+					ums.withConfig(func() { n, d = len(shapingState(ums).rules), shapingState(ums).destructive })
+					if n != want || len(d) > 0 {
+						return fmt.Errorf("%d rules (want %d), enabled with keep_original = false: %v", n, want, d)
+					}
+					return nil
+				}
+			}
+			wantAfterFail := 0
+			if tc.action == plancheck.ResourceActionDestroyBeforeCreate {
+				wantAfterFail = 1
+			}
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{
+						PreConfig:   func() { ums.withConfig(func() { ums.failConfigOps = tc.fail }) },
+						Config:      shapingConfig(ums.URL(), shapingPausedDestructive),
+						ExpectError: regexp.MustCompile(tc.errRE),
+					},
+					{
+						PreConfig: func() {
+							if err := check(wantAfterFail)(); err != nil {
+								t.Error(err)
+							}
+						},
+						Config: shapingConfig(ums.URL(), shapingPausedDestructive),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction(shapingAddr, tc.action),
+						}},
+						Check: resource.ComposeAggregateTestCheckFunc(
+							func(*terraform.State) error { return check(1)() },
+							resource.TestCheckResourceAttr(shapingAddr, "enabled", "false"),
+							resource.TestCheckResourceAttr(shapingAddr, "keep_original", "false"),
+						),
+					},
+				},
+			})
+		})
+	}
+}

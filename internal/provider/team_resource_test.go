@@ -339,6 +339,27 @@ resource "kloudfuse_team" "test" {
 	}
 }
 
+// Policy names go into the mapping request path, so "." and ".." are refused.
+func TestTeamResource_PolicyNameDotSegments(t *testing.T) {
+	for _, n := range []string{".", ".."} {
+		t.Run(n, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: providerConfig("https://kfuse.example.com") + `
+resource "kloudfuse_team" "test" {
+  name     = "ops"
+  policies = ["` + n + `"]
+}
+`,
+					PlanOnly:    true,
+					ExpectError: regexp.MustCompile(`value must be none of`),
+				}},
+			})
+		})
+	}
+}
+
 // TestAccTeamResource runs against a real install: create with a policy,
 // rename (checking the policy follows), import, destroy. Set
 // KLOUDFUSE_TEST_USER_EMAIL to an existing user to also test membership.

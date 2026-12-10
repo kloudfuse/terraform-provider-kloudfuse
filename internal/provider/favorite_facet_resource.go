@@ -138,7 +138,7 @@ func (r *FavoriteFacetResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_favorite_facet", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_favorite_facet", req, resp)
 }
 
 func (r *FavoriteFacetResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -202,7 +202,11 @@ func (r *FavoriteFacetResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 	if ff == nil {
-		resp.State.RemoveResource(ctx)
+		if goneFromState(ctx, r.client, client.ManagedTypeFavoriteFacet, client.FavoriteFacetKey(state.DisplayName.ValueString(), state.Group.ValueString()),
+			"favorite facet", "logs-query-service leaves a favorite facet out of its list when the token can't see "+
+				"its folder (the folder's permissions).", &resp.Diagnostics) {
+			resp.State.RemoveResource(ctx)
+		}
 		return
 	}
 	key := client.FavoriteFacetKey(ff.DisplayName, ff.Group)

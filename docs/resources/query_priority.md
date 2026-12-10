@@ -5,6 +5,7 @@ subcategory: ""
 description: |-
   Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults).
   Creating the resource fails if the entity already has rows (set in the UI, say); import them instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects them as an unknown user (unlike kloudfuse_user policies, which can be assigned in advance).
+  Kloudfuse's update can set a row's fields but not clear one, so a change that drops a field from an existing row (for example blocked with timeout_ms = 1000 to blocked alone) deletes the row and then writes it again. The second write is retried, but if it still fails the row stays missing, and its values inherited, until the next apply.
 ---
 
 # kloudfuse_query_priority (Resource)
@@ -12,6 +13,8 @@ description: |-
 Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`).
 
 Creating the resource fails if the entity already has rows (set in the UI, say); import them instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects them as an unknown user (unlike `kloudfuse_user` policies, which can be assigned in advance).
+
+Kloudfuse's update can set a row's fields but not clear one, so a change that drops a field from an existing row (for example `blocked` with `timeout_ms = 1000` to `blocked` alone) deletes the row and then writes it again. The second write is retried, but if it still fails the row stays missing, and its values inherited, until the next apply.
 
 ## Example Usage
 

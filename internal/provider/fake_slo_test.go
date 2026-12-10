@@ -35,6 +35,9 @@ type fakeSLO struct {
 	disabled bool
 	// getErr, when set, is getSLO's error message (an INTERNAL error).
 	getErr string
+	// deleteErr, when set, is deleteSLO's error message (a BAD_REQUEST
+	// error, so the client doesn't retry it).
+	deleteErr string
 }
 
 func (f *fakeUMS) sloState() *fakeSLO {
@@ -259,6 +262,10 @@ func (f *fakeUMS) serveSLOQuery(w http.ResponseWriter, r *http.Request, q string
 		}
 		if s.slos[id] == nil {
 			notFound()
+			return
+		}
+		if s.deleteErr != "" {
+			gqlErr(s.deleteErr)
 			return
 		}
 		delete(s.slos, id)

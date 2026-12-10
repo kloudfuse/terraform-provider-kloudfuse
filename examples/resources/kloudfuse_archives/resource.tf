@@ -1,7 +1,8 @@
-# Declare once per install: it owns every archive. Creating it deletes the
-# archives that aren't configured (import first to keep them), and
-# destroying it deletes them all; archived objects stay in the bucket. The
-# bucket and its credentials are Helm values.
+# Declare once per install: it owns every archive. Creating it is refused
+# while the install has archives that aren't configured exactly like this
+# (import the resource first to adopt them), and destroying it deletes the
+# archives in its state; archived objects stay in the bucket. The bucket and
+# its credentials are Helm values.
 #
 # Order is routing priority: each log goes to the first archive whose
 # filters all match.
