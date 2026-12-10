@@ -403,7 +403,7 @@ func (r *RateControlPolicyResource) ModifyPlan(ctx context.Context, req resource
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_rate_control_policy", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_rate_control_policy", req, resp)
 	var plan RateControlPolicyResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {

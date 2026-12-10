@@ -257,7 +257,7 @@ func (r *IngestKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_ingest_key", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_ingest_key", req, resp)
 	if resp.Diagnostics.HasError() {
 		return
 	}
