@@ -281,3 +281,28 @@ resource "kloudfuse_contact_point" "test" {
 		})
 	})
 }
+
+// Two blocks with one uid are refused, not merged into one integration.
+func TestContactPoint_DuplicateUIDRefused(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "dup"
+  integration {
+    uid  = "same"
+    type = "email"
+  }
+  integration {
+    uid  = "same"
+    type = "email"
+  }
+}
+`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`(?s)Duplicate integration uid.*blocks 1 and 2`),
+		}},
+	})
+}

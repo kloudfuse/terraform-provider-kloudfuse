@@ -457,14 +457,30 @@ func sameSecureSettings(c, st IntegrationModel) bool {
 	return c.SecureSettings.Equal(st.SecureSettings)
 }
 
-// ValidateConfig refuses a known secret in `settings` (see
-// secretSettingKeys): it would show as a change on every plan, and sit in
-// state in plain text.
+// ValidateConfig refuses two blocks with one uid, and a known secret in
+// `settings` (see secretSettingKeys): it would show as a change on every
+// plan, and sit in state in plain text.
 func (r *ContactPointResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var integrations []IntegrationModel
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("integration"), &integrations)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	// One block per uid: two would both update (or create) the same
+	// integration, the last one winning.
+	firstWithUID := map[string]int{}
+	for i, m := range integrations {
+		if m.UID.IsNull() || m.UID.IsUnknown() {
+			continue
+		}
+		uid := m.UID.ValueString()
+		if first, dup := firstWithUID[uid]; dup {
+			resp.Diagnostics.AddAttributeError(path.Root("integration").AtListIndex(i).AtName("uid"),
+				"Duplicate integration uid",
+				fmt.Sprintf("Integration blocks %d and %d both have uid %q; each integration has one block.", first+1, i+1, uid))
+			continue
+		}
+		firstWithUID[uid] = i
 	}
 	for i, m := range integrations {
 		if m.Type.IsNull() || m.Type.IsUnknown() || m.Settings.IsNull() || m.Settings.IsUnknown() {
