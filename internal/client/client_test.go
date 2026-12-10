@@ -308,3 +308,25 @@ func TestRetryAfterAboveCapReturnsError(t *testing.T) {
 		t.Fatalf("err=%v calls=%d", err, calls.Load())
 	}
 }
+
+// "." and ".." would be sent unescaped and normalized away by a proxy or
+// router, so mapping requests with them are refused before anything is sent.
+func TestPolicyMappingRefusesDotSegments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.EscapedPath())
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv, 0)
+	ctx := context.Background()
+	for _, n := range []string{".", ".."} {
+		if err := c.UnassignPolicy(ctx, n, EntityTypeTeam, "ops"); err == nil {
+			t.Errorf("UnassignPolicy(%q) succeeded", n)
+		}
+		if err := c.AssignPolicy(ctx, n, EntityTypeTeam, "ops"); err == nil {
+			t.Errorf("AssignPolicy(%q) succeeded", n)
+		}
+		if err := c.UnassignPolicy(ctx, "p", EntityTypeTeam, n); err == nil {
+			t.Errorf("UnassignPolicy entity %q succeeded", n)
+		}
+	}
+}
