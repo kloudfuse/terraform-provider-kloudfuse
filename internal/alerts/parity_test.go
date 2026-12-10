@@ -22,6 +22,7 @@ type fixtureTF struct {
 	Title     string            `json:"title"`
 	Folder    string            `json:"folder"`
 	Stream    string            `json:"stream"`
+	APM       *fixtureAPM       `json:"apm"`
 	Query     string            `json:"query"`
 	Detection map[string]any    `json:"detection"`
 	Condition fixtureCondition  `json:"condition"`
@@ -36,6 +37,17 @@ type fixtureTF struct {
 	Desc      string            `json:"description"`
 	Runbook   string            `json:"runbook_url"`
 	Paused    bool              `json:"is_paused"`
+}
+
+type fixtureAPM struct {
+	Service struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
+		Hash   string            `json:"hash"`
+	} `json:"service"`
+	KPI             string            `json:"kpi"`
+	Filters         map[string]string `json:"filters"`
+	NativeHistogram bool              `json:"native_histogram"`
 }
 
 type fixtureCondition struct {
@@ -86,6 +98,10 @@ func (f fixture) spec(t *testing.T) Spec {
 	if tf.Stream == "logs" {
 		s.Stream = Logs{Query: tf.Query}
 	}
+	if a := tf.APM; a != nil {
+		s.Stream = APM{Service: APMService{Name: a.Service.Name, Labels: a.Service.Labels, Hash: a.Service.Hash},
+			KPI: a.KPI, Filters: a.Filters, NativeHistogram: a.NativeHistogram}
+	}
 	if d := tf.Detection; d != nil {
 		s.Detection = Detection{
 			Type:          str(d, "type"),
@@ -114,6 +130,9 @@ func (f fixture) spec(t *testing.T) Spec {
 	s.Created = main.Annotations["created"]
 	return s
 }
+
+// NativeHistogram is the cluster setting the generator ran the case with.
+func (f fixture) NativeHistogram() bool { return f.TF.APM != nil && f.TF.APM.NativeHistogram }
 
 // datasource is the one the generator's stub resolves for the stream.
 func (f fixture) datasource() Datasource {

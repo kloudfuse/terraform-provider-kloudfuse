@@ -55,6 +55,7 @@ type AlertResourceModel struct {
 	Folder        types.String         `tfsdk:"folder"`
 	Metrics       *AlertMetricsModel   `tfsdk:"metrics"`
 	Logs          *AlertLogsModel      `tfsdk:"logs"`
+	APM           *AlertAPMModel       `tfsdk:"apm"`
 	Change        *AlertChangeModel    `tfsdk:"change"`
 	Outliers      *AlertOutliersModel  `tfsdk:"outliers"`
 	Forecast      *AlertForecastModel  `tfsdk:"forecast"`
@@ -87,6 +88,22 @@ type AlertNotificationSettingsModel struct {
 	RepeatInterval      types.String `tfsdk:"repeat_interval"`
 	MuteTimeIntervals   types.List   `tfsdk:"mute_time_intervals"`
 	ActiveTimeIntervals types.List   `tfsdk:"active_time_intervals"`
+}
+
+// AlertAPMModel is the APM stream block.
+type AlertAPMModel struct {
+	Service         types.Object `tfsdk:"service"`
+	KPI             types.String `tfsdk:"kpi"`
+	Filters         types.Map    `tfsdk:"filters"`
+	NativeHistogram types.Bool   `tfsdk:"native_histogram"`
+}
+
+// apmServiceAttrTypes is apm.service's object type: what
+// kloudfuse_apm_service returns, less its other attributes.
+var apmServiceAttrTypes = map[string]attr.Type{
+	"name":   types.StringType,
+	"labels": types.MapType{ElemType: types.StringType},
+	"hash":   types.StringType,
 }
 
 // AlertLogsModel is the logs stream block.
@@ -154,7 +171,7 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 	durations := func(list []string) string { return "`" + strings.Join(list, "`, `") + "`" }
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "An alert rule, written exactly as the Kloudfuse alert editor writes it, so it can be " +
-			"opened and inspected in the editor. The query comes from one stream block, `metrics` (PromQL) or `logs` (FuseQL), " +
+			"opened and inspected in the editor. The query comes from one stream block, `metrics` (PromQL), `logs` (FuseQL) or `apm` (a service KPI), " +
 			"and is evaluated by one detection method: threshold (no detection block), `change`, `outliers`, " +
 			"`forecast` or `anomaly`. Each alert lives in a rule group of its own, `tf_<uid>`, together with its " +
 			"warning rule; `evaluate_every` is that group's interval. Contact points are selected by label " +
@@ -344,6 +361,47 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 					},
 				},
 			},
+			"apm": schema.SingleNestedBlock{
+				MarkdownDescription: "The APM stream: one service's KPI (request rate, errors, latency, apdex), composed " +
+					"into PromQL over the span metrics as the alert editor composes it from its service and metric " +
+					"pickers. Threshold and anomaly detection only.",
+				Attributes: map[string]schema.Attribute{
+					"service": schema.ObjectAttribute{
+						MarkdownDescription: "The service: `{ name = \"checkout\", labels = { namespace = \"prod\" }, hash = " +
+							"\"...\" }`, its name, all its identifying labels and its hash, as the alert editor's service " +
+							"picker lists them. Writing it out is the form to use for a long-lived alert. A " +
+							"`kloudfuse_apm_service` data source can fill it instead (`service = " +
+							"data.kloudfuse_apm_service.checkout`; its other attributes are dropped), but that lookup fails, " +
+							"and with it every plan of the configuration, once the service hasn't reported within the data " +
+							"source's `lookback`. The alert matches on the name and every label (a label whose name isn't a " +
+							"valid PromQL label name, such as `k8s.namespace`, can't be matched on and is left out of the " +
+							"query, as the editor does); the hash is what the editors key their service picker by (left " +
+							"empty, the editor finds the service by name only when the name is unique, so the plan warns).",
+						Optional:       true,
+						AttributeTypes: apmServiceAttrTypes,
+					},
+					"kpi": schema.StringAttribute{
+						MarkdownDescription: "The metric the alert watches: " + "`" + strings.Join(alerts.APMKPIs, "`, `") + "`. " +
+							"`errors-per-second` has no code in the annotation the editors reopen an APM alert from, so such an " +
+							"alert opens in the editors only as a raw query, and can't be imported.",
+						Optional:   true,
+						Validators: []validator.String{oneOf(alerts.APMKPIs)},
+					},
+					"filters": schema.MapAttribute{
+						MarkdownDescription: "Extra label filters, e.g. `{ span_name = \"GET /api/orders\" }`. A filter with " +
+							"an empty value is kept for the editors but adds no matcher.",
+						ElementType: types.StringType,
+						Optional:    true,
+					},
+					"native_histogram": schema.BoolAttribute{
+						MarkdownDescription: "Read latency from the native histogram family (`edge_latency`) rather than " +
+							"`edge_latency_bucket`. Defaults to the install's own setting (`apm.useNativeHistogram` in its " +
+							"platform config), which is read only for the KPIs that depend on it: the latency percentiles and " +
+							"`apdex`. A query on the family the install doesn't emit returns nothing.",
+						Optional: true,
+					},
+				},
+			},
 			"change": schema.SingleNestedBlock{
 				MarkdownDescription: "Change detection: alert on the difference between now and `compare_to` ago.",
 				Attributes: map[string]schema.Attribute{
@@ -439,9 +497,10 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Attributes: map[string]schema.Attribute{
 					"reducer": schema.StringAttribute{
 						MarkdownDescription: "How each series' points reduce to one value: `last`, `mean`, `median`, " +
-							"`min`, `max`, `sum` or `count`. Not used by anomaly detection, which allows only the default.",
+							"`min`, `max`, `sum` or `count`. Defaults to `last`; for an APM threshold alert, which can't use " +
+							"`last`, to the alert editor's choice: `min` for `gt`/`gte`, `max` for `lt`/`lte`, so the whole " +
+							"window has to cross the threshold. Not used by anomaly detection, which allows only the default.",
 						Optional: true, Computed: true,
-						Default:    stringdefault.StaticString("last"),
 						Validators: []validator.String{oneOf(alerts.Reducers)},
 					},
 					"operator": schema.StringAttribute{
@@ -536,6 +595,11 @@ func unknown(values ...attr.Value) bool {
 			for _, e := range c.Elements() {
 				elems = append(elems, e)
 			}
+		case types.Object:
+			// e.g. apm.service = { name = some_resource.x.name, ... }
+			for _, e := range c.Attributes() {
+				elems = append(elems, e)
+			}
 		}
 		if unknown(elems...) {
 			return true
@@ -578,6 +642,27 @@ func (m *AlertResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) 
 		if !m.Logs.Query.IsNull() {
 			s.Stream = alerts.Logs{Query: strVal(m.Logs.Query)}
 		}
+	}
+	if a := m.APM; a != nil {
+		vals = append(vals, a.Service, a.KPI, a.Filters, a.NativeHistogram)
+		apm := alerts.APM{KPI: strVal(a.KPI), NativeHistogram: a.NativeHistogram.ValueBool(), Filters: map[string]string{}}
+		if !unknown(a.Service) && !a.Service.IsNull() {
+			attrs := a.Service.Attributes()
+			if v, ok := attrs["name"].(types.String); ok {
+				apm.Service.Name = strVal(v)
+			}
+			if v, ok := attrs["hash"].(types.String); ok {
+				apm.Service.Hash = strVal(v)
+			}
+			apm.Service.Labels = map[string]string{}
+			if v, ok := attrs["labels"].(types.Map); ok && !v.IsNull() {
+				diags.Append(v.ElementsAs(ctx, &apm.Service.Labels, false)...)
+			}
+		}
+		if !unknown(a.Filters) && !a.Filters.IsNull() {
+			diags.Append(a.Filters.ElementsAs(ctx, &apm.Filters, false)...)
+		}
+		s.Stream = apm
 	}
 	s.Detection.Type = alerts.TypeThreshold
 	switch {
@@ -672,7 +757,8 @@ func stringMapOf(m map[string]string) types.Map {
 // fromSpec sets every spec attribute from s (import). Detection settings
 // equal to their editor default are left unset when the schema has no
 // default for them, so a configuration that omits them matches.
-func (m *AlertResourceModel) fromSpec(s alerts.Spec) {
+// nativeDefault is the install's APM histogram family.
+func (m *AlertResourceModel) fromSpec(s alerts.Spec, nativeDefault bool) {
 	m.ID, m.UID = types.StringValue(s.UID), types.StringValue(s.UID)
 	m.WarningUID = types.StringNull()
 	if s.Warning != nil {
@@ -697,8 +783,24 @@ func (m *AlertResourceModel) fromSpec(s alerts.Spec) {
 	if v := s.MissingSeriesEvalsToResolve; v != nil {
 		m.MissingSeriesEvalsToResolve = types.Int64Value(*v)
 	}
-	m.Metrics, m.Logs = nil, nil
+	m.Metrics, m.Logs, m.APM = nil, nil, nil
 	switch q := s.Stream.(type) {
+	case alerts.APM:
+		filters := types.MapNull(types.StringType)
+		if len(q.Filters) > 0 {
+			filters = stringMapOf(q.Filters)
+		}
+		m.APM = &AlertAPMModel{
+			Service: types.ObjectValueMust(apmServiceAttrTypes, map[string]attr.Value{
+				"name": types.StringValue(q.Service.Name), "labels": stringMapOf(q.Service.Labels), "hash": types.StringValue(q.Service.Hash),
+			}),
+			KPI: types.StringValue(q.KPI), Filters: filters, NativeHistogram: types.BoolNull(),
+		}
+		// An alert on the install's own histogram family, or on a KPI that
+		// doesn't depend on it, leaves it unset.
+		if alerts.UsesHistogramFamily(q.KPI) && q.NativeHistogram != nativeDefault {
+			m.APM.NativeHistogram = types.BoolValue(q.NativeHistogram)
+		}
 	case alerts.Metrics:
 		m.Metrics = &AlertMetricsModel{Query: types.StringValue(q.Query)}
 	case alerts.Logs:
@@ -750,18 +852,43 @@ func (r *AlertResource) ValidateConfig(ctx context.Context, req resource.Validat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	metricsSet, logsSet := m.Metrics != nil, m.Logs != nil
+	metricsSet, logsSet, apmSet := m.Metrics != nil, m.Logs != nil, m.APM != nil
+	streams := 0
+	for _, set := range []bool{metricsSet, logsSet, apmSet} {
+		if set {
+			streams++
+		}
+	}
 	switch {
-	case metricsSet && logsSet:
+	case streams > 1:
 		resp.Diagnostics.AddError("Conflicting stream blocks",
-			"An alert has exactly one stream block: metrics or logs, not both.")
-	case !metricsSet && !logsSet:
+			"An alert has exactly one stream block: metrics, logs or apm.")
+	case streams == 0:
 		resp.Diagnostics.AddAttributeError(path.Root("metrics"), "Missing stream block",
-			"An alert needs exactly one stream block with its query: metrics { query = \"...\" } or logs { query = \"...\" }.")
+			"An alert needs exactly one stream block: metrics { query = \"...\" }, logs { query = \"...\" } or apm { service = ..., kpi = \"...\" }.")
+	case apmSet && m.APM.Service.IsNull():
+		resp.Diagnostics.AddAttributeError(path.Root("apm").AtName("service"), "Missing service",
+			"Set apm.service, e.g. service = data.kloudfuse_apm_service.checkout.")
+	case apmSet && m.APM.KPI.IsNull():
+		resp.Diagnostics.AddAttributeError(path.Root("apm").AtName("kpi"), "Missing KPI", "Set apm.kpi, e.g. kpi = \"latency-p99\".")
 	case metricsSet && m.Metrics.Query.IsNull():
 		resp.Diagnostics.AddAttributeError(path.Root("metrics").AtName("query"), "Missing query", "Set the metrics query.")
 	case logsSet && m.Logs.Query.IsNull():
 		resp.Diagnostics.AddAttributeError(path.Root("logs").AtName("query"), "Missing query", "Set the logs query.")
+	}
+	if apmSet && !m.APM.Service.IsNull() && !unknown(m.APM.Service) {
+		if h, ok := m.APM.Service.Attributes()["hash"].(types.String); ok && h.ValueString() == "" {
+			resp.Diagnostics.AddAttributeWarning(path.Root("apm").AtName("service"), "APM service without a hash",
+				"apm.service has no hash. The Kloudfuse alert editor finds the service by name when exactly one service "+
+					"has that name; otherwise it opens this alert without the service selected. Use the kloudfuse_apm_service "+
+					"data source, or set the hash.")
+		}
+	}
+	if apmSet && !m.APM.KPI.IsNull() && !m.APM.KPI.IsUnknown() && !alerts.HasExtraData(m.APM.KPI.ValueString()) {
+		resp.Diagnostics.AddAttributeWarning(path.Root("apm").AtName("kpi"), "errors-per-second alerts open only as a raw query",
+			"The annotation the Kloudfuse alert editors reopen an APM alert's service and metric pickers from has no code "+
+				"for errors per second, so this alert opens there only as a raw query (as one made in the editor does), and "+
+				"it can't be imported. error-percent has one.")
 	}
 	// The editor carries a fixed band into a logs anomaly stage; the setting does nothing there.
 	// The default, "both", is allowed: state holds it, so generated configuration writes it.
@@ -879,6 +1006,37 @@ func (r *AlertResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 		}
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("warning_uid"), warningUID)...)
+
+	// An unset reducer: last, or for an APM threshold alert the editor's
+	// choice for the operator.
+	if plan.Condition != nil {
+		var configured types.String
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("condition").AtName("reducer"), &configured)...)
+		if configured.IsNull() && !plan.Condition.Operator.IsUnknown() {
+			reducer := "last"
+			if plan.APM != nil && plan.Anomaly == nil {
+				reducer = alerts.APMDefaultReducer(plan.Condition.Operator.ValueString())
+			}
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("condition").AtName("reducer"), types.StringValue(reducer))...)
+		}
+	}
+}
+
+// resolveSpec is m.spec plus what the configuration leaves to the install:
+// an APM alert's histogram family.
+func (r *AlertResource) resolveSpec(ctx context.Context, m *AlertResourceModel, diags *diag.Diagnostics) alerts.Spec {
+	s, _ := m.spec(ctx, diags)
+	if a, isAPM := s.Stream.(alerts.APM); isAPM && m.APM != nil && m.APM.NativeHistogram.IsNull() && alerts.UsesHistogramFamily(a.KPI) {
+		native, err := r.client.NativeHistogram(ctx)
+		if err != nil {
+			diags.AddError("Failed to read the install's APM histogram setting",
+				err.Error()+". Set apm.native_histogram to say which latency histogram family this install emits.")
+			return s
+		}
+		a.NativeHistogram = native
+		s.Stream = a
+	}
+	return s
 }
 
 // --- CRUD ---
@@ -1112,7 +1270,7 @@ func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, 
 	default:
 		plan.WarningUID = types.StringNull()
 	}
-	s, _ := plan.spec(ctx, &resp.Diagnostics)
+	s := r.resolveSpec(ctx, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -1231,19 +1389,36 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 			return
 		}
 	}
-	derived, derr := alerts.FromRules(*main, warning, group.Interval, minStep, userTrue)
+	opts := alerts.ReadOptions{IntervalSecs: group.Interval, MinStepSecs: minStep, UserTrueLabels: userTrue}
+	if main.Annotations["ruleType"] == "apm" && alerts.UsesHistogramFamily(alerts.APMKPIOf(*main)) {
+		// The configured family, else the install's.
+		if !importing && state.APM != nil && !state.APM.NativeHistogram.IsNull() {
+			opts.NativeHistogram = state.APM.NativeHistogram.ValueBool()
+		} else {
+			native, err := r.client.NativeHistogram(ctx)
+			if err != nil {
+				resp.Diagnostics.AddError("Failed to read alert", err.Error()+". Set apm.native_histogram to say which latency histogram family this install emits.")
+				return
+			}
+			opts.NativeHistogram = native
+		}
+	}
+	derived, derr := alerts.FromRules(*main, warning, opts)
 	if importing {
 		if derr != nil {
 			resp.Diagnostics.AddError("Can't import alert", derr.Error())
 			return
 		}
-		state.fromSpec(derived)
+		state.fromSpec(derived, opts.NativeHistogram)
 	} else {
 		r.mergeDrift(&state, derived, *main, group.Interval)
 	}
 
 	// In sync when the rules are what the state's spec writes.
-	s, _ := state.spec(ctx, &resp.Diagnostics)
+	s := r.resolveSpec(ctx, &state, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	s.Created = main.Annotations["created"]
 	rules, err := r.build(ctx, s)
 	if err != nil {
@@ -1333,7 +1508,7 @@ func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	}
 	uid := plan.UID.ValueString()
 	plan.ID = plan.UID
-	s, _ := plan.spec(ctx, &resp.Diagnostics)
+	s := r.resolveSpec(ctx, &plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}

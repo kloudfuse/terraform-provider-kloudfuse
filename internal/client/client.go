@@ -83,6 +83,8 @@ type Client struct {
 
 	dsMu        sync.Mutex
 	datasources map[string]*Datasource // by name, for the provider run
+	// nativeHistogram is the platform config's apm.useNativeHistogram.
+	nativeHistogram *bool
 
 	// policyMu serializes UpdatePolicyTree: the tree has no version, so two
 	// of this provider's own read-modify-writes (Terraform creates contact

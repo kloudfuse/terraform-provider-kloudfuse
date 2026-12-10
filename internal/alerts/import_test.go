@@ -28,7 +28,14 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 					userTrue[k] = true
 				}
 			}
-			s, err := FromRules(main, warning, IntervalSeconds(f.Expected.EvalInterval), f.MinStepSecs, userTrue)
+			if f.TF.APM != nil && !HasExtraData(f.TF.APM.KPI) {
+				// Without extraData (errors/s) the editors reopen it only as a raw query; import refuses it.
+				if _, err := FromRules(main, warning, ReadOptions{IntervalSecs: 60}); err == nil || !strings.Contains(err.Error(), "no readable APM extraData") {
+					t.Fatalf("errors/s import: %v", err)
+				}
+				return
+			}
+			s, err := FromRules(main, warning, ReadOptions{IntervalSecs: IntervalSeconds(f.Expected.EvalInterval), MinStepSecs: f.MinStepSecs, UserTrueLabels: userTrue, NativeHistogram: f.NativeHistogram()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -53,11 +60,28 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 			if want.Detection.Interval == "" {
 				got.Detection.Interval = ""
 			}
-			if got.Stream != want.Stream || !reflect.DeepEqual(got.Detection, want.Detection) || !reflect.DeepEqual(got.Condition, want.Condition) {
+			if !sameStream(got.Stream, want.Stream) || !reflect.DeepEqual(got.Detection, want.Detection) || !reflect.DeepEqual(got.Condition, want.Condition) {
 				t.Errorf("spec differs:\n got  %+v %+v %+v\n want %+v %+v %+v", got.Stream, got.Detection, got.Condition, want.Stream, want.Detection, want.Condition)
 			}
 		})
 	}
+}
+
+// sameStream compares streams, an empty map equal to none.
+func sameStream(a, b Stream) bool {
+	norm := func(s Stream) Stream {
+		if x, ok := s.(APM); ok {
+			if len(x.Filters) == 0 {
+				x.Filters = nil
+			}
+			if len(x.Service.Labels) == 0 {
+				x.Service.Labels = nil
+			}
+			return x
+		}
+		return s
+	}
+	return reflect.DeepEqual(norm(a), norm(b))
 }
 
 func TestImport_Refusals(t *testing.T) {
@@ -66,17 +90,17 @@ func TestImport_Refusals(t *testing.T) {
 	}
 	r := base()
 	r.Annotations["kfuseAlertVersion"] = "2.1.0"
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "newer Kloudfuse release") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "newer Kloudfuse release") {
 		t.Errorf("unknown version: %v", err)
 	}
 	r = base()
 	delete(r.Annotations, "kfuseAlertVersion")
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "wasn't written by the Kloudfuse alert editor") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "wasn't written by the Kloudfuse alert editor") {
 		t.Errorf("no version: %v", err)
 	}
 	r = base()
 	r.Annotations["ruleType"] = "traces"
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "metrics and logs alerts only") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs and APM alerts only") {
 		t.Errorf("traces: %v", err)
 	}
 	// LogQL logs rules, by their extraData or legacy's logQL annotation.
@@ -90,7 +114,7 @@ func TestImport_Refusals(t *testing.T) {
 			r.Annotations[k] = v
 		}
 		r.Data = []Query{{RefID: "A", Model: map[string]any{"expr": `{app="api"} |= "error"`}}}
-		if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "LogQL") {
+		if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "LogQL") {
 			t.Errorf("LogQL %v: %v", ann, err)
 		}
 	}
@@ -211,18 +235,18 @@ func TestImport_RefusesQueriesItWouldRewrite(t *testing.T) {
 	entry, _ := conds[0].(map[string]any)
 	ev, _ := entry["evaluator"].(map[string]any)
 	ev["type"] = OpLT
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
 		t.Errorf("band against operator: %v", err)
 	}
 	// Evaluate-as-zero marked, but query A has no default_zero().
 	r = fixtureRule(t, "threshold_basic")
 	r.NoDataState, r.Annotations["defaultZero"] = "OK", "true"
-	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
 		t.Errorf("defaultZero without wrapper: %v", err)
 	}
 	// The untouched rules import.
 	for _, name := range []string{"forecast_seasonal_daily", "threshold_basic", "threshold_evaluate_as_zero"} {
-		if _, err := FromRules(fixtureRule(t, name), nil, 60, 15, nil); err != nil {
+		if _, err := FromRules(fixtureRule(t, name), nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -237,7 +261,7 @@ func TestImport_AnomalyThresholdNotation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := FromRules(main, nil, 60, 15, nil)
+		got, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15})
 		if err != nil {
 			t.Errorf("%v: %v", v, err)
 			continue
@@ -260,7 +284,7 @@ func TestImport_AnomalyThresholdOutOfRange(t *testing.T) {
 	}
 	d := main.query("D")
 	d.Model["expression"] = "$B / $C * 100 > 1e999"
-	if _, err := FromRules(main, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "isn't a finite number") {
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "isn't a finite number") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -277,6 +301,98 @@ func TestValidate_WarningContactPoints(t *testing.T) {
 		joined := strings.Join(all, "\n")
 		if !strings.Contains(joined, `warning.contact_points: "`+cp+`"`) || !strings.Contains(joined, want) {
 			t.Errorf("%s: %q", cp, all)
+		}
+	}
+}
+
+func apmSpec(kpi string, native bool, anomaly bool) Spec {
+	f := 10.0
+	s := Spec{UID: "u", Title: "t", FolderUID: "f", Window: "5m", EvaluateEvery: "1m",
+		Stream:    APM{Service: APMService{Name: "checkout", Labels: map[string]string{"namespace": "prod"}, Hash: "h"}, KPI: kpi, NativeHistogram: native},
+		Condition: Condition{Operator: OpGT, Threshold: &f}}
+	if anomaly {
+		s.Detection = Detection{Type: TypeAnomaly, Algorithm: AnomalyAgile}
+	}
+	return s
+}
+
+// An APM rule on the other histogram family than the install's imports,
+// threshold or anomaly (whose wrapper import strips before probing).
+func TestImport_APMOtherHistogramFamily(t *testing.T) {
+	for _, anomaly := range []bool{false, true} {
+		for _, kpi := range []string{"latency-p99", KPIApdex} {
+			main, _, err := BuildRules(apmSpec(kpi, true, anomaly), Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: 15})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, NativeHistogram: false})
+			if err != nil {
+				t.Errorf("%s anomaly=%v: %v", kpi, anomaly, err)
+				continue
+			}
+			if a, _ := got.Stream.(APM); !a.NativeHistogram {
+				t.Errorf("%s anomaly=%v: read back on the classic family", kpi, anomaly)
+			}
+		}
+	}
+}
+
+// A service name with a quote or backslash is escaped in the query (firebird
+// writes it raw, which doesn't parse, or reads as another name).
+func TestAPM_ServiceNameEscaped(t *testing.T) {
+	for name, want := range map[string]string{`pay\bments`: `service_name="pay\\bments"`, `pay"ments`: `service_name="pay\"ments"`} {
+		s := apmSpec(KPIRequestsPerSecond, false, false)
+		a, _ := s.Stream.(APM)
+		a.Service.Name = name
+		s.Stream = a
+		expr, err := a.KPIExpr(60)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(expr, want) {
+			t.Errorf("%q: expr %q lacks %s", name, expr, want)
+		}
+		if err := CheckPromQL(expr); err != nil {
+			t.Errorf("%q: %v", name, err)
+		}
+		main, _, err := BuildRules(s, Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: 15})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15})
+		if err != nil {
+			t.Errorf("%q: import: %v", name, err)
+		} else if ga, _ := got.Stream.(APM); ga.Service.Name != name {
+			t.Errorf("%q: imported as %q", name, ga.Service.Name)
+		}
+	}
+}
+
+func TestAPM_Validate(t *testing.T) {
+	s := apmSpec(KPIRequestsPerSecond, false, false)
+	a, _ := s.Stream.(APM)
+	a.Service.Labels = map[string]string{"k8s.namespace": "prod"}
+	s.Stream = a
+	// Accepted as the editor accepts it: the query drops the label, extraData keeps it.
+	if errs := s.Validate(); len(errs) != 0 {
+		t.Errorf("errors: %q", errs)
+	}
+	if q, _ := a.KPIExpr(60); strings.Contains(q, "k8s") {
+		t.Errorf("query matches on an invalid label name: %s", q)
+	}
+	if extra := a.ExtraAnnotations(&s)["extraData"]; !strings.Contains(extra, `"k8s.namespace":"prod"`) {
+		t.Errorf("extraData lost the label: %s", extra)
+	}
+	for kpi, uses := range map[string]bool{"latency-p50": true, "latency-p99": true, KPIApdex: true, "latency-avg": false,
+		"latency-min": false, "latency-max": false, KPIRequestsPerSecond: false, KPIErrorsPerSecond: false, KPIErrorPercent: false} {
+		if UsesHistogramFamily(kpi) != uses {
+			t.Errorf("UsesHistogramFamily(%s) = %v", kpi, !uses)
+		}
+		// The claim is about the query: the family changes it exactly for these KPIs.
+		classic, _ := APM{Service: APMService{Name: "x"}, KPI: kpi}.KPIExpr(60)
+		native, _ := APM{Service: APMService{Name: "x"}, KPI: kpi, NativeHistogram: true}.KPIExpr(60)
+		if (classic != native) != uses {
+			t.Errorf("%s: family changes the query = %v", kpi, classic != native)
 		}
 	}
 }

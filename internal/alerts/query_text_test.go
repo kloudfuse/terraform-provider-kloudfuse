@@ -20,7 +20,7 @@ func TestImport_WrappedQueryWhitespace(t *testing.T) {
 			s.Condition.Threshold = nil
 		}
 		main := buildMain(t, s)
-		if _, err := FromRules(main, nil, 60, 15, nil); err != nil {
+		if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err != nil {
 			t.Errorf("%s: %v", d.Type, err)
 		}
 	}
@@ -73,7 +73,7 @@ func TestValidate_LogsTrailingComment(t *testing.T) {
 		}
 		if !bad {
 			main := buildMain(t, s)
-			if _, err := FromRules(main, nil, 60, 15, nil); err != nil {
+			if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err != nil {
 				t.Errorf("%q doesn't import: %v", q, err)
 			}
 		}

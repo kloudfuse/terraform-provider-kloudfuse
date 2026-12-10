@@ -106,3 +106,32 @@ resource "kloudfuse_alert" "errors" {
   evaluate_every = "5m"
   contact_points = [kloudfuse_contact_point.oncall.name]
 }
+
+# An APM alert: p99 latency of one service. The service is written out
+# (the name, labels and hash the alert editor's service picker shows, or
+# that a kloudfuse_apm_service data source reads), so the configuration
+# doesn't depend on the service having reported recently.
+resource "kloudfuse_alert" "checkout_latency" {
+  title  = "Checkout p99 latency"
+  folder = kloudfuse_folder.sre.uid
+
+  apm {
+    service = {
+      name   = "checkout"
+      labels = { cluster = "east", namespace = "prod" }
+      hash   = "5f2b7c1e9a3d4b6f"
+    }
+    kpi     = "latency-p99"
+    filters = { span_name = "POST /api/checkout" }
+  }
+
+  # The reducer defaults to min for gt: the whole window has to be slow.
+  condition {
+    operator  = "gt"
+    threshold = 1500
+  }
+
+  window         = "10m"
+  evaluate_every = "5m"
+  contact_points = [kloudfuse_contact_point.oncall.name]
+}

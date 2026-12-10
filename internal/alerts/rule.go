@@ -480,11 +480,14 @@ func (s Spec) withDefaults() Spec {
 	if s.ExecErrState == "" {
 		s.ExecErrState = "Error"
 	}
-	if s.Condition.Reducer == "" {
-		s.Condition.Reducer = "last"
-	}
 	if s.Condition.Operator == "" {
 		s.Condition.Operator = OpGT
+	}
+	if s.Condition.Reducer == "" {
+		s.Condition.Reducer = "last"
+		if _, isAPM := s.Stream.(APM); isAPM && d.Type == TypeThreshold {
+			s.Condition.Reducer = APMDefaultReducer(s.Condition.Operator)
+		}
 	}
 	switch d.Type {
 	case TypeChange:

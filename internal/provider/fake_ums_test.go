@@ -97,6 +97,9 @@ type fakeUMS struct {
 	// conflictOnRulePut: PUTs of this alert rule uid answer a plain 409.
 	conflictOnRulePut string
 
+	// apmState is the APM side (fake_apm_test.go).
+	apmState *fakeAPM
+
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
 	// failMarks makes the next n lock PUTs return 500.
@@ -233,6 +236,14 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(seg) == 4 && seg[0] == "rbac" && seg[1] == "managed-objects" {
 		f.serveMarker(w, r, seg[2], seg[3])
+		return
+	}
+	if len(seg) == 3 && seg[0] == "v1" && seg[1] == "trace" && seg[2] == "query" && r.Method == http.MethodPost {
+		f.serveTraceQuery(w, r)
+		return
+	}
+	if len(seg) == 2 && seg[0] == "conf" && seg[1] == "config.json" && r.Method == http.MethodGet {
+		f.servePlatformConfig(w)
 		return
 	}
 	if len(seg) >= 4 && seg[0] == "grafana" && seg[1] == "api" && seg[2] == "v1" && seg[3] == "provisioning" && len(seg) >= 5 {
@@ -1361,6 +1372,7 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_mute_timing", "resource"},
 	{"kloudfuse_message_template", "resource"},
 	{"kloudfuse_alert", "resource"},
+	{"kloudfuse_apm_service", "data_source"},
 }
 
 // capabilitiesJSON builds a capabilities response.

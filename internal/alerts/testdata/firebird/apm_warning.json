@@ -1,0 +1,273 @@
+{
+  "name": "apm_warning",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "apm",
+    "query": "",
+    "apm": {
+      "service": {
+        "name": "checkout",
+        "labels": {
+          "cluster": "east",
+          "namespace": "prod"
+        },
+        "hash": "h-checkout-prod"
+      },
+      "kpi": "latency-p95"
+    },
+    "condition": {
+      "reducer": "min",
+      "threshold": 800,
+      "recovery_threshold": 700
+    },
+    "warning": {
+      "threshold": 600,
+      "recovery_threshold": 500,
+      "contact_points": [
+        "warn-cp"
+      ]
+    },
+    "window": "15m"
+  },
+  "expected": {
+    "evalInterval": "1m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "apm",
+        "created": "2026-12-03T13:04:58.506Z",
+        "warningValue": "600",
+        "warningContacts": "[\"warn-cp\"]",
+        "warningRecoveryValue": "500",
+        "extraData": "{\"apmTriggerType\":\"p95\",\"additionalLabels\":[],\"serviceName\":\"checkout\",\"uniqueLabels\":{\"cluster\":\"east\",\"namespace\":\"prod\"},\"serviceHash\":\"h-checkout-prod\"}",
+        "forWindow": "15m"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-ds",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "kfuse-ds"
+            },
+            "expr": "histogram_quantile(0.95, sum(rate(edge_latency_bucket{kf_source=\"apm\", service_name=\"checkout\", cluster=\"east\", namespace=\"prod\"}[120s])) by (service_name, cluster, namespace, le))",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 900,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "min",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    800
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "min"
+                },
+                "type": "query",
+                "unloadEvaluator": {
+                  "params": [
+                    700
+                  ],
+                  "type": "lt"
+                }
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "apm",
+        "created": "2026-12-03T13:04:58.506Z",
+        "extraData": "{\"apmTriggerType\":\"p95\",\"additionalLabels\":[],\"serviceName\":\"checkout\",\"uniqueLabels\":{\"cluster\":\"east\",\"namespace\":\"prod\"},\"serviceHash\":\"h-checkout-prod\"}",
+        "forWindow": "15m",
+        "parentRuleUid": "main-uid"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-ds",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "kfuse-ds"
+            },
+            "expr": "histogram_quantile(0.95, sum(rate(edge_latency_bucket{kf_source=\"apm\", service_name=\"checkout\", cluster=\"east\", namespace=\"prod\"}[120s])) by (service_name, cluster, namespace, le))",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 900,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "min",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    600
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "min"
+                },
+                "type": "query",
+                "unloadEvaluator": {
+                  "params": [
+                    500
+                  ],
+                  "type": "lt"
+                }
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "warn-cp": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU [Warning]",
+      "uid": "main-uid-w"
+    }
+  }
+}

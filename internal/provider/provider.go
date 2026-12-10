@@ -192,6 +192,7 @@ func (p *KloudfuseProvider) DataSources(ctx context.Context) []func() datasource
 		NewFolderDataSource,
 		NewCapabilitiesDataSource,
 		NewContactPointDataSource,
+		NewAPMServiceDataSource,
 	}
 }
 

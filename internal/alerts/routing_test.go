@@ -26,7 +26,7 @@ func TestNotificationSettings_RoundTrip(t *testing.T) {
 	if main.NotificationSettings == nil || main.NotificationSettings.Receiver != "pager" || *main.MissingSeriesEvalsToResolve != 5 {
 		t.Fatalf("not written: %+v %v", main.NotificationSettings, main.MissingSeriesEvalsToResolve)
 	}
-	got, err := FromRules(main, nil, 60, 15, nil)
+	got, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestNotificationSettings_RoundTrip(t *testing.T) {
 	if d := Diff(buildMain(t, thresholdSpec()), plain); len(d) > 0 {
 		t.Errorf("default drifts: %v", d)
 	}
-	if got, _ := FromRules(plain, nil, 60, 15, nil); got.MissingSeriesEvalsToResolve != nil {
+	if got, _ := FromRules(plain, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); got.MissingSeriesEvalsToResolve != nil {
 		t.Errorf("default imported as %d", *got.MissingSeriesEvalsToResolve)
 	}
 }
@@ -93,7 +93,7 @@ func TestImport_DropsRetiredRoutingLabels(t *testing.T) {
 	main.Annotations["kfuseAlertVersion"] = "2.0.2"
 	main.Labels = map[string]string{"kfuse_policy": "true", "kfuse_policy_group": "grp-1", "team": "sre", "pager": "true"}
 	main.NotificationSettings = &NotificationSettings{Receiver: "pager"}
-	s, err := FromRules(main, nil, 60, 15, nil)
+	s, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15})
 	if err != nil {
 		t.Fatal(err)
 	}
