@@ -72,6 +72,7 @@ type fakeUMS struct {
 	loseFolderCreateResponse  bool // create the folder, then answer 502
 	failFolderCreate502       bool // answer 502 without creating
 	loseDashboardSaveResponse bool // save the dashboard, then answer 502
+	failDashboardGets         int  // the next n dashboard GETs answer 502
 	// rewriteDashboardOnSave, if set, changes a dashboard model as it's
 	// stored, like a server-side migration (e.g. of schemaVersion).
 	rewriteDashboardOnSave func(model map[string]any)
@@ -1552,6 +1553,11 @@ func (f *fakeUMS) serveDashboards(w http.ResponseWriter, r *http.Request, seg []
 		}
 		_ = json.NewEncoder(w).Encode(client.DashboardSaveResult{UID: uid, ID: f.grafanaIDs, URL: "/grafana/d/" + uid, Version: version})
 	case len(seg) == 2 && seg[0] == "uid":
+		if r.Method == http.MethodGet && f.failDashboardGets > 0 {
+			f.failDashboardGets--
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
 		d, ok := f.dashboards[seg[1]]
 		if !ok {
 			http.Error(w, "Dashboard not found", http.StatusNotFound)

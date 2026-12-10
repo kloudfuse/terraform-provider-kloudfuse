@@ -154,8 +154,8 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 	// Pick the uid here when none is configured, so a create whose response
 	// is lost can still be found (and adopted) by uid instead of leaving an
 	// untracked dashboard behind.
-	uid, ok := configuredUID(model)
-	if !ok {
+	uid, configured := configuredUID(model)
+	if !configured {
 		uid = newFolderUID()
 		model["uid"] = uid
 	}
@@ -164,9 +164,20 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 	if err != nil {
 		// Adopt only when the response may have been lost (transport error
 		// or 5xx) and the stored dashboard is the one just sent.
-		res = r.adoptLostCreate(ctx, err, uid, plan)
+		res = r.adoptLostCreate(ctx, err, uid, !configured, plan)
 		if res == nil {
 			resp.Diagnostics.AddError("Failed to create dashboard", dashboardSaveError(err))
+			if !configured && ambiguousFailure(err) {
+				// The dashboard may exist under the generated uid, which
+				// nothing else knows. Keep the uid in state so it stays
+				// tracked: the error taints the resource, and the next apply
+				// refreshes it (dropping it if it doesn't exist) and replaces
+				// it rather than creating a second, untracked copy.
+				plan.ID, plan.UID = types.StringValue(uid), types.StringValue(uid)
+				plan.URL, plan.Version = types.StringNull(), types.Int64Null()
+				plan.Managed = types.BoolValue(false)
+				resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+			}
 			return
 		}
 	}
@@ -193,15 +204,21 @@ func (r *DashboardResource) Create(ctx context.Context, req resource.CreateReque
 }
 
 // adoptLostCreate returns the saved dashboard when a create failed in a way
-// that may hide a success, and the dashboard stored under uid, in the planned
-// folder, is the one sent. Otherwise nil.
-func (r *DashboardResource) adoptLostCreate(ctx context.Context, err error, uid string, plan DashboardResourceModel) *client.DashboardSaveResult {
+// that may hide a success, and a dashboard is stored under uid in the planned
+// folder. A generated uid is random and known only to this create, so any
+// dashboard under it is the one sent, even if Grafana rewrote it on save. A
+// configured uid may belong to an existing dashboard, so that one must match
+// what was sent. Otherwise nil.
+func (r *DashboardResource) adoptLostCreate(ctx context.Context, err error, uid string, generated bool, plan DashboardResourceModel) *client.DashboardSaveResult {
 	if !ambiguousFailure(err) {
 		return nil
 	}
 	d, gerr := r.client.GetDashboard(ctx, uid)
 	if gerr != nil || d.Meta.FolderUID != plan.Folder.ValueString() {
 		return nil
+	}
+	if generated {
+		return &client.DashboardSaveResult{UID: uid, URL: d.Meta.URL, Version: dashboardVersion(d.Dashboard)}
 	}
 	mine, perr := parseDashboard(plan.ConfigJSON.ValueString())
 	if perr != nil {

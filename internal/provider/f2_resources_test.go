@@ -632,6 +632,82 @@ func TestDashboardResource_LostCreateResponseAdopted(t *testing.T) {
 	})
 }
 
+// As above, but Grafana also rewrites the dashboard on save, so the stored
+// copy no longer equals what was sent. The uid was generated for this create,
+// so the dashboard under it is still adopted.
+func TestDashboardResource_LostCreateResponseAdoptedAfterRewrite(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) {
+		f.loseDashboardSaveResponse = true
+		f.rewriteDashboardOnSave = func(m map[string]any) { m["schemaVersion"] = 41 }
+	})
+	cfg := dashCfg(ums.URL(), `jsonencode({ title = "No uid", schemaVersion = 16, panels = [] })`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: func(s *terraform.State) error {
+					uid := s.RootModule().Resources[dashAddr].Primary.Attributes["uid"]
+					if ums.dashboard(uid) == nil || ums.dashboardCount() != 1 {
+						return fmt.Errorf("dashboard %q not adopted (%d stored)", uid, ums.dashboardCount())
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// The response is lost and the follow-up read fails too, so the provider
+// can't tell whether the dashboard was saved. The generated uid is kept in
+// (tainted) state, and the next apply replaces that dashboard instead of
+// leaving it behind and creating a second one.
+func TestDashboardResource_LostCreateResponseUnverifiedKeepsUID(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) {
+		f.loseDashboardSaveResponse = true
+		f.failDashboardGets = 100
+	})
+	cfg := dashCfg(ums.URL(), `jsonencode({ title = "No uid", panels = [] })`)
+	var firstUID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`Failed to create dashboard`),
+			},
+			{
+				PreConfig: func() {
+					ums.set(func(f *fakeUMS) {
+						f.failDashboardGets = 0
+						for uid := range f.dashboards {
+							firstUID = uid
+						}
+					})
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(dashAddr, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: func(s *terraform.State) error {
+					uid := s.RootModule().Resources[dashAddr].Primary.Attributes["uid"]
+					if ums.dashboardCount() != 1 || ums.dashboard(uid) == nil {
+						return fmt.Errorf("want only the tracked dashboard %q, have %d stored", uid, ums.dashboardCount())
+					}
+					if firstUID == "" || ums.dashboard(firstUID) != nil {
+						return fmt.Errorf("the unverified dashboard %q wasn't replaced", firstUID)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
 // Changing the uid inside the JSON creates a new dashboard.
 func TestDashboardResource_UIDChangeReplaces(t *testing.T) {
 	ums := newFakeUMS(t)
