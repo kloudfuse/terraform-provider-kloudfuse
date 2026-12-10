@@ -35,7 +35,7 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 				}
 				return
 			}
-			s, err := FromRules(main, warning, ReadOptions{IntervalSecs: IntervalSeconds(f.Expected.EvalInterval), MinStepSecs: f.MinStepSecs, UserTrueLabels: userTrue, NativeHistogram: f.NativeHistogram()})
+			s, err := FromRules(main, warning, ReadOptions{IntervalSecs: IntervalSeconds(f.Expected.EvalInterval), MinStepSecs: f.MinStepSecs, UserTrueLabels: userTrue, NativeHistogram: f.NativeHistogram(), DatasourceUID: f.datasource().UID})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -69,6 +69,13 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 
 // sameStream compares streams, an empty map equal to none.
 func sameStream(a, b Stream) bool {
+	// Events filters read back merged as the builder stores them: compare
+	// what they write.
+	if ea, ok := a.(Events); ok {
+		if eb, ok := b.(Events); ok {
+			return reflect.DeepEqual(ea.ExtraAnnotations(nil), eb.ExtraAnnotations(nil))
+		}
+	}
 	norm := func(s Stream) Stream {
 		if x, ok := s.(APM); ok {
 			if len(x.Filters) == 0 {
@@ -100,7 +107,7 @@ func TestImport_Refusals(t *testing.T) {
 	}
 	r = base()
 	r.Annotations["ruleType"] = "traces"
-	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs and APM alerts only") {
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "metrics, logs, APM and events alerts only") {
 		t.Errorf("traces: %v", err)
 	}
 	// LogQL logs rules, by their extraData or legacy's logQL annotation.
@@ -395,4 +402,117 @@ func TestAPM_Validate(t *testing.T) {
 			t.Errorf("%s: family changes the query = %v", kpi, classic != native)
 		}
 	}
+}
+
+// The baked-timestamp normalization applies to GraphQL streams only: in a
+// metrics query the same text is query text, and a change to it is drift.
+func TestDiff_TimestampNormalizedForGraphQLStreamsOnly(t *testing.T) {
+	f := 1.0
+	build := func(query string) Rule {
+		main, _, err := BuildRules(Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Metrics{Query: query}, Condition: Condition{Threshold: &f}},
+			Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return main
+	}
+	a := build(`up{note="timestamp: \"2026-01-01T00:00:00.000Z\""}`)
+	b := build(`up{note="timestamp: \"2027-01-01T00:00:00.000Z\""}`)
+	if d := Diff(a, b); len(d) == 0 {
+		t.Error("a metrics query's timestamp text change wasn't drift")
+	}
+	ev := Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Events{}, Condition: Condition{Threshold: &f}, QueryTimestamp: "2026-01-01T00:00:00.000Z"}
+	e1, _, _ := BuildRules(ev, Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+	ev.QueryTimestamp = "2027-01-01T00:00:00.000Z"
+	e2, _, _ := BuildRules(ev, Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+	if d := Diff(e1, e2); len(d) != 0 {
+		t.Errorf("an events rule's baked timestamp was drift: %v", d)
+	}
+}
+
+// An events rule whose query A runs elsewhere than the events datasource is refused.
+func TestImport_EventsDatasourceChecked(t *testing.T) {
+	f := 1.0
+	main, _, err := BuildRules(Spec{UID: "u", Title: "t", FolderUID: "f", Window: "5m", EvaluateEvery: "1m", Stream: Events{}, Condition: Condition{Threshold: &f}},
+		Datasource{UID: "kfuse-events-ds", Type: "prometheus", MinStepSecs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err != nil {
+		t.Fatalf("on its datasource: %v", err)
+	}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "other"}); err == nil || !strings.Contains(err.Error(), "not KfuseEventsAlertsDatasource") {
+		t.Errorf("datasourceUid elsewhere: %v", err)
+	}
+	// The model's datasource counts too, when it names one.
+	main.Data[0].Model["datasource"] = map[string]any{"type": "prometheus", "uid": "other"}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err == nil ||
+		!strings.Contains(err.Error(), `names datasource "other" in its model`) {
+		t.Errorf("model datasource elsewhere: %v", err)
+	}
+	// The legacy editor writes the model's datasource without a uid.
+	main.Data[0].Model["datasource"] = map[string]any{"type": "prometheus"}
+	if _, err := FromRules(main, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}); err != nil {
+		t.Errorf("legacy model datasource without a uid: %v", err)
+	}
+}
+
+// Every control character is escaped in a GraphQL string.
+func TestEscapeGraphQLValue_ControlCharacters(t *testing.T) {
+	got := escapeGraphQLValue("a\bb\fc\x01d\x1fe\"\\\n\r\t")
+	want := `a\bb\fc\u0001d\u001Fe\"\\\n\r\t`
+	if got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+	expr, _ := Events{Filters: []Filter{{Attribute: "reason", Operator: FilterEq, Values: []string{"x\by"}}}}.Expr(&Spec{Window: "5m"}, 60)
+	if !strings.Contains(expr, `value: \"x\\by\"`) {
+		t.Errorf("events query: %s", expr)
+	}
+}
+
+// An events rule the editor wrote but no configuration can say (several
+// queries, a limit the builder doesn't offer) isn't imported.
+func TestImport_EventsRefusesWhatNoConfigSays(t *testing.T) {
+	f := 1.0
+	main, _, err := BuildRules(Spec{UID: "u", Title: "t", FolderUID: "f", Window: "5m", EvaluateEvery: "1m", Stream: Events{}, Condition: Condition{Threshold: &f}},
+		Datasource{UID: "kfuse-events-ds", Type: "prometheus", MinStepSecs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "kfuse-events-ds"}
+	var extra map[string]any
+	if err := json.Unmarshal([]byte(main.Annotations["extraData"]), &extra); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(fn func(e map[string]any)) Rule {
+		e, _ := deepCopyAny(extra).(map[string]any)
+		fn(e)
+		b, _ := json.Marshal(e)
+		r := main
+		r.Annotations = map[string]string{}
+		for k, v := range main.Annotations {
+			r.Annotations[k] = v
+		}
+		r.Annotations["extraData"] = string(b)
+		return r
+	}
+	two := edit(func(e map[string]any) { qs, _ := e["queries"].([]any); e["queries"] = append(qs, qs[0]) })
+	if _, err := FromRules(two, nil, opts); err == nil || !strings.Contains(err.Error(), "several queries or a formula") {
+		t.Errorf("two queries: %v", err)
+	}
+	limit := edit(func(e map[string]any) {
+		qs, _ := e["queries"].([]any)
+		q, _ := qs[0].(map[string]any)
+		q["limitToValue"] = 7
+	})
+	if _, err := FromRules(limit, nil, opts); err == nil || !strings.Contains(err.Error(), "isn't one the provider writes") {
+		t.Errorf("limit 7: %v", err)
+	}
+}
+
+func deepCopyAny(v any) any {
+	b, _ := json.Marshal(v)
+	var out any
+	_ = json.Unmarshal(b, &out)
+	return out
 }

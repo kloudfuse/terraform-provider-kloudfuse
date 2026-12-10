@@ -23,6 +23,7 @@ type fixtureTF struct {
 	Folder    string            `json:"folder"`
 	Stream    string            `json:"stream"`
 	APM       *fixtureAPM       `json:"apm"`
+	Events    *fixtureEvents    `json:"events"`
 	Query     string            `json:"query"`
 	Detection map[string]any    `json:"detection"`
 	Condition fixtureCondition  `json:"condition"`
@@ -48,6 +49,21 @@ type fixtureAPM struct {
 	KPI             string            `json:"kpi"`
 	Filters         map[string]string `json:"filters"`
 	NativeHistogram bool              `json:"native_histogram"`
+}
+
+type fixtureEvents struct {
+	Filters []struct {
+		Attribute string   `json:"attribute"`
+		Operator  string   `json:"operator"`
+		Values    []string `json:"values"`
+	} `json:"filters"`
+	GroupBy     []string `json:"group_by"`
+	CountUnique string   `json:"count_unique"`
+	Limit       *struct {
+		Direction string `json:"direction"`
+		Count     int    `json:"count"`
+	} `json:"limit"`
+	RollUp string `json:"roll_up"`
 }
 
 type fixtureCondition struct {
@@ -98,6 +114,16 @@ func (f fixture) spec(t *testing.T) Spec {
 	if tf.Stream == "logs" {
 		s.Stream = Logs{Query: tf.Query}
 	}
+	if e := tf.Events; e != nil {
+		ev := Events{GroupBy: e.GroupBy, CountUnique: e.CountUnique, RollUp: e.RollUp}
+		for _, f := range e.Filters {
+			ev.Filters = append(ev.Filters, Filter{Attribute: f.Attribute, Operator: f.Operator, Values: f.Values})
+		}
+		if e.Limit != nil {
+			ev.Limit = EventsLimit{Direction: e.Limit.Direction, Count: e.Limit.Count}
+		}
+		s.Stream = ev
+	}
 	if a := tf.APM; a != nil {
 		s.Stream = APM{Service: APMService{Name: a.Service.Name, Labels: a.Service.Labels, Hash: a.Service.Hash},
 			KPI: a.KPI, Filters: a.Filters, NativeHistogram: a.NativeHistogram}
@@ -128,6 +154,17 @@ func (f fixture) spec(t *testing.T) Spec {
 		t.Fatal(err)
 	}
 	s.Created = main.Annotations["created"]
+	// The time firebird baked into a GraphQL stream's query A.
+	var q struct {
+		Data []struct {
+			Model struct {
+				Expr string `json:"expr"`
+			} `json:"model"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(f.Expected.Main, &q); err == nil && len(q.Data) > 0 {
+		s.QueryTimestamp = QueryTimestamp(q.Data[0].Model.Expr)
+	}
 	return s
 }
 
@@ -138,6 +175,9 @@ func (f fixture) NativeHistogram() bool { return f.TF.APM != nil && f.TF.APM.Nat
 func (f fixture) datasource() Datasource {
 	if f.TF.Stream == "logs" {
 		return Datasource{UID: "kfuseql-ds", Type: "loki", MinStepSecs: f.MinStepSecs}
+	}
+	if f.TF.Stream == "events" {
+		return Datasource{UID: "kfuse-events-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs}
 	}
 	return Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs}
 }

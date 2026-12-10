@@ -41,7 +41,9 @@ Cases cover all three streams: metrics (PromQL), logs (FuseQL, with
 `stream: 'logs'`), whose datasource the stub resolves as a loki-type
 KfuseQLDatasource, and APM (`stream: 'apm'`), opened from the APM card's URL
 with a stubbed service list (`SERVICES`) and the cluster's
-`apm.useNativeHistogram` per case.
+`apm.useNativeHistogram` per case, and events (`stream: 'events'`), whose
+builder JSON the events query builder's own serializer (`eventsAdapter.buildQuery`)
+writes from the case's filter blocks.
 
 A case is described in the provider's vocabulary (the `tf` object, which
 `parity_test.go` turns into a spec) and mapped to the form values a user

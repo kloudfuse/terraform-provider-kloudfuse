@@ -1,0 +1,205 @@
+{
+  "name": "events_filters_all_ops",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "events",
+    "query": "",
+    "events": {
+      "filters": [
+        {
+          "attribute": "source",
+          "operator": "=",
+          "values": [
+            "kubernetes"
+          ]
+        },
+        {
+          "attribute": "reason",
+          "operator": "!=",
+          "values": [
+            "Pulled",
+            "Created"
+          ]
+        },
+        {
+          "attribute": "host",
+          "operator": "=~",
+          "values": [
+            "web-.*"
+          ]
+        },
+        {
+          "attribute": "namespace",
+          "operator": "!~",
+          "values": [
+            "kube-.*"
+          ]
+        },
+        {
+          "attribute": "title",
+          "operator": "*~",
+          "values": [
+            "Back-off"
+          ]
+        },
+        {
+          "attribute": "text",
+          "operator": "**",
+          "values": [
+            "OOMKilled"
+          ]
+        },
+        {
+          "attribute": "kind",
+          "operator": "~*",
+          "values": [
+            "Set"
+          ]
+        },
+        {
+          "attribute": "priority",
+          "operator": "exists"
+        },
+        {
+          "attribute": "aggregation_key",
+          "operator": "not_exists"
+        },
+        {
+          "operator": "search",
+          "values": [
+            "timeout"
+          ]
+        },
+        {
+          "operator": "not_search",
+          "values": [
+            "healthcheck",
+            "probe"
+          ]
+        }
+      ]
+    },
+    "condition": {
+      "threshold": 1
+    }
+  },
+  "expected": {
+    "evalInterval": "1m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "events",
+        "created": "2026-12-03T18:10:12.606Z",
+        "extraData": "{\"queries\":[{\"advancedGroupBys\":[{\"by\":\"*\",\"limitTo\":\"top\",\"limitToValue\":5}],\"groupBys\":[\"*\"],\"isActive\":true,\"limitTo\":\"top\",\"limitToValue\":5,\"measure\":null,\"multiAggregations\":[{\"measure\":null,\"operation\":\"count\"}],\"operation\":\"count\",\"queryKey\":\"a\",\"rollup\":\"auto\",\"searchBarState\":{\"eventIdSearch\":\"\",\"filters\":[{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"source\",\"operator\":\"=\",\"values\":{\"kubernetes\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"reason\",\"operator\":\"!=\",\"values\":{\"Pulled\":0,\"Created\":0}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"host\",\"operator\":\"=~\",\"values\":{\"web-.*\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"namespace\",\"operator\":\"!~\",\"values\":{\"kube-.*\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"title\",\"operator\":\"*~\",\"values\":{\"Back-off\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"text\",\"operator\":\"**\",\"values\":{\"OOMKilled\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"kind\",\"operator\":\"~*\",\"values\":{\"Set\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"priority\",\"operator\":\"exists\",\"values\":{}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"aggregation_key\",\"operator\":\"nexists\",\"values\":{}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"_search\",\"operator\":\"termsExist\",\"values\":{\"timeout\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"_search\",\"operator\":\"ntermsExist\",\"values\":{\"healthcheck\":1}}},{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"_search\",\"operator\":\"ntermsExist\",\"values\":{\"probe\":1}}}]},\"visualizeAs\":\"list\"}],\"formulas\":[],\"queryType\":\"query\"}",
+        "forWindow": "5m"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-events-ds",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "kfuse-events-ds"
+            },
+            "expr": "{\"operationName\":null,\"query\":\"\\n    {\\n      eventCounts(\\n        countUnique: null,\\n        durationSecs: 300,\\n        filter: {and: [{eq: {name: \\\"@source\\\", value: \\\"kubernetes\\\"}}, {and: [{neq: {name: \\\"reason\\\", value: \\\"Pulled\\\"}}, {neq: {name: \\\"reason\\\", value: \\\"Created\\\"}}]}, {regex: {name: \\\"@host\\\", value: \\\"web-.*\\\"}}, {nregex: {name: \\\"namespace\\\", value: \\\"kube-.*\\\"}}, {startsWith: {name: \\\"title\\\", value: \\\"Back-off\\\"}}, {contains: {name: \\\"@text\\\", value: \\\"OOMKilled\\\"}}, {endsWith: {name: \\\"kind\\\", value: \\\"Set\\\"}}, {keyExists: \\\"@priority\\\"}, {not: {keyExists: \\\"@aggregation_key\\\"}}, {or: [{contains: {name: \\\"@text\\\", value: \\\"timeout\\\"}}, {contains: {name: \\\"@title\\\", value: \\\"timeout\\\"}}]}, {not: {or: [{contains: {name: \\\"@text\\\", value: \\\"healthcheck\\\"}}, {contains: {name: \\\"@title\\\", value: \\\"healthcheck\\\"}}]}}, {not: {or: [{contains: {name: \\\"@text\\\", value: \\\"probe\\\"}}, {contains: {name: \\\"@title\\\", value: \\\"probe\\\"}}]}}]},\\n        \\n        \\n        timestamp: \\\"2026-12-03T18:10:12.606Z\\\",\\n        topOrBottomK: { type: Top, k: 5 }\\n      ) {\\n        timestamp\\n        count\\n        keys\\n        values\\n      }\\n    }\\n  \",\"variables\":{}}",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 300,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "last",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    1
+                  ],
+                  "type": "gt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "last"
+                },
+                "type": "query"
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}

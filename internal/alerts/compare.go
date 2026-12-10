@@ -83,7 +83,17 @@ func Diff(expected, actual Rule) []string {
 		emap, _ := em.(map[string]any)
 		amap, _ := am.(map[string]any)
 		for _, k := range sortedKeys(emap) {
-			if !reflect.DeepEqual(emap[k], amap[k]) {
+			ev, av := emap[k], amap[k]
+			if k == "expr" && graphqlRuleTypes[expected.Annotations["ruleType"]] {
+				// A GraphQL stream's baked timestamp is replaced at evaluation.
+				if es, ok := ev.(string); ok {
+					ev = normalizeQueryTimestamp(es)
+				}
+				if as, ok := av.(string); ok {
+					av = normalizeQueryTimestamp(as)
+				}
+			}
+			if !reflect.DeepEqual(ev, av) {
 				add(p+".model."+k, emap[k], amap[k])
 			}
 		}

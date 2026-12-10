@@ -381,6 +381,8 @@ func StreamFor(ruleType string) Stream {
 		return Logs{}
 	case "apm":
 		return APM{}
+	case "events":
+		return Events{}
 	}
 	return nil
 }

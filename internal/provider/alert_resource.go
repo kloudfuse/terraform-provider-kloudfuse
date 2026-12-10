@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,6 +57,7 @@ type AlertResourceModel struct {
 	Metrics       *AlertMetricsModel   `tfsdk:"metrics"`
 	Logs          *AlertLogsModel      `tfsdk:"logs"`
 	APM           *AlertAPMModel       `tfsdk:"apm"`
+	Events        *AlertEventsModel    `tfsdk:"events"`
 	Change        *AlertChangeModel    `tfsdk:"change"`
 	Outliers      *AlertOutliersModel  `tfsdk:"outliers"`
 	Forecast      *AlertForecastModel  `tfsdk:"forecast"`
@@ -88,6 +90,56 @@ type AlertNotificationSettingsModel struct {
 	RepeatInterval      types.String `tfsdk:"repeat_interval"`
 	MuteTimeIntervals   types.List   `tfsdk:"mute_time_intervals"`
 	ActiveTimeIntervals types.List   `tfsdk:"active_time_intervals"`
+}
+
+// AlertFilterModel is one filter block, shared by the GraphQL streams.
+type AlertFilterModel struct {
+	Attribute types.String `tfsdk:"attribute"`
+	Operator  types.String `tfsdk:"operator"`
+	Values    types.List   `tfsdk:"values"`
+}
+
+// AlertEventsModel is the events stream block.
+type AlertEventsModel struct {
+	Filters     []AlertFilterModel `tfsdk:"filter"`
+	GroupBy     types.List         `tfsdk:"group_by"`
+	CountUnique types.String       `tfsdk:"count_unique"`
+	Limit       types.Object       `tfsdk:"limit"`
+	RollUp      types.String       `tfsdk:"roll_up"`
+}
+
+// limitAttrTypes is a GraphQL stream's top/bottom-N limit.
+var limitAttrTypes = map[string]attr.Type{"direction": types.StringType, "count": types.Int64Type}
+
+// alertFilterBlock is the filter block the GraphQL streams share; each
+// stream validates its own operators.
+func alertFilterBlock(operators []string, extra string) schema.ListNestedBlock {
+	return schema.ListNestedBlock{
+		MarkdownDescription: "A filter. Filters AND together; the values of one filter OR (for `!=` and `!~`, " +
+			"exclude them all). Operators: " + "`" + strings.Join(operators, "`, `") + "`. `exists` and " +
+			"`not_exists` test that the attribute is present and take no values; `search` and `not_search` " +
+			"match text anywhere in the message and name no attribute: each of their values is its own search, so " +
+			"several `search` values must all match (they AND, like separate search chips in the editor) and " +
+			"`not_search` excludes each." + extra,
+		NestedObject: schema.NestedBlockObject{
+			Attributes: map[string]schema.Attribute{
+				"attribute": schema.StringAttribute{
+					MarkdownDescription: "The attribute (facet or label) to filter on. Not set for `search`/`not_search`.",
+					Optional:            true,
+				},
+				"operator": schema.StringAttribute{
+					MarkdownDescription: "The operator.",
+					Required:            true,
+					Validators:          []validator.String{oneOf(operators)},
+				},
+				"values": schema.ListAttribute{
+					MarkdownDescription: "The values to match (one or more), or none for `exists`/`not_exists`.",
+					ElementType:         types.StringType,
+					Optional:            true,
+				},
+			},
+		},
+	}
 }
 
 // AlertAPMModel is the APM stream block.
@@ -171,7 +223,7 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 	durations := func(list []string) string { return "`" + strings.Join(list, "`, `") + "`" }
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "An alert rule, written exactly as the Kloudfuse alert editor writes it, so it can be " +
-			"opened and inspected in the editor. The query comes from one stream block, `metrics` (PromQL), `logs` (FuseQL) or `apm` (a service KPI), " +
+			"opened and inspected in the editor. The query comes from one stream block, `metrics` (PromQL), `logs` (FuseQL), `apm` (a service KPI) or `events` (event counts), " +
 			"and is evaluated by one detection method: threshold (no detection block), `change`, `outliers`, " +
 			"`forecast` or `anomaly`. Each alert lives in a rule group of its own, `tf_<uid>`, together with its " +
 			"warning rule; `evaluate_every` is that group's interval. Contact points are selected by label " +
@@ -400,6 +452,43 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 							"`apdex`. A query on the family the install doesn't emit returns nothing.",
 						Optional: true,
 					},
+				},
+			},
+			"events": schema.SingleNestedBlock{
+				MarkdownDescription: "The events stream: a count of the events matching the filters (or a distinct count " +
+					"of a field), per group, as the events query builder composes it. Threshold detection only.\n\n" +
+					"The count is per time bucket, not over the whole window: the rule runs as a range query over " +
+					"`window` at the step the alert editor picks for it (20s for a window up to 1h15m, longer for " +
+					"longer windows), and events-query-service counts each step-sized bucket. `condition.reducer` " +
+					"then reduces the window's buckets to one value: use `sum` to alert on the number of events in " +
+					"the window. The default, `last`, reads only the latest bucket. (With `count_unique`, `sum` " +
+					"counts a value once for every bucket it appears in.)",
+				Attributes: map[string]schema.Attribute{
+					"group_by": schema.ListAttribute{
+						MarkdownDescription: "Fields to count per value of, e.g. `[\"host\"]`; none counts all matching events together.",
+						ElementType:         types.StringType,
+						Optional:            true,
+					},
+					"count_unique": schema.StringAttribute{
+						MarkdownDescription: "Count the distinct values of this field instead of the events.",
+						Optional:            true,
+					},
+					"limit": schema.ObjectAttribute{
+						MarkdownDescription: "The top or bottom N groups: `{ direction = \"top\" | \"bottom\", count = 5 | 10 | 25 | 50 }`. " +
+							"Defaults to the top 5, as the builder does.",
+						AttributeTypes: limitAttrTypes,
+						Optional:       true,
+					},
+					"roll_up": schema.StringAttribute{
+						MarkdownDescription: "The builder's \"roll up every\" (`" + strings.Join(alerts.RollUps, "`, `") + "`), kept " +
+							"for the editors. It doesn't change what the alert evaluates: at evaluation the events query " +
+							"service buckets by the rule's step instead.",
+						Optional:   true,
+						Validators: []validator.String{oneOf(alerts.RollUps)},
+					},
+				},
+				Blocks: map[string]schema.Block{
+					"filter": alertFilterBlock(alerts.EventsFilterOperators, " `*~`, `**` and `~*` are starts with, contains and ends with."),
 				},
 			},
 			"change": schema.SingleNestedBlock{
@@ -643,6 +732,30 @@ func (m *AlertResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) 
 			s.Stream = alerts.Logs{Query: strVal(m.Logs.Query)}
 		}
 	}
+	if e := m.Events; e != nil {
+		vals = append(vals, e.GroupBy, e.CountUnique, e.Limit, e.RollUp)
+		ev := alerts.Events{CountUnique: strVal(e.CountUnique), RollUp: strVal(e.RollUp)}
+		for _, f := range e.Filters {
+			vals = append(vals, f.Attribute, f.Operator, f.Values)
+			filter := alerts.Filter{Attribute: strVal(f.Attribute), Operator: strVal(f.Operator)}
+			if !unknown(f.Values) && !f.Values.IsNull() {
+				diags.Append(f.Values.ElementsAs(ctx, &filter.Values, false)...)
+			}
+			ev.Filters = append(ev.Filters, filter)
+		}
+		if !unknown(e.GroupBy) && !e.GroupBy.IsNull() {
+			diags.Append(e.GroupBy.ElementsAs(ctx, &ev.GroupBy, false)...)
+		}
+		if !unknown(e.Limit) && !e.Limit.IsNull() {
+			if d, ok := e.Limit.Attributes()["direction"].(types.String); ok {
+				ev.Limit.Direction = strVal(d)
+			}
+			if c, ok := e.Limit.Attributes()["count"].(types.Int64); ok {
+				ev.Limit.Count = int(c.ValueInt64())
+			}
+		}
+		s.Stream = ev
+	}
 	if a := m.APM; a != nil {
 		vals = append(vals, a.Service, a.KPI, a.Filters, a.NativeHistogram)
 		apm := alerts.APM{KPI: strVal(a.KPI), NativeHistogram: a.NativeHistogram.ValueBool(), Filters: map[string]string{}}
@@ -746,6 +859,14 @@ func optionalFloat(f *float64) types.Float64 {
 	return types.Float64Value(*f)
 }
 
+func stringListOf(ss []string) types.List {
+	vals := make([]attr.Value, 0, len(ss))
+	for _, v := range ss {
+		vals = append(vals, types.StringValue(v))
+	}
+	return types.ListValueMust(types.StringType, vals)
+}
+
 func stringMapOf(m map[string]string) types.Map {
 	vals := make(map[string]attr.Value, len(m))
 	for k, v := range m {
@@ -783,8 +904,29 @@ func (m *AlertResourceModel) fromSpec(s alerts.Spec, nativeDefault bool) {
 	if v := s.MissingSeriesEvalsToResolve; v != nil {
 		m.MissingSeriesEvalsToResolve = types.Int64Value(*v)
 	}
-	m.Metrics, m.Logs, m.APM = nil, nil, nil
+	m.Metrics, m.Logs, m.APM, m.Events = nil, nil, nil, nil
 	switch q := s.Stream.(type) {
+	case alerts.Events:
+		ev := &AlertEventsModel{GroupBy: types.ListNull(types.StringType), CountUnique: optionalString(q.CountUnique),
+			Limit: types.ObjectNull(limitAttrTypes), RollUp: types.StringNull()}
+		for _, f := range q.Filters {
+			values := types.ListNull(types.StringType)
+			if len(f.Values) > 0 {
+				values = stringListOf(f.Values)
+			}
+			ev.Filters = append(ev.Filters, AlertFilterModel{Attribute: optionalString(f.Attribute), Operator: types.StringValue(f.Operator), Values: values})
+		}
+		if len(q.GroupBy) > 0 {
+			ev.GroupBy = stringListOf(q.GroupBy)
+		}
+		if (q.Limit.Direction != "top" || q.Limit.Count != 5) && q.Limit.Count != 0 {
+			ev.Limit = types.ObjectValueMust(limitAttrTypes, map[string]attr.Value{
+				"direction": types.StringValue(q.Limit.Direction), "count": types.Int64Value(int64(q.Limit.Count))})
+		}
+		if q.RollUp != "" && q.RollUp != "auto" {
+			ev.RollUp = types.StringValue(q.RollUp)
+		}
+		m.Events = ev
 	case alerts.APM:
 		filters := types.MapNull(types.StringType)
 		if len(q.Filters) > 0 {
@@ -854,7 +996,7 @@ func (r *AlertResource) ValidateConfig(ctx context.Context, req resource.Validat
 	}
 	metricsSet, logsSet, apmSet := m.Metrics != nil, m.Logs != nil, m.APM != nil
 	streams := 0
-	for _, set := range []bool{metricsSet, logsSet, apmSet} {
+	for _, set := range []bool{metricsSet, logsSet, apmSet, m.Events != nil} {
 		if set {
 			streams++
 		}
@@ -862,10 +1004,10 @@ func (r *AlertResource) ValidateConfig(ctx context.Context, req resource.Validat
 	switch {
 	case streams > 1:
 		resp.Diagnostics.AddError("Conflicting stream blocks",
-			"An alert has exactly one stream block: metrics, logs or apm.")
+			"An alert has exactly one stream block: metrics, logs, apm or events.")
 	case streams == 0:
 		resp.Diagnostics.AddAttributeError(path.Root("metrics"), "Missing stream block",
-			"An alert needs exactly one stream block: metrics { query = \"...\" }, logs { query = \"...\" } or apm { service = ..., kpi = \"...\" }.")
+			"An alert needs exactly one stream block: metrics { query = \"...\" }, logs { query = \"...\" }, apm { service = ..., kpi = \"...\" } or events { ... }.")
 	case apmSet && m.APM.Service.IsNull():
 		resp.Diagnostics.AddAttributeError(path.Root("apm").AtName("service"), "Missing service",
 			"Set apm.service, e.g. service = data.kloudfuse_apm_service.checkout.")
@@ -967,9 +1109,22 @@ func specErrorPath(err error) (path.Path, string) {
 		return path.Empty(), err.Error()
 	}
 	parts := strings.Split(attrPath, ".")
-	p := path.Root(parts[0])
-	for _, part := range parts[1:] {
-		p = p.AtName(part)
+	var p path.Path
+	for i, part := range parts {
+		name, index := part, -1
+		if open := strings.IndexByte(part, '['); open > 0 && strings.HasSuffix(part, "]") {
+			if n, err := strconv.Atoi(part[open+1 : len(part)-1]); err == nil {
+				name, index = part[:open], n
+			}
+		}
+		if i == 0 {
+			p = path.Root(name)
+		} else {
+			p = p.AtName(name)
+		}
+		if index >= 0 {
+			p = p.AtListIndex(index)
+		}
 	}
 	return p, msg
 }
@@ -1112,6 +1267,17 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// queryExpr is a rule's query A expression.
+func queryExpr(r *alerts.Rule) string {
+	for _, q := range r.Data {
+		if q.RefID == "A" {
+			e, _ := q.Model["expr"].(string)
+			return e
+		}
+	}
+	return ""
 }
 
 // checkUIDsFree adds an error when a rule already uses one of the uids.
@@ -1293,6 +1459,7 @@ func (r *AlertResource) Create(ctx context.Context, req resource.CreateRequest, 
 		}
 	}
 	s.Created = client.AlertCreatedStamp(time.Now())
+	s.QueryTimestamp = s.Created
 	rules, err := r.build(ctx, s)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to create alert", err.Error())
@@ -1375,13 +1542,14 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	// The stream's datasource: its minimum step reads a forecast's interval
 	// back, and a logs rule on another datasource is LogQL.
 	var minStep int64
+	var dsUID string
 	if stream := alerts.StreamFor(main.Annotations["ruleType"]); stream != nil {
 		ds, err := r.client.DatasourceByName(ctx, stream.DatasourceName())
 		if err != nil {
 			resp.Diagnostics.AddError("Failed to read alert", fmt.Sprintf("looking up the %s datasource: %s", stream.DatasourceName(), err))
 			return
 		}
-		minStep = ds.MinStepSecs()
+		minStep, dsUID = ds.MinStepSecs(), ds.UID
 		if importing && stream.RuleType() == "logs" && alerts.QueryDatasourceUID(*main) != ds.UID {
 			resp.Diagnostics.AddError("Can't import alert", fmt.Sprintf("Alert rule %q queries datasource %q, not %s: it is a "+
 				"LogQL alert. The Kloudfuse alert editor no longer edits LogQL alerts, and the provider manages FuseQL logs alerts only.",
@@ -1389,7 +1557,7 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 			return
 		}
 	}
-	opts := alerts.ReadOptions{IntervalSecs: group.Interval, MinStepSecs: minStep, UserTrueLabels: userTrue}
+	opts := alerts.ReadOptions{IntervalSecs: group.Interval, MinStepSecs: minStep, UserTrueLabels: userTrue, DatasourceUID: dsUID}
 	if main.Annotations["ruleType"] == "apm" && alerts.UsesHistogramFamily(alerts.APMKPIOf(*main)) {
 		// The configured family, else the install's.
 		if !importing && state.APM != nil && !state.APM.NativeHistogram.IsNull() {
@@ -1420,6 +1588,7 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		return
 	}
 	s.Created = main.Annotations["created"]
+	s.QueryTimestamp = alerts.QueryTimestamp(queryExpr(main))
 	rules, err := r.build(ctx, s)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read alert", err.Error())
@@ -1499,6 +1668,26 @@ func (r *AlertResource) mergeDrift(state *AlertResourceModel, server alerts.Spec
 	}
 }
 
+// buildKeepingQueryTime builds the rules for an update. A GraphQL stream's
+// query keeps the time it was written while it is otherwise unchanged, and
+// takes the time of this write when it changes or when there is no rule to
+// keep it from (deleted since the plan read it).
+func (r *AlertResource) buildKeepingQueryTime(ctx context.Context, s alerts.Spec, current *alerts.Rule, now time.Time) (alertRules, error) {
+	s.QueryTimestamp = client.AlertCreatedStamp(now)
+	if current == nil {
+		return r.build(ctx, s)
+	}
+	if ts := alerts.QueryTimestamp(queryExpr(current)); ts != "" {
+		s.QueryTimestamp = ts
+	}
+	rules, err := r.build(ctx, s)
+	if err == nil && queryExpr(&rules.main) != queryExpr(current) {
+		s.QueryTimestamp = client.AlertCreatedStamp(now)
+		rules, err = r.build(ctx, s)
+	}
+	return rules, err
+}
+
 func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state AlertResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -1522,7 +1711,7 @@ func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	if current != nil && current.Annotations["created"] != "" {
 		s.Created = current.Annotations["created"]
 	}
-	rules, err := r.build(ctx, s)
+	rules, err := r.buildKeepingQueryTime(ctx, s, current, time.Now())
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update alert", err.Error())
 		return

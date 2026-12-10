@@ -352,6 +352,8 @@ func (f *fakeUMS) serveDatasourceByName(w http.ResponseWriter, r *http.Request, 
 			"uid": "kfuse-ds", "name": "KfuseDatasource", "type": "prometheus",
 			"jsonData": map[string]any{"timeInterval": f.notif().alerts().dsTimeInterval},
 		})
+	case "KfuseEventsAlertsDatasource":
+		writeJSON(w, http.StatusOK, map[string]any{"uid": "kfuse-events-ds", "name": "KfuseEventsAlertsDatasource", "type": "prometheus", "jsonData": map[string]any{}})
 	case "KfuseQLDatasource":
 		// The logs datasource is loki-typed and sets no timeInterval (15s applies).
 		writeJSON(w, http.StatusOK, map[string]any{"uid": "kfuseql-ds", "name": "KfuseQLDatasource", "type": "loki", "jsonData": map[string]any{}})

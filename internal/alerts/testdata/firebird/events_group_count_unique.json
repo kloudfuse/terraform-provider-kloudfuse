@@ -1,0 +1,162 @@
+{
+  "name": "events_group_count_unique",
+  "minStepSecs": 15,
+  "tf": {
+    "title": "High CPU",
+    "folder": "folder-1",
+    "contact_points": [
+      "oncall"
+    ],
+    "labels": {
+      "team": "sre"
+    },
+    "stream": "events",
+    "query": "",
+    "events": {
+      "filters": [
+        {
+          "attribute": "event_type",
+          "operator": "=",
+          "values": [
+            "change"
+          ]
+        }
+      ],
+      "group_by": [
+        "source",
+        "involvedObject"
+      ],
+      "count_unique": "host",
+      "limit": {
+        "direction": "bottom",
+        "count": 25
+      },
+      "roll_up": "5m"
+    },
+    "condition": {
+      "reducer": "max",
+      "operator": "lt",
+      "threshold": 2,
+      "recovery_threshold": 3
+    },
+    "window": "1h",
+    "evaluate_every": "5m"
+  },
+  "expected": {
+    "evalInterval": "5m",
+    "main": {
+      "annotations": {
+        "Kloudfuse Source": "{{ reReplaceAll pathPrefix \"\" externalURL }}/#/alerts/details/{{ $labels.__alert_rule_uid__ }}?folderTitle={{ urlquery $labels.grafana_folder }}{{ range $key, $value := $labels }}&matcher={{ urlquery $key }}%3D{{ urlquery $value }}{{ end }}",
+        "kfuseAlertVersion": "2.0.4",
+        "alertType": "threshold",
+        "ruleType": "events",
+        "created": "2026-12-03T18:10:12.616Z",
+        "extraData": "{\"queries\":[{\"advancedGroupBys\":[{\"by\":\"source\",\"limitTo\":\"bottom\",\"limitToValue\":25},{\"by\":\"involvedObject\",\"limitTo\":\"bottom\",\"limitToValue\":25}],\"groupBys\":[\"source\",\"involvedObject\"],\"isActive\":true,\"limitTo\":\"bottom\",\"limitToValue\":25,\"measure\":\"host\",\"multiAggregations\":[{\"measure\":\"host\",\"operation\":\"distinctcount\"}],\"operation\":\"distinctcount\",\"queryKey\":\"a\",\"rollup\":\"5m\",\"searchBarState\":{\"eventIdSearch\":\"\",\"filters\":[{\"type\":\"selectedFacetValue\",\"value\":{\"facet\":\"event_type\",\"operator\":\"=\",\"values\":{\"change\":1}}}]},\"visualizeAs\":\"list\"}],\"formulas\":[],\"queryType\":\"query\"}",
+        "forWindow": "1h"
+      },
+      "condition": "C",
+      "data": [
+        {
+          "datasourceUid": "kfuse-events-ds",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "kfuse-events-ds"
+            },
+            "expr": "{\"operationName\":null,\"query\":\"\\n    {\\n      eventCounts(\\n        countUnique: \\\"@host\\\",\\n        durationSecs: 3600,\\n        filter: {and: [{eq: {name: \\\"@event_type\\\", value: \\\"change\\\"}}]},\\n        groupBys: [\\\"@source\\\", \\\"involvedObject\\\"],\\n        \\n        timestamp: \\\"2026-12-03T18:10:12.617Z\\\",\\n        topOrBottomK: { type: Bottom, k: 25 }\\n      ) {\\n        timestamp\\n        count\\n        keys\\n        values\\n      }\\n    }\\n  \",\"variables\":{}}",
+            "hide": false,
+            "interval": "20s",
+            "intervalMs": 20000,
+            "range": true,
+            "refId": "A"
+          },
+          "queryType": "",
+          "refId": "A",
+          "relativeTimeRange": {
+            "from": 3600,
+            "to": 0
+          }
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "A",
+            "hide": false,
+            "reducer": "max",
+            "refId": "B",
+            "settings": {
+              "mode": "dropNN"
+            },
+            "type": "reduce"
+          },
+          "queryType": "",
+          "refId": "B"
+        },
+        {
+          "datasourceUid": "-100",
+          "model": {
+            "conditions": [
+              {
+                "evaluator": {
+                  "params": [
+                    2
+                  ],
+                  "type": "lt"
+                },
+                "operator": {
+                  "type": "and"
+                },
+                "query": {
+                  "params": [
+                    "C"
+                  ]
+                },
+                "reducer": {
+                  "params": [],
+                  "type": "max"
+                },
+                "type": "query",
+                "unloadEvaluator": {
+                  "params": [
+                    3
+                  ],
+                  "type": "gt"
+                }
+              }
+            ],
+            "datasource": {
+              "name": "Expression",
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "B",
+            "hide": false,
+            "refId": "C",
+            "type": "threshold"
+          },
+          "queryType": "",
+          "refId": "C"
+        }
+      ],
+      "execErrState": "Error",
+      "folderUID": "folder-1",
+      "for": "0s",
+      "isPaused": false,
+      "labels": {
+        "team": "sre",
+        "oncall": "true"
+      },
+      "noDataState": "NoData",
+      "ruleGroup": "tf_main-uid",
+      "title": "High CPU",
+      "uid": "main-uid"
+    },
+    "warning": null
+  }
+}
