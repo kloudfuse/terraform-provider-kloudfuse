@@ -29,4 +29,4 @@ data "kloudfuse_rum_application" "web" {
 ### Read-Only
 
 - `id` (String) The application's id, which RUM queries filter on (`application.id`).
-- `type` (String) The application's type, e.g. `browser`, `android` or `ios`.
+- `type` (String) The application's type, as the Kloudfuse UI shows it: `web`, `flutter`, `ios`, `android` or `react-native`. Applications created on older releases may carry other values.
