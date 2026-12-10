@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 )
 
@@ -41,6 +42,9 @@ func (c *Client) GetEntityPolicyNames(ctx context.Context, entityType, entityNam
 // AssignPolicy maps a policy to an entity. Assigning an existing mapping
 // succeeds. A missing policy is a 404.
 func (c *Client) AssignPolicy(ctx context.Context, policyName, entityType, entityName string) error {
+	if err := checkMappingPathNames(policyName, entityName); err != nil {
+		return err
+	}
 	body := struct {
 		EntityType string `json:"entity_type"`
 		EntityName string `json:"entity_name"`
@@ -50,5 +54,24 @@ func (c *Client) AssignPolicy(ctx context.Context, policyName, entityType, entit
 
 // UnassignPolicy removes a policy mapping.
 func (c *Client) UnassignPolicy(ctx context.Context, policyName, entityType, entityName string) error {
+	if err := checkMappingPathNames(policyName, entityName); err != nil {
+		return err
+	}
 	return c.Delete(ctx, policyPath(policyName)+"/mappings/"+url.PathEscape(entityType)+"/"+url.PathEscape(entityName))
+}
+
+// checkMappingPathNames refuses "." and ".." as the policy or entity name of
+// a mapping request. Both go into the path, where url.PathEscape leaves them
+// as they are and a proxy or router can normalize them away, sending the
+// request to another route (DELETE /rbac/policies/../mappings/group/x).
+// Schema validation stops them in config; this also covers names read back
+// from the server, such as a policy assigned in the UI.
+func checkMappingPathNames(policyName, entityName string) error {
+	for _, n := range []string{policyName, entityName} {
+		if n == "." || n == ".." {
+			return fmt.Errorf("can't send %q as a path segment in a policy mapping request (policy %q, entity %q); "+
+				"change this assignment in the Kloudfuse UI instead", n, policyName, entityName)
+		}
+	}
+	return nil
 }
