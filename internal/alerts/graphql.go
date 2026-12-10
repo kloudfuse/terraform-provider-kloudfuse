@@ -117,6 +117,103 @@ func isSearchFilter(op string) bool { return op == FilterSearch || op == FilterN
 // isExistsFilter reports a presence filter, which takes no values.
 func isExistsFilter(op string) bool { return op == FilterExists || op == FilterNotExists }
 
+// joinRegexAlternatives turns each =~ filter with several values into one
+// with a single alternation, (a)|(b): the query services AND separate regex
+// chips (firebird writes one chip per value), so the values of one filter
+// would otherwise have to match all at once. Where the service anchors a
+// pattern as ^(?:...)$, each alternative still matches the whole value. The
+// legacy editor's import reads several positive regex values the same way.
+func joinRegexAlternatives(filters []Filter) []Filter {
+	out := make([]Filter, len(filters))
+	for i, f := range filters {
+		if f.Operator == FilterRegex && len(f.Values) > 1 {
+			parts := make([]string, len(f.Values))
+			for j, v := range f.Values {
+				parts[j] = "(" + v + ")"
+			}
+			f.Values = []string{strings.Join(parts, "|")}
+		}
+		out[i] = f
+	}
+	return out
+}
+
+// splitRegexAlternatives is joinRegexAlternatives' inverse: the
+// alternatives of a pattern that is (a)|(b)|..., each a whole plain group,
+// and nil for any other pattern. A group starting with (? is a
+// non-capturing or flag group, (?:a) or (?i:a), which the join never
+// writes: split, its parts would not be patterns on their own.
+func splitRegexAlternatives(v string) []string {
+	var parts []string
+	depth, start, inClass := 0, 0, false
+	for i := 0; i < len(v); i++ {
+		switch c := v[i]; {
+		case c == '\\':
+			i++
+		case inClass:
+			if c == ']' {
+				inClass = false
+			}
+		case c == '[':
+			inClass = true
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+			if depth < 0 {
+				return nil
+			}
+		case c == '|' && depth == 0:
+			parts = append(parts, v[start:i])
+			start = i + 1
+		}
+	}
+	if depth != 0 || inClass || len(parts) == 0 {
+		return nil
+	}
+	parts = append(parts, v[start:])
+	out := make([]string, len(parts))
+	for i, p := range parts {
+		if len(p) < 2 || p[0] != '(' || p[len(p)-1] != ')' || strings.HasPrefix(p, "(?") || !wholeGroup(p) {
+			return nil
+		}
+		out[i] = p[1 : len(p)-1]
+	}
+	return out
+}
+
+// wholeGroup reports whether p's first parenthesis closes at its end.
+func wholeGroup(p string) bool {
+	depth, inClass := 0, false
+	for i := 0; i < len(p); i++ {
+		switch c := p[i]; {
+		case c == '\\':
+			i++
+		case inClass:
+			if c == ']' {
+				inClass = false
+			}
+		case c == '[':
+			inClass = true
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+			if depth == 0 {
+				return i == len(p)-1
+			}
+		}
+	}
+	return false
+}
+
+// unsafeQueryName reports a field name the GraphQL streams can't write
+// into a query, which names it unescaped as the editors do: a quote, a
+// backslash or any control character would break the document.
+func unsafeQueryName(name string) bool {
+	return strings.ContainsAny(name, "\"\\") || strings.ContainsFunc(name, func(c rune) bool { return c < 0x20 })
+}
+
 // chips turns filter blocks into the chips the editor would hold.
 func chips(filters []Filter) []chip {
 	var out []chip

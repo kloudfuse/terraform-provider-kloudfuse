@@ -85,3 +85,45 @@ func TestValidate_LogsTrailingComment(t *testing.T) {
 		t.Errorf("threshold: %v", errs)
 	}
 }
+
+// Several =~ values become one alternation, which reads back as the values.
+func TestRegexAlternatives(t *testing.T) {
+	joined := joinRegexAlternatives([]Filter{{Attribute: "a", Operator: FilterRegex, Values: []string{"GET .*", "x|y", `\(z`}}})
+	if got := joined[0].Values; len(got) != 1 || got[0] != `(GET .*)|(x|y)|(\(z)` {
+		t.Fatalf("joined %q", got)
+	}
+	if got := splitRegexAlternatives(joined[0].Values[0]); strings.Join(got, ",") != `GET .*,x|y,\(z` {
+		t.Errorf("split %q", got)
+	}
+	for _, v := range []string{"GET .*", "(a)", "(a)(b)|(c)", "(a)|b", "(a|b)", "([)])|(c)x", "(a))|((b)", "(?:a)|(?:b)", "(?i:GET .*)|(POST)", "(a)|(?i)b"} {
+		if got := splitRegexAlternatives(v); got != nil {
+			t.Errorf("%q split into %q", v, got)
+		}
+	}
+	// A value holding a flag group is wrapped in a plain group, and splits back.
+	if got := splitRegexAlternatives(joinRegexAlternatives([]Filter{{Operator: FilterRegex, Values: []string{"(?i)get", "(?:post)"}}})[0].Values[0]); strings.Join(got, ",") != "(?i)get,(?:post)" {
+		t.Errorf("flag groups: %q", got)
+	}
+	if got := splitRegexAlternatives("([)])|(c)"); strings.Join(got, ",") != "[)],c" {
+		t.Errorf("class: %q", got)
+	}
+	// Negated values stay separate: excluding each is excluding them all.
+	if got := joinRegexAlternatives([]Filter{{Operator: FilterNotRegex, Values: []string{"a", "b"}}}); len(got[0].Values) != 2 {
+		t.Errorf("!~ joined: %q", got[0].Values)
+	}
+}
+
+// A traces measure or group-by refuses every control character, as RUM's does.
+func TestValidate_TracesNamesRefuseControlCharacters(t *testing.T) {
+	for _, name := range []string{"a\tb", "a\x01b", `a"b`, `a\b`, "a\nb"} {
+		s := thresholdSpec()
+		s.Stream = Traces{GroupBy: []string{name}}
+		var all []string
+		for _, e := range s.Validate() {
+			all = append(all, e.Error())
+		}
+		if !strings.Contains(strings.Join(all, "\n"), "can't be a measure or group-by") {
+			t.Errorf("%q: %q", name, all)
+		}
+	}
+}

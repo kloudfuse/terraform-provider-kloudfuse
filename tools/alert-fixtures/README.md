@@ -37,13 +37,17 @@ The current fixtures were generated from firebird
 annotation; parity_test.go takes it from the fixture, so that churn is
 harmless.
 
-Cases cover all three streams: metrics (PromQL), logs (FuseQL, with
+Cases cover five streams: metrics (PromQL), logs (FuseQL, with
 `stream: 'logs'`), whose datasource the stub resolves as a loki-type
 KfuseQLDatasource, and APM (`stream: 'apm'`), opened from the APM card's URL
 with a stubbed service list (`SERVICES`) and the cluster's
 `apm.useNativeHistogram` per case, and events (`stream: 'events'`), whose
 builder JSON the events query builder's own serializer (`eventsAdapter.buildQuery`)
-writes from the case's filter blocks.
+writes from the case's filter blocks, and traces (`stream: 'traces'`), whose
+query the traces builder's serializer (`tracesAdapter.buildQuery`) writes, or,
+for `errors_only`, the APM Errors chart's `aggregateTraceErrors` query that
+its "create alert" hands over. The stub resolves traces to
+KfuseTraceAlertsDatasource.
 
 A case is described in the provider's vocabulary (the `tf` object, which
 `parity_test.go` turns into a spec) and mapped to the form values a user

@@ -24,6 +24,7 @@ type fixtureTF struct {
 	Stream    string            `json:"stream"`
 	APM       *fixtureAPM       `json:"apm"`
 	Events    *fixtureEvents    `json:"events"`
+	Traces    *fixtureTraces    `json:"traces"`
 	Query     string            `json:"query"`
 	Detection map[string]any    `json:"detection"`
 	Condition fixtureCondition  `json:"condition"`
@@ -60,6 +61,24 @@ type fixtureEvents struct {
 	GroupBy     []string `json:"group_by"`
 	CountUnique string   `json:"count_unique"`
 	Limit       *struct {
+		Direction string `json:"direction"`
+		Count     int    `json:"count"`
+	} `json:"limit"`
+	RollUp string `json:"roll_up"`
+}
+
+type fixtureTraces struct {
+	SpanFilter string `json:"span_filter"`
+	Filters    []struct {
+		Attribute string   `json:"attribute"`
+		Operator  string   `json:"operator"`
+		Values    []string `json:"values"`
+	} `json:"filters"`
+	Aggregate  string   `json:"aggregate"`
+	Measure    string   `json:"measure"`
+	GroupBy    []string `json:"group_by"`
+	ErrorsOnly bool     `json:"errors_only"`
+	Limit      *struct {
 		Direction string `json:"direction"`
 		Count     int    `json:"count"`
 	} `json:"limit"`
@@ -124,6 +143,16 @@ func (f fixture) spec(t *testing.T) Spec {
 		}
 		s.Stream = ev
 	}
+	if tr := tf.Traces; tr != nil {
+		t := Traces{SpanFilter: tr.SpanFilter, Aggregate: tr.Aggregate, Measure: tr.Measure, GroupBy: tr.GroupBy, ErrorsOnly: tr.ErrorsOnly, RollUp: tr.RollUp}
+		for _, f := range tr.Filters {
+			t.Filters = append(t.Filters, Filter{Attribute: f.Attribute, Operator: f.Operator, Values: f.Values})
+		}
+		if tr.Limit != nil {
+			t.Limit = &EventsLimit{Direction: tr.Limit.Direction, Count: tr.Limit.Count}
+		}
+		s.Stream = t
+	}
 	if a := tf.APM; a != nil {
 		s.Stream = APM{Service: APMService{Name: a.Service.Name, Labels: a.Service.Labels, Hash: a.Service.Hash},
 			KPI: a.KPI, Filters: a.Filters, NativeHistogram: a.NativeHistogram}
@@ -175,6 +204,9 @@ func (f fixture) NativeHistogram() bool { return f.TF.APM != nil && f.TF.APM.Nat
 func (f fixture) datasource() Datasource {
 	if f.TF.Stream == "logs" {
 		return Datasource{UID: "kfuseql-ds", Type: "loki", MinStepSecs: f.MinStepSecs}
+	}
+	if f.TF.Stream == "traces" {
+		return Datasource{UID: "kfuse-trace-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs}
 	}
 	if f.TF.Stream == "events" {
 		return Datasource{UID: "kfuse-events-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs}

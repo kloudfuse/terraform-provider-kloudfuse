@@ -1,8 +1,16 @@
 # Terraform Provider for Kloudfuse
 
-Manages configuration inside a running Kloudfuse install (access, dashboards, and more over time) through Kloudfuse APIs. Installing and upgrading Kloudfuse itself stays with Helm.
+Manages configuration inside a running Kloudfuse install through Kloudfuse APIs. Installing and upgrading Kloudfuse itself stays with Helm.
 
-Status: early development. The first release targets access (teams, users, service accounts, policies) and dashboards and folders.
+Status: early development. What it manages so far:
+
+- **Access:** `kloudfuse_policy`, `kloudfuse_team`, `kloudfuse_user`, `kloudfuse_service_account`, `kloudfuse_service_account_token`, `kloudfuse_query_priority`, `kloudfuse_query_class_defaults`.
+- **Dashboards:** `kloudfuse_folder`, `kloudfuse_folder_permission`, `kloudfuse_dashboard`.
+- **Notifications:** `kloudfuse_contact_point` (with its route in the notification policy tree), `kloudfuse_mute_timing`, `kloudfuse_message_template`.
+- **Alerts:** `kloudfuse_alert`, written exactly as the Kloudfuse alert editor writes it, for the metrics, logs, APM, events and traces streams.
+- **Data sources:** `kloudfuse_folder`, `kloudfuse_contact_point`, `kloudfuse_apm_service`, `kloudfuse_capabilities`.
+
+Objects the provider manages carry a "Managed by Terraform" lock that blocks edits from the UI and other API clients.
 
 ## Using the provider
 
@@ -39,7 +47,7 @@ data "kloudfuse_folder" "sre" {
 
 Both variables default to null, and a null argument falls back to the environment. So this example works as is with only `KLOUDFUSE_URL` and `KLOUDFUSE_TOKEN` exported, or you can set the variables (for example in a `.tfvars` file).
 
-The provider sends the token as `Authorization: Bearer <token>` to the install's URL. Requests for dashboards and folders go to `/grafana/api/...`, which user-mgmt-service proxies.
+The provider sends the token as `Authorization: Bearer <token>` to the install's URL. Requests for dashboards, folders, notifications and alerts go to `/grafana/api/...`, which user-mgmt-service proxies.
 
 ## Requirements
 

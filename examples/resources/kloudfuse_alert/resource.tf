@@ -167,3 +167,40 @@ resource "kloudfuse_alert" "backoffs" {
   evaluate_every = "5m"
   contact_points = [kloudfuse_contact_point.oncall.name]
 }
+
+# A traces alert: p99 duration of the checkout service's entry spans, per
+# endpoint, ignoring health checks. (To pin one deployment when several
+# services share a name, filter on attribute = "service_hash".)
+resource "kloudfuse_alert" "checkout_p99" {
+  title  = "Slow checkout endpoints"
+  folder = kloudfuse_folder.sre.uid
+
+  traces {
+    span_filter = "service_entry_span"
+    filter {
+      attribute = "service_name"
+      operator  = "="
+      values    = ["checkout"]
+    }
+    filter {
+      attribute = "span_name"
+      operator  = "!~"
+      values    = [".*health.*"]
+    }
+    aggregate = "p99"
+    measure   = "duration_ns"
+    group_by  = ["span_name"]
+  }
+
+  # The p99 is per step-sized bucket (20s for a 10m window); min fires
+  # only when every bucket in the window is over 2 seconds (nanoseconds).
+  condition {
+    reducer   = "min"
+    operator  = "gt"
+    threshold = 2000000000
+  }
+
+  window         = "10m"
+  evaluate_every = "5m"
+  contact_points = [kloudfuse_contact_point.oncall.name]
+}

@@ -352,6 +352,8 @@ func (f *fakeUMS) serveDatasourceByName(w http.ResponseWriter, r *http.Request, 
 			"uid": "kfuse-ds", "name": "KfuseDatasource", "type": "prometheus",
 			"jsonData": map[string]any{"timeInterval": f.notif().alerts().dsTimeInterval},
 		})
+	case "KfuseTraceAlertsDatasource":
+		writeJSON(w, http.StatusOK, map[string]any{"uid": "kfuse-trace-ds", "name": "KfuseTraceAlertsDatasource", "type": "prometheus", "jsonData": map[string]any{}})
 	case "KfuseEventsAlertsDatasource":
 		writeJSON(w, http.StatusOK, map[string]any{"uid": "kfuse-events-ds", "name": "KfuseEventsAlertsDatasource", "type": "prometheus", "jsonData": map[string]any{}})
 	case "KfuseQLDatasource":
