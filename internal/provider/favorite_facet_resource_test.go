@@ -304,11 +304,60 @@ func TestFavoriteFacet_DeletedOutsideTerraform(t *testing.T) {
 				PreConfig: func() {
 					ums.withFavoriteFacets(func(s *fakeFavoriteFacets) { s.facets = map[string]*client.FavoriteFacet{} })
 				},
+				// The marker is still set: hidden from the token, or not
+				// actually gone. Kept in the state, not recreated.
+				Config:      cfg,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)didn't return favorite facet "Pod::Kubernetes".*marker is still.*rbac/managed-objects/favorite_facet/Pod::Kubernetes`),
+			},
+			{
+				PreConfig:          func() { ums.detachMarker(client.ManagedTypeFavoriteFacet, favoriteFacetKey) },
 				Config:             cfg,
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
 			},
 			{Config: cfg, Check: checkFavoriteFacet(ums, favoriteFacetKey, func(*client.FavoriteFacet) error { return nil })},
+		},
+	})
+}
+
+// getFavoriteFacets leaves out facets in folders the token can't see: one
+// that is still marked stays in the state (the refresh fails) instead of
+// being added again over the live facet.
+func TestFavoriteFacet_HiddenFolderKeepsState(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := favoriteFacetConfig(ums.URL(), favoriteFacetBody+"  folder = \"f1\"\n")
+	hide := func(hidden bool) func() {
+		return func() {
+			ums.withFavoriteFacets(func(s *fakeFavoriteFacets) { s.hiddenFolders = map[string]bool{"f1": hidden} })
+		}
+	}
+	var writes int
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: func(*terraform.State) error {
+				ums.withFavoriteFacets(func(s *fakeFavoriteFacets) { writes = s.writes })
+				return nil
+			}},
+			{
+				PreConfig:   hide(true),
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)didn't return favorite facet.*can't see\s+its folder`),
+			},
+			{
+				PreConfig: hide(false),
+				Config:    cfg,
+				PlanOnly:  true,
+				Check: func(*terraform.State) error {
+					var now int
+					ums.withFavoriteFacets(func(s *fakeFavoriteFacets) { now = s.writes })
+					if now != writes {
+						return fmt.Errorf("writes = %d, want %d (nothing added over the hidden facet)", now, writes)
+					}
+					return nil
+				},
+			},
 		},
 	})
 }
