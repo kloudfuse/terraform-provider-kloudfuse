@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,6 +37,11 @@ const (
 	// defaultMaxRetryAfter is the longest Retry-After the client waits for.
 	// A server asking for longer gets its error returned instead.
 	defaultMaxRetryAfter = 60 * time.Second
+
+	// omitHeader as a header's value in a request's extra headers removes
+	// that header from the request (used to send a write without
+	// HeaderManagedBy).
+	omitHeader = "\x00omit"
 )
 
 // Config configures a Client.
@@ -71,6 +77,14 @@ type Client struct {
 	maxRetryAfter time.Duration
 	http          *http.Client
 	caps          capsCache
+
+	tmplMu   sync.Mutex
+	tmplPath string // discovered notification templates API path
+
+	// policyMu serializes UpdatePolicyTree: the tree has no version, so two
+	// of this provider's own read-modify-writes (Terraform creates contact
+	// points in parallel) would otherwise lose one another's change.
+	policyMu sync.Mutex
 }
 
 // New validates cfg and returns a Client.
@@ -159,6 +173,9 @@ type APIError struct {
 	Path       string
 	StatusCode int
 	Body       string
+	// RawBody is the response body as received (truncated), for callers that
+	// need a field Body's message extraction drops.
+	RawBody string
 }
 
 func (e *APIError) Error() string {
@@ -174,6 +191,20 @@ func IsNotFound(err error) bool { return hasStatus(err, http.StatusNotFound) }
 
 // IsConflict reports whether err is a 409 from the API.
 func IsConflict(err error) bool { return hasStatus(err, http.StatusConflict) }
+
+// IsManagedConflict reports whether err is user-mgmt-service's "Managed by
+// Terraform" refusal (409 with error managed_by_terraform), as opposed to any
+// other conflict.
+func IsManagedConflict(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		return false
+	}
+	var body struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal([]byte(apiErr.RawBody), &body) == nil && body.Error == "managed_by_terraform"
+}
 
 func hasStatus(err error, code int) bool {
 	var apiErr *APIError
@@ -205,20 +236,31 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 // Retries happen on network errors and on 429/502/503/504. Non-idempotent
 // methods (POST) are retried only on 429, where the server has not acted.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body, out any) error {
-	return c.do(ctx, method, path, query, body, out, c.maxRetries, isIdempotent(method))
+	return c.do(ctx, method, path, query, nil, body, out, c.maxRetries, isIdempotent(method))
+}
+
+// DoWithHeaders is Do with extra request headers (e.g. Grafana's
+// X-Disable-Provenance).
+func (c *Client) DoWithHeaders(ctx context.Context, method, path string, headers map[string]string, body, out any) error {
+	return c.do(ctx, method, path, nil, headers, body, out, c.maxRetries, isIdempotent(method))
 }
 
 // DoReadPost is Do for a POST that only reads (a GraphQL query): it is
 // retried like a GET.
 func (c *Client) DoReadPost(ctx context.Context, path string, body, out any) error {
-	return c.do(ctx, http.MethodPost, path, nil, body, out, c.maxRetries, true)
+	return c.do(ctx, http.MethodPost, path, nil, nil, body, out, c.maxRetries, true)
+}
+
+// DoOnceWithHeaders is DoOnce with extra request headers.
+func (c *Client) DoOnceWithHeaders(ctx context.Context, method, path string, headers map[string]string, body, out any) error {
+	return c.do(ctx, method, path, nil, headers, body, out, 0, isIdempotent(method))
 }
 
 // DoOnce is Do without automatic retries. Use it for writes whose target is
 // resolved by the server at request time, where a retry after a lost
 // response could act on something else.
 func (c *Client) DoOnce(ctx context.Context, method, path string, query url.Values, body, out any) error {
-	return c.do(ctx, method, path, query, body, out, 0, isIdempotent(method))
+	return c.do(ctx, method, path, query, nil, body, out, 0, isIdempotent(method))
 }
 
 // isIdempotent: POST and PATCH may have acted on the server before failing,
@@ -227,7 +269,7 @@ func isIdempotent(method string) bool {
 	return method != http.MethodPost && method != http.MethodPatch
 }
 
-func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out any, maxRetries int, idempotent bool) error {
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, headers map[string]string, body, out any, maxRetries int, idempotent bool) error {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -242,7 +284,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 
 	for attempt := 0; ; attempt++ {
-		resp, err := c.send(ctx, method, target, payload)
+		resp, err := c.send(ctx, method, target, headers, payload)
 		if err != nil {
 			var redirErr *RedirectError
 			if errors.As(err, &redirErr) {
@@ -294,7 +336,7 @@ func (c *Client) resolve(path string, query url.Values) (string, error) {
 	return u.String(), nil
 }
 
-func (c *Client) send(ctx context.Context, method, target string, payload []byte) (*http.Response, error) {
+func (c *Client) send(ctx context.Context, method, target string, headers map[string]string, payload []byte) (*http.Response, error) {
 	var reader io.Reader
 	if payload != nil {
 		reader = bytes.NewReader(payload)
@@ -315,6 +357,13 @@ func (c *Client) send(ctx context.Context, method, target string, payload []byte
 	}
 	if method != http.MethodGet && method != http.MethodHead {
 		req.Header.Set(HeaderManagedBy, managedByValue)
+	}
+	for k, v := range headers {
+		if v == omitHeader {
+			req.Header.Del(k)
+			continue
+		}
+		req.Header.Set(k, v)
 	}
 	return c.http.Do(req)
 }
@@ -417,7 +466,7 @@ func readError(resp *http.Response, method, path string) *APIError {
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	_, _ = io.Copy(io.Discard, resp.Body)
-	return &APIError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: errorMessage(data)}
+	return &APIError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: errorMessage(data), RawBody: string(data)}
 }
 
 // errorMessage extracts {"message": "..."} or {"error": "..."} when present,

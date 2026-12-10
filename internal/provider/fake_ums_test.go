@@ -81,6 +81,22 @@ type fakeUMS struct {
 	rewriteDashboardOnSave func(model map[string]any)
 	detached               []string // managed-objects detach calls, "type/name"
 
+	// notifications: contact points, policy tree, rules, mute timings,
+	// templates (fake_notifications_test.go).
+	notifications *fakeNotifications
+
+	// failMarkerGet makes GETs of this "type/name" marker answer 500.
+	failMarkerGet string
+	// markAfterGets sets a "type/name" marker once it has been read that many
+	// times (a lock appearing between two reads).
+	markAfterGets map[string]int
+	markerGets    map[string]int
+	// lockOnHeaderlessPut: the first header-less PUT of this alert rule uid
+	// locks the rule just before it is checked (a lock racing the write).
+	lockOnHeaderlessPut string
+	// conflictOnRulePut: PUTs of this alert rule uid answer a plain 409.
+	conflictOnRulePut string
+
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
 	// failMarks makes the next n lock PUTs return 500.
@@ -217,6 +233,14 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(seg) == 4 && seg[0] == "rbac" && seg[1] == "managed-objects" {
 		f.serveMarker(w, r, seg[2], seg[3])
+		return
+	}
+	if len(seg) >= 4 && seg[0] == "grafana" && seg[1] == "api" && seg[2] == "v1" && seg[3] == "provisioning" && len(seg) >= 5 {
+		f.serveProvisioning(w, r, seg[4:])
+		return
+	}
+	if len(seg) >= 3 && seg[0] == "grafana" && seg[1] == "apis" && seg[2] == "notifications.alerting.grafana.app" {
+		f.serveTemplateAPI(w, r, seg[2:])
 		return
 	}
 	// Grafana's GET /api/serviceaccounts/{id}, through UMS's /grafana proxy:
@@ -1332,6 +1356,10 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_folder", "resource"},
 	{"kloudfuse_folder_permission", "resource"},
 	{"kloudfuse_dashboard", "resource"},
+	{"kloudfuse_contact_point", "resource"},
+	{"kloudfuse_contact_point", "data_source"},
+	{"kloudfuse_mute_timing", "resource"},
+	{"kloudfuse_message_template", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1688,6 +1716,20 @@ func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name 
 		f.markers[key] = true
 		_, _ = w.Write([]byte(`{"entity_type":"` + typ + `","entity_name":"` + name + `","managed_by":"terraform"}`))
 	case http.MethodGet:
+		if key == f.failMarkerGet {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		if f.markerGets == nil {
+			f.markerGets = map[string]int{}
+		}
+		f.markerGets[key]++
+		if n, ok := f.markAfterGets[key]; ok && f.markerGets[key] >= n {
+			if f.markers == nil {
+				f.markers = map[string]bool{}
+			}
+			f.markers[key] = true
+		}
 		if !f.markers[key] {
 			http.Error(w, "not managed", http.StatusNotFound)
 			return

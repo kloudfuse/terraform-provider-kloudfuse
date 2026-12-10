@@ -235,7 +235,7 @@ data "kloudfuse_capabilities" "this" {}
 			Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr("data.kloudfuse_capabilities.this", "kfuse_version", "4.4.0"),
 				resource.TestCheckResourceAttr("data.kloudfuse_capabilities.this", "api_version", "1"),
-				resource.TestCheckResourceAttr("data.kloudfuse_capabilities.this", "resources.#", "11"),
+				resource.TestCheckResourceAttr("data.kloudfuse_capabilities.this", "resources.#", fmt.Sprint(len(allResourceTypes))),
 				resource.TestCheckTypeSetElemNestedAttrs("data.kloudfuse_capabilities.this", "resources.*", map[string]string{
 					"type": "kloudfuse_user", "kind": "resource", "available": "false", "reason": "users disabled",
 				}),

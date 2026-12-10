@@ -180,6 +180,9 @@ func (p *KloudfuseProvider) Resources(ctx context.Context) []func() resource.Res
 		NewFolderResource,
 		NewDashboardResource,
 		NewFolderPermissionResource,
+		NewContactPointResource,
+		NewMuteTimingResource,
+		NewMessageTemplateResource,
 	}
 }
 
@@ -187,6 +190,7 @@ func (p *KloudfuseProvider) DataSources(ctx context.Context) []func() datasource
 	return []func() datasource.DataSource{
 		NewFolderDataSource,
 		NewCapabilitiesDataSource,
+		NewContactPointDataSource,
 	}
 }
 
