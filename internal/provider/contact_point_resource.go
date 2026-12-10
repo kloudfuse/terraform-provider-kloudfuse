@@ -254,7 +254,7 @@ func (r *ContactPointResource) ModifyPlan(ctx context.Context, req resource.Modi
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_contact_point", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_contact_point", req, resp)
 	// id follows name.
 	var name types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &name)...)
