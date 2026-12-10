@@ -158,7 +158,9 @@ func (r *SLOResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 			"time_window": schema.Int64Attribute{
 				MarkdownDescription: "The window, in days: `7` (the default) or `30`, or `1` where short windows are " +
 					"enabled (Kloudfuse would store `1` as `7` elsewhere, so the provider refuses it there). Changing it " +
-					"replaces the SLO.",
+					"replaces the SLO, deleting the old one first; Kloudfuse doesn't report whether short windows are " +
+					"enabled, so a change to `1` on an install without them deletes the SLO and then fails the create " +
+					"(the plan warns).",
 				Optional:      true,
 				Computed:      true,
 				Default:       int64default.StaticInt64(7),
@@ -344,6 +346,16 @@ func (r *SLOResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 	// folder couldn't be read) is read back after the edit.
 	if !plan.Folder.Equal(state.Folder) || (state.AlertFolderUID.IsNull() && !req.Plan.Raw.Equal(req.State.Raw)) {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("alert_folder_uid"), types.StringUnknown())...)
+	}
+	// Whether short windows are enabled is trace-query-service config that
+	// no API reports, so a move to 1 can't be checked here, and the
+	// replacement deletes the old SLO before the create can be refused.
+	if plan.TimeWindow.ValueInt64() == 1 && !state.TimeWindow.IsNull() && state.TimeWindow.ValueInt64() != 1 {
+		resp.Diagnostics.AddAttributeWarning(path.Root("time_window"), "Short SLO window not checked",
+			fmt.Sprintf("Changing time_window from %d to 1 replaces the SLO: the existing SLO and its alert rules are "+
+				"deleted first, and only then does Kloudfuse accept or refuse the 1-day window. If short windows aren't "+
+				"enabled on this install, the create fails and the SLO stays deleted until time_window is set back. "+
+				"Kloudfuse doesn't report that setting, so the provider can't check it at plan time.", state.TimeWindow.ValueInt64()))
 	}
 }
 
