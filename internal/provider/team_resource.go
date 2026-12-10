@@ -89,7 +89,8 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"`members` and `policies` are each managed only when set. Leave one out and Terraform reads it but never " +
 			"changes it, which suits teams whose members come from SSO group sync. On Kloudfuse versions that lock " +
 			"Terraform-managed objects against UI edits, the lock covers the whole team: once it's in place, the UI " +
-			"can't change the team's members or policy assignments either, even when they're left out here.",
+			"can't change the team's members, policy assignments or query priority either, even when Terraform doesn't " +
+			"manage them.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Same as `name`.",
@@ -98,7 +99,15 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Unique team name: letters, digits, spaces and `_ - ( ) . \\ : @ & # ,`, at most 128 characters. " +
-					"Renaming updates the team in place and moves its policy assignments to the new name.",
+					"Renaming updates the team in place and moves its policy assignments to the new name. It fails while the team " +
+					"has query priority rows, except those of a `kloudfuse_query_priority` whose `entity_name` already references " +
+					"this attribute: Terraform destroys it (removing the rows) before the rename and creates it again after. That " +
+					"ordering doesn't hold if the `kloudfuse_query_priority` has `create_before_destroy` or a literal `entity_name`; " +
+					"then destroy it (or point `entity_name` at this attribute and drop `create_before_destroy`) in one apply and " +
+					"rename in the next. Rows not managed by Terraform may not be removable in the UI, since the team's lock covers " +
+					"its query priority: import them with " +
+					"`terraform import kloudfuse_query_priority.<name> team/<current team name>`, then destroy that resource or " +
+					"point its `entity_name` at this attribute, apply, and rename.",
 				Required: true,
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 128),
@@ -363,6 +372,31 @@ func (r *TeamResource) rename(ctx context.Context, oldName, newName, email strin
 		return false
 	} else if !client.IsNotFound(err) {
 		diags.AddError("Failed to check the new team name", err.Error())
+		return false
+	}
+
+	// UMS keys query-priority rows by team name and doesn't move them on
+	// rename. Unlike policy mappings they can't be moved safely: writing
+	// rows needs the team to exist under that name, so they could only be
+	// copied after the rename and the old-name rows would then be
+	// undeletable (the PUT to a name no team has is a 404), left for a later
+	// team of that name to inherit; deleting them first instead would run
+	// the team without them (unblocking a blocked row) until the copy. So
+	// refuse. A kloudfuse_query_priority that references this team's name is
+	// replaced in the same apply, and Terraform destroys it (removing its
+	// rows) before renaming the team, so this only stops rows set elsewhere.
+	if rows, err := r.client.GetQueryPriority(ctx, client.EntityTypeTeam, oldName); err != nil {
+		diags.AddError("Failed to read team query priority before rename", err.Error())
+		return false
+	} else if n := countSlots(rows); n > 0 {
+		diags.AddAttributeError(path.Root("name"), "Team has query priority rows",
+			fmt.Sprintf("Can't rename %q to %q: the team has %d query priority row(s), which Kloudfuse would leave under "+
+				"the old name, where they can no longer be removed and a later team named %q would inherit them. Remove "+
+				"them in one apply and rename in the next. If no kloudfuse_query_priority manages them, import them with "+
+				"`terraform import kloudfuse_query_priority.<name> team/%s` (where Kloudfuse locks Terraform-managed teams, "+
+				"the UI can't edit them), then destroy that resource or set its entity_name to "+
+				"kloudfuse_team.<name>.name without create_before_destroy: Terraform then removes the rows before "+
+				"renaming and sets them again after.", oldName, newName, n, oldName, oldName))
 		return false
 	}
 
@@ -642,6 +676,16 @@ func (r *TeamResource) readInto(ctx context.Context, name string, m *TeamResourc
 	m.Email = types.StringValue(t.Email)
 	m.Members = stringSet(emails, diags)
 	m.Policies = stringSet(policies, diags)
+}
+
+// countSlots counts the rows in a query-priority response (UMS lists every
+// class, empty or not).
+func countSlots(s client.QuerySlots) int {
+	n := 0
+	for _, streams := range s {
+		n += len(streams)
+	}
+	return n
 }
 
 func nullIfUnknown(s types.Set) types.Set {

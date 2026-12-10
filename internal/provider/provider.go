@@ -162,6 +162,8 @@ func (p *KloudfuseProvider) Resources(ctx context.Context) []func() resource.Res
 		NewTeamResource,
 		NewServiceAccountResource,
 		NewServiceAccountTokenResource,
+		NewQueryPriorityResource,
+		NewQueryClassDefaultsResource,
 	}
 }
 

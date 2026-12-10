@@ -34,6 +34,19 @@ type fakeUMS struct {
 	mappings map[mappingKey]bool
 	sas      []*fakeSA
 	nextID   int64
+	// qp holds per-entity query priority rows: entityType|name -> class -> stream.
+	qp            map[string]client.QuerySlots
+	classDefaults client.QuerySlots
+	// failGetAfterPut makes the first query-priority or class-defaults GET
+	// after a successful PUT return 500 (a failed read-back).
+	failGetAfterPut bool
+	armedGetFailure bool
+	// losePutResponse makes the next query-priority or class-defaults PUT
+	// take effect but answer 503 (a lost response).
+	losePutResponse bool
+	// dropWritePuts makes the next n query-priority PUTs that delete nothing
+	// fail with 503 before taking effect (a transient error).
+	dropWritePuts int
 
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
@@ -98,6 +111,14 @@ func newFakeUMS(t *testing.T) *fakeUMS {
 		teams:    map[string]*fakeTeam{},
 		users:    map[string]string{},
 		mappings: map[mappingKey]bool{},
+		qp:       map[string]client.QuerySlots{},
+		// The shipped defaults (UMS migration 000011), with no updated_by
+		// since a migration, not an API caller, wrote them.
+		classDefaults: client.QuerySlots{
+			client.QueryClassInteractive: {"*": qslot("medium", 180000)},
+			client.QueryClassMachine:     {"*": qslot("low", 90000)},
+			client.QueryClassScheduled:   {"*": qslot("high", 50000)},
+		},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
@@ -152,9 +173,29 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	case "policies":
 		f.servePolicies(w, r, seg[2:])
 	case "groups":
+		if len(seg) == 4 && seg[3] == "query-priority" {
+			f.serveQueryPriority(w, r, client.EntityTypeTeam, seg[2])
+			return
+		}
 		f.serveTeams(w, r, seg[2:])
 	case "service-accounts":
+		if len(seg) == 4 && seg[3] == "query-priority" {
+			f.serveQueryPriority(w, r, client.EntityTypeServiceAccount, seg[2])
+			return
+		}
 		f.serveServiceAccounts(w, r, seg[2:])
+	case "users":
+		if len(seg) == 4 && seg[3] == "query-priority" {
+			f.serveQueryPriority(w, r, client.EntityTypeUser, seg[2])
+			return
+		}
+		f.unexpected(w, r)
+	case "admin":
+		if len(seg) == 3 && seg[2] == "class-defaults" {
+			f.serveClassDefaults(w, r)
+			return
+		}
+		f.unexpected(w, r)
 	default:
 		f.unexpected(w, r)
 	}
@@ -838,4 +879,213 @@ func (f *fakeUMS) tokenID(saName, tokenName string) int64 {
 		}
 	}
 	return 0
+}
+
+func hasDelete(u client.QuerySlotsUpdate) bool {
+	for _, streams := range u {
+		for _, slot := range streams {
+			if slot == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func qslot(priority string, timeout int64) client.QuerySlot {
+	return client.QuerySlot{Priority: &priority, TimeoutMs: &timeout}
+}
+
+var fakeStreams = map[string]bool{"agent": true, "apm": true, "events": true, "logs": true, "metrics": true, "rum": true, "*": true}
+
+// serveQueryPriority mimics the per-entity endpoints: GET returns the rows,
+// PUT merges (object = upsert present fields, null = delete row), slot by
+// slot without a transaction, rejecting interactive for service accounts.
+func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, entityType, name string) {
+	key := entityType + "|" + name
+	switch r.Method {
+	case http.MethodGet:
+		if f.armedGetFailure {
+			f.armedGetFailure, f.failGetAfterPut = false, false
+			http.Error(w, "Failed to read query priority", http.StatusInternalServerError)
+			return
+		}
+		out := struct {
+			EntityType string            `json:"entity_type"`
+			EntityName string            `json:"entity_name"`
+			Slots      client.QuerySlots `json:"slots"`
+		}{entityType, name, f.qp[key]}
+		if out.Slots == nil {
+			out.Slots = client.QuerySlots{}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case http.MethodPut:
+		exists := false
+		switch entityType {
+		case client.EntityTypeTeam:
+			_, exists = f.teams[name]
+		case client.EntityTypeServiceAccount:
+			exists = f.resolveSA(name) != nil // substring check, like UMS
+		case client.EntityTypeUser:
+			_, exists = f.users[strings.ToLower(name)]
+		}
+		if !exists {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		var req client.QuerySlotsUpdate
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request payload", http.StatusBadRequest)
+			return
+		}
+		if f.dropWritePuts > 0 && !hasDelete(req) {
+			f.dropWritePuts--
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if f.qp[key] == nil {
+			f.qp[key] = client.QuerySlots{}
+		}
+		rows := f.qp[key]
+		for class, streams := range req {
+			if class != client.QueryClassInteractive && class != client.QueryClassMachine {
+				http.Error(w, "invalid query class", http.StatusBadRequest)
+				return
+			}
+			if entityType == client.EntityTypeServiceAccount && class == client.QueryClassInteractive {
+				http.Error(w, "service accounts cannot have interactive rows", http.StatusBadRequest)
+				return
+			}
+			for stream, slot := range streams {
+				if !fakeStreams[stream] {
+					http.Error(w, "invalid query stream", http.StatusBadRequest)
+					return
+				}
+				if slot == nil {
+					delete(rows[class], stream)
+					continue
+				}
+				if rows[class] == nil {
+					rows[class] = map[string]client.QuerySlot{}
+				}
+				cur := rows[class][stream]
+				if slot.Priority != nil {
+					cur.Priority = slot.Priority
+				}
+				if slot.TimeoutMs != nil {
+					cur.TimeoutMs = slot.TimeoutMs
+				}
+				rows[class][stream] = cur
+			}
+		}
+		for class, streams := range rows {
+			if len(streams) == 0 {
+				delete(rows, class)
+			}
+		}
+		f.armedGetFailure = f.failGetAfterPut
+		if f.losePutResponse {
+			f.losePutResponse = false
+			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"message":"ok"}`))
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+// serveClassDefaults mimics /admin/class-defaults: both fields required,
+// "*" rows can't be deleted.
+func (f *fakeUMS) serveClassDefaults(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if f.armedGetFailure {
+			f.armedGetFailure, f.failGetAfterPut = false, false
+			http.Error(w, "Failed to read class defaults", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(f.classDefaults)
+	case http.MethodPut:
+		var req client.QuerySlotsUpdate
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request payload", http.StatusBadRequest)
+			return
+		}
+		for class, streams := range req {
+			for stream, slot := range streams {
+				if slot == nil {
+					if stream == "*" {
+						http.Error(w, "the wildcard row cannot be deleted", http.StatusBadRequest)
+						return
+					}
+					delete(f.classDefaults[class], stream)
+					continue
+				}
+				if slot.Priority == nil || slot.TimeoutMs == nil {
+					http.Error(w, "priority and timeout_ms are required", http.StatusBadRequest)
+					return
+				}
+				if f.classDefaults[class] == nil {
+					f.classDefaults[class] = map[string]client.QuerySlot{}
+				}
+				written := *slot
+				written.UpdatedBy = "sa-1-terraform" // UMS records the caller of every API write
+				f.classDefaults[class][stream] = written
+			}
+		}
+		f.armedGetFailure = f.failGetAfterPut
+		if f.losePutResponse {
+			f.losePutResponse = false
+			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"message":"ok"}`))
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+// qpRows returns an entity's rows as "class/stream=priority,timeout" strings.
+func (f *fakeUMS) qpRows(entityType, name string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return describeSlots(f.qp[entityType+"|"+name])
+}
+
+func (f *fakeUMS) defaultRows() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return describeSlots(f.classDefaults)
+}
+
+func describeSlots(s client.QuerySlots) []string {
+	var out []string
+	for class, streams := range s {
+		for stream, slot := range streams {
+			p, t := "-", "-"
+			if slot.Priority != nil {
+				p = *slot.Priority
+			}
+			if slot.TimeoutMs != nil {
+				t = fmt.Sprint(*slot.TimeoutMs)
+			}
+			out = append(out, fmt.Sprintf("%s/%s=%s,%s", class, stream, p, t))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (f *fakeUMS) setQPRow(entityType, name, class, stream string, slot client.QuerySlot) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := entityType + "|" + name
+	if f.qp[key] == nil {
+		f.qp[key] = client.QuerySlots{}
+	}
+	if f.qp[key][class] == nil {
+		f.qp[key][class] = map[string]client.QuerySlot{}
+	}
+	f.qp[key][class][stream] = slot
 }

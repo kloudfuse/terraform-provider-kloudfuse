@@ -8,4 +8,6 @@ FEATURES:
 * **New resource:** `kloudfuse_team`, with optional `members` and `policies`. Renames move the team's policy assignments to the new name, and deletes remove them, working around user-mgmt-service leaving them under the old name.
 * **New resource:** `kloudfuse_service_account`, with optional `policies`. Every by-name call is checked to resolve to exactly that account, because user-mgmt-service matches names by substring (kloudfuse/bugzilla#1831).
 * **New resource:** `kloudfuse_service_account_token`. The key is kept in state (sensitive); any change creates a new token.
+* **New resource:** `kloudfuse_query_priority`: priority and timeout rows on a user, team or service account.
+* **New resource:** `kloudfuse_query_class_defaults`: the cluster-wide defaults.
 * Writes send `X-Kloudfuse-Managed-By: terraform` so user-mgmt-service can mark objects as Terraform-managed.
