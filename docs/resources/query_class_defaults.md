@@ -3,12 +3,12 @@
 page_title: "kloudfuse_query_class_defaults Resource - kloudfuse"
 subcategory: ""
 description: |-
-  The cluster-wide query priority and timeout defaults: the floor of the resolution chain, used when no user, team or service account row applies. There is one per install, so declare this resource once. It owns all rows: rows not listed are removed, except the * row of each class, which can't be removed and so must be listed for interactive, machine and scheduled. Destroying the resource stops managing the defaults and leaves the current values in place. Creating it fails if the defaults were changed from the values Kloudfuse ships with (unless they already match the configuration); import them instead.
+  The cluster-wide query priority and timeout defaults: the floor of the resolution chain, used when no user, team or service account row applies. There is one per install, so declare this resource once. It owns all rows: rows not listed are removed, except the * row of each class, which can't be removed and so must be listed for interactive, machine and scheduled. Destroying the resource stops managing the defaults and leaves the current values in place. Creating it fails if the defaults were changed since install, in the UI or by another configuration (unless they already match the configuration); import them instead. Kloudfuse upgrades that retune the shipped defaults don't count as a change.
 ---
 
 # kloudfuse_query_class_defaults (Resource)
 
-The cluster-wide query priority and timeout defaults: the floor of the resolution chain, used when no user, team or service account row applies. There is one per install, so declare this resource once. It owns all rows: rows not listed are removed, except the `*` row of each class, which can't be removed and so must be listed for `interactive`, `machine` and `scheduled`. Destroying the resource stops managing the defaults and leaves the current values in place. Creating it fails if the defaults were changed from the values Kloudfuse ships with (unless they already match the configuration); import them instead.
+The cluster-wide query priority and timeout defaults: the floor of the resolution chain, used when no user, team or service account row applies. There is one per install, so declare this resource once. It owns all rows: rows not listed are removed, except the `*` row of each class, which can't be removed and so must be listed for `interactive`, `machine` and `scheduled`. Destroying the resource stops managing the defaults and leaves the current values in place. Creating it fails if the defaults were changed since install, in the UI or by another configuration (unless they already match the configuration); import them instead. Kloudfuse upgrades that retune the shipped defaults don't count as a change.
 
 ## Example Usage
 
