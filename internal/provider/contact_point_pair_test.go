@@ -60,11 +60,48 @@ func TestPairIntegrations(t *testing.T) {
 			want:   []string{"b"},
 		},
 		{
-			// The review's case: B's block goes to B, not to A's uid.
+			name:   "unchanged, reordered among other types",
+			state:  []IntegrationModel{slackA, email, slackB},
+			config: []IntegrationModel{block("slack", `{"recipient":"#b"}`), block("email", `{"addresses":"x@example.com"}`), block("slack", `{"recipient":"#a"}`)},
+			want:   []string{"b", "e", "a"},
+		},
+		{
+			name:   "single integration edited",
+			state:  []IntegrationModel{slackA},
+			config: []IntegrationModel{block("slack", `{"recipient":"#z","username":"x"}`)},
+			want:   []string{"a"},
+		},
+		{
+			name:   "one of two edited in place",
+			state:  []IntegrationModel{slackA, slackB},
+			config: []IntegrationModel{block("slack", `{"recipient":"#a","username":"x"}`), block("slack", `{"recipient":"#b"}`)},
+			want:   []string{"a", "b"},
+		},
+		{
+			// Sharing "#b" with b doesn't make it b's edit: refused.
 			name:   "first removed, key added to second",
 			state:  []IntegrationModel{slackA, slackB},
 			config: []IntegrationModel{block("slack", `{"recipient":"#b","username":"x"}`)},
-			want:   []string{"b"},
+			want:   []string{unknown},
+			errs:   1,
+		},
+		{
+			// The review's first case: B's block shares username with a and
+			// nothing with b. Refused, not paired with a.
+			name:   "first removed, second edited to share a value with it",
+			state:  []IntegrationModel{pairModel("a", "slack", `{"recipient":"#a","username":"bot"}`), slackB},
+			config: []IntegrationModel{block("slack", `{"recipient":"#b2","username":"bot"}`)},
+			want:   []string{unknown},
+			errs:   1,
+		},
+		{
+			// The review's second case: B repointed at A's channel. Refused,
+			// not paired with a (whose webhook would then carry B's settings).
+			name:   "first removed, second repointed at its channel",
+			state:  []IntegrationModel{pairModel("a", "slack", `{"recipient":"#a","username":"bot"}`), slackB},
+			config: []IntegrationModel{block("slack", `{"recipient":"#a","username":"x"}`)},
+			want:   []string{unknown},
+			errs:   1,
 		},
 		{
 			name:  "swapped, key added to each",
@@ -73,7 +110,8 @@ func TestPairIntegrations(t *testing.T) {
 				block("slack", `{"recipient":"#b","username":"x"}`),
 				block("slack", `{"recipient":"#a","username":"y"}`),
 			},
-			want: []string{"b", "a"},
+			want: []string{unknown, unknown},
+			errs: 2,
 		},
 		{
 			name:   "first removed, second's settings all changed",
@@ -122,8 +160,7 @@ func TestPairIntegrations(t *testing.T) {
 			want:   []string{unknown, "a"},
 		},
 		{
-			// Two blocks share the best match: neither takes it.
-			name:  "tie for one integration",
+			name:  "both edited",
 			state: []IntegrationModel{pairModel("a", "slack", `{"recipient":"#a","username":"u"}`), slackB},
 			config: []IntegrationModel{
 				block("slack", `{"recipient":"#a","username":"v"}`),
@@ -175,7 +212,7 @@ func TestPairIntegrations(t *testing.T) {
 func TestContactPoint_RemoveOrReorderWithEdit(t *testing.T) {
 	seed := func(ums *fakeUMS) {
 		seedIntegrations(ums, "team",
-			client.ContactPointIntegration{UID: "a", Type: "slack", Settings: map[string]any{"recipient": "#a", "url": "https://hooks.slack.test/a"}},
+			client.ContactPointIntegration{UID: "a", Type: "slack", Settings: map[string]any{"recipient": "#a", "username": "bot", "url": "https://hooks.slack.test/a"}},
 			client.ContactPointIntegration{UID: "b", Type: "slack", Settings: map[string]any{"recipient": "#b", "url": "https://hooks.slack.test/b"}},
 		)
 	}
@@ -222,17 +259,43 @@ resource "kloudfuse_contact_point" "test" {
 			knownvalue.StringExact(want))
 	}
 
+	// The review's cases: B's edited block shares a value with A (its
+	// username, or its channel) and none with B. Refused rather than
+	// written onto A with A's webhook; uid then says which.
 	t.Run("remove and edit", func(t *testing.T) {
+		ums := newFakeUMS(t)
+		seed(ums)
+		refused := regexp.MustCompile(`(?s)Can.t tell which integration this block updates.*"a",\s+"b".*uid`)
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{Config: cfg(ums, block("", `{ recipient = "#a", username = "bot" }`), block("", `{ recipient = "#b" }`))},
+				{Config: cfg(ums, block("", `{ recipient = "#b2", username = "bot" }`)), ExpectError: refused},
+				{Config: cfg(ums, block("", `{ recipient = "#a", username = "x" }`)), ExpectError: refused},
+				{Config: cfg(ums, block("", `{ recipient = "#b", username = "x" }`)), ExpectError: refused},
+				{
+					Config:           cfg(ums, block("b", `{ recipient = "#a", username = "x" }`)),
+					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{uidAt(0, "b")}},
+					Check:            check(ums, map[string][2]string{"b": {"#a", "https://hooks.slack.test/b"}}),
+				},
+			},
+		})
+	})
+
+	t.Run("edit one in place", func(t *testing.T) {
 		ums := newFakeUMS(t)
 		seed(ums)
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 			Steps: []resource.TestStep{
-				{Config: cfg(ums, block("", `{ recipient = "#a" }`), block("", `{ recipient = "#b" }`))},
+				{Config: cfg(ums, block("", `{ recipient = "#a", username = "bot" }`), block("", `{ recipient = "#b" }`))},
 				{
-					Config:           cfg(ums, block("", `{ recipient = "#b", username = "x" }`)),
-					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{uidAt(0, "b")}},
-					Check:            check(ums, map[string][2]string{"b": {"#b", "https://hooks.slack.test/b"}}),
+					Config:           cfg(ums, block("", `{ recipient = "#a2" }`), block("", `{ recipient = "#b" }`)),
+					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{uidAt(0, "a"), uidAt(1, "b")}},
+					Check: check(ums, map[string][2]string{
+						"a": {"#a2", "https://hooks.slack.test/a"},
+						"b": {"#b", "https://hooks.slack.test/b"},
+					}),
 				},
 			},
 		})
@@ -244,7 +307,7 @@ resource "kloudfuse_contact_point" "test" {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 			Steps: []resource.TestStep{
-				{Config: cfg(ums, block("", `{ recipient = "#a" }`), block("", `{ recipient = "#b" }`))},
+				{Config: cfg(ums, block("", `{ recipient = "#a", username = "bot" }`), block("", `{ recipient = "#b" }`))},
 				{
 					Config:      cfg(ums, block("", `{ recipient = "#c" }`)),
 					ExpectError: regexp.MustCompile(`(?s)Can.t tell which integration this block updates.*"a",\s+"b".*uid`),
@@ -263,16 +326,31 @@ resource "kloudfuse_contact_point" "test" {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 			Steps: []resource.TestStep{
-				{Config: cfg(ums, block("", `{ recipient = "#a" }`), block("", `{ recipient = "#b" }`))},
+				{Config: cfg(ums, block("", `{ recipient = "#a", username = "bot" }`), block("", `{ recipient = "#b" }`))},
 				{
-					Config: cfg(ums,
-						block("", `{ recipient = "#b", username = "x" }`),
-						block("", `{ recipient = "#a", username = "y" }`)),
+					// Reordered, unchanged: each block keeps its integration.
+					Config:           cfg(ums, block("", `{ recipient = "#b" }`), block("", `{ recipient = "#a", username = "bot" }`)),
 					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{uidAt(0, "b"), uidAt(1, "a")}},
 					Check: check(ums, map[string][2]string{
 						"a": {"#a", "https://hooks.slack.test/a"},
 						"b": {"#b", "https://hooks.slack.test/b"},
 					}),
+				},
+				{
+					// Reordered, one edited: the unchanged one pairs, the edited
+					// one is the one left.
+					Config:           cfg(ums, block("", `{ recipient = "#b" }`), block("", `{ recipient = "#a", username = "y" }`)),
+					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{uidAt(0, "b"), uidAt(1, "a")}},
+					Check: check(ums, map[string][2]string{
+						"a": {"#a", "https://hooks.slack.test/a"},
+						"b": {"#b", "https://hooks.slack.test/b"},
+					}),
+				},
+				{
+					Config: cfg(ums,
+						block("", `{ recipient = "#b", username = "x" }`),
+						block("", `{ recipient = "#a", username = "z" }`)),
+					ExpectError: regexp.MustCompile(`Can't tell which integration this block updates`),
 				},
 				{
 					Config:      cfg(ums, block("", `{ recipient = "#d" }`), block("", `{ recipient = "#c" }`)),
@@ -494,6 +572,81 @@ resource "kloudfuse_contact_point" "test" {
 				},
 			},
 			{Config: cfg("pager", false), PlanOnly: true},
+		},
+	})
+}
+
+// While a rename's routing is unfinished, another contact point created
+// under the old name isn't read as part of this one: its integration isn't
+// adopted (and deleted), and its route and the rules labelled with that name
+// are left to it.
+func TestContactPoint_PendingRenameOldNameRetaken(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(name string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "` + name + `"
+  integration {
+    type     = "email"
+    settings = jsonencode({ addresses = "a@example.com" })
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("oncall"),
+				Check: func(*terraform.State) error {
+					seedRule(ums, "r1", "High CPU", map[string]any{"oncall": "true"}, map[string]any{})
+					ums.mu.Lock()
+					ums.conflictOnRulePut = "r1"
+					ums.mu.Unlock()
+					return nil
+				},
+			},
+			{
+				Config:      cfg("oncall-primary"),
+				ExpectError: regexp.MustCompile(`Failed to move the contact point's routing`),
+			},
+			{
+				// Someone creates a new "oncall" contact point; r1 is now its rule.
+				PreConfig: func() {
+					ums.mu.Lock()
+					ums.conflictOnRulePut = ""
+					ums.mu.Unlock()
+					seedIntegrations(ums, "oncall", client.ContactPointIntegration{
+						UID: "other", Type: "slack", Settings: map[string]any{"recipient": "#other"},
+					})
+				},
+				Config: cfg("oncall-primary"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(cpAddr, "integration.#", "1"),
+					func(*terraform.State) error {
+						if o := ums.integrationsNamed("oncall"); len(o) != 1 || o[0].UID != "other" {
+							return fmt.Errorf("oncall integrations = %+v", o)
+						}
+						if p := ums.integrationsNamed("oncall-primary"); len(p) != 1 || p[0].Type != "email" {
+							return fmt.Errorf("oncall-primary integrations = %+v", p)
+						}
+						if l := ums.rule("r1").Labels(); l["oncall"] != "true" || l["oncall-primary"] != nil {
+							return fmt.Errorf("r1 labels = %v", l)
+						}
+						if ums.routeOf("oncall") == nil || ums.routeOf("oncall-primary") == nil {
+							return fmt.Errorf("routes changed")
+						}
+						return nil
+					},
+				),
+			},
+			{Config: cfg("oncall-primary"), PlanOnly: true},
+		},
+		CheckDestroy: func(*terraform.State) error {
+			if o := ums.integrationsNamed("oncall"); len(o) != 1 || ums.routeOf("oncall") == nil {
+				return fmt.Errorf("destroy removed the other contact point: %+v", o)
+			}
+			return nil
 		},
 	})
 }
