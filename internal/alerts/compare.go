@@ -51,7 +51,7 @@ func Diff(expected, actual Rule) []string {
 	if em, am := EffectiveMissingSeriesEvals(expected.MissingSeriesEvalsToResolve), EffectiveMissingSeriesEvals(actual.MissingSeriesEvalsToResolve); em != am {
 		add("missingSeriesEvalsToResolve", em, am)
 	}
-	if !reflect.DeepEqual(normalizeJSON(expected.NotificationSettings), normalizeJSON(actual.NotificationSettings)) {
+	if !reflect.DeepEqual(normalizeJSON(canonicalSettings(expected.NotificationSettings)), normalizeJSON(canonicalSettings(actual.NotificationSettings))) {
 		add("notification_settings", expected.NotificationSettings, actual.NotificationSettings)
 	}
 	if !sameStrings(expected.Labels, actual.Labels) {
@@ -130,6 +130,33 @@ func durationSecs(d string) int64 {
 		return -1
 	}
 	return int64(time.Duration(dur) / time.Second)
+}
+
+// canonicalSettings returns ns with its durations as Grafana reads them
+// back: they are stored as Prometheus model.Duration, whose String() is
+// canonical (24h reads back as 1d, 60s as 1m, 90m as 1h30m).
+func canonicalSettings(ns *NotificationSettings) *NotificationSettings {
+	if ns == nil {
+		return nil
+	}
+	c := ns.clone()
+	for _, d := range []*string{&c.GroupWait, &c.GroupInterval, &c.RepeatInterval} {
+		*d = CanonicalDuration(*d)
+	}
+	return c
+}
+
+// CanonicalDuration is d as a Prometheus model.Duration prints it, or d
+// unchanged when it doesn't parse as one.
+func CanonicalDuration(d string) string {
+	if d == "" {
+		return d
+	}
+	md, err := model.ParseDuration(d)
+	if err != nil {
+		return d
+	}
+	return md.String()
 }
 
 func normalizeDatasourceUID(uid string) string {

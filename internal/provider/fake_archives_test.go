@@ -41,6 +41,11 @@ type fakeArchives struct {
 	// fail answers this op ("POST a" for a create, "PATCH a", "DELETE a",
 	// "POST a/stop") with a 500, without acting.
 	fail string
+	// lists counts the GETs of the list; onList, when set, runs before
+	// each one is answered, with its count (to change the archives
+	// between a plan and its apply).
+	lists  int
+	onList func(n int, s *fakeArchives)
 }
 
 func (f *fakeUMS) archives() *fakeArchives {
@@ -202,6 +207,10 @@ func (f *fakeUMS) serveArchives(w http.ResponseWriter, r *http.Request, rest []s
 	}
 	switch {
 	case len(rest) == 0 && r.Method == http.MethodGet:
+		s.lists++
+		if s.onList != nil {
+			s.onList(s.lists, s)
+		}
 		out := make([]map[string]any, len(s.list))
 		for i := range s.list {
 			out[i] = s.json(i)

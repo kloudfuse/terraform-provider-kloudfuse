@@ -145,7 +145,7 @@ func (r *SavedQueryResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_saved_query", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_saved_query", req, resp)
 }
 
 func (r *SavedQueryResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -217,12 +217,21 @@ func (r *SavedQueryResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 	plan.ID = types.StringValue(created.ID)
 	if msg := r.folderIgnored(ctx, created.ID, plan.Folder); msg != "" {
-		if err := r.client.DeleteSavedQuery(ctx, created.ID); err != nil && !client.IsNotFound(err) {
-			msg += fmt.Sprintf(" Deleting the saved query it created (%s) failed too, so delete it in the UI: %s", created.ID, err)
-		} else {
-			msg += " The saved query it created was deleted."
+		err := r.client.DeleteSavedQuery(ctx, created.ID)
+		if err == nil || client.IsNotFound(err) {
+			resp.Diagnostics.AddAttributeError(path.Root("folder"), "Saved query folder not supported",
+				msg+" The saved query it created was deleted.")
+			return
 		}
-		resp.Diagnostics.AddAttributeError(path.Root("folder"), "Saved query folder not supported", msg)
+		// Saved as it is (at the root, unlocked) rather than left untracked:
+		// with the error Terraform keeps it tainted, and the next apply
+		// replaces it.
+		resp.Diagnostics.AddAttributeError(path.Root("folder"), "Saved query folder not supported",
+			msg+fmt.Sprintf(" Deleting the saved query it created (%s) failed too (%s), so it's saved in state as it is, "+
+				"and the next apply replaces it.", created.ID, err))
+		plan.Folder = types.StringNull()
+		plan.Managed = types.BoolValue(false)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return
 	}
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeSavedQuery, created.ID, &resp.Diagnostics)

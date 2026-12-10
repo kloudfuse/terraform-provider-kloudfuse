@@ -167,7 +167,7 @@ func (r *ScheduledViewResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_scheduled_view", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_scheduled_view", req, resp)
 }
 
 func (r *ScheduledViewResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -76,5 +77,68 @@ func TestAlert_NotificationSettings(t *testing.T) {
 				},
 			},
 		},
+	})
+}
+
+// Grafana reads notification_settings durations back canonical (24h as 1d,
+// 90m as 1h30m, 60s as 1m): that isn't drift.
+func TestAlert_NotificationSettingsDurationsCanonical(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	cfg := alertConfig(ums.URL(), `
+  uid    = "nsd"
+  title  = "Direct"
+  folder = "f1"
+  metrics { query = "up" }
+  condition { threshold = 1 }
+  notification_settings = {
+    receiver        = "pager"
+    group_wait      = "60s"
+    group_interval  = "90m"
+    repeat_interval = "24h"
+  }
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check:  resource.TestCheckResourceAttr(alertAddr, "in_sync", "true"),
+			},
+			{Config: cfg, PlanOnly: true},
+			{
+				Config: cfg, ResourceName: alertAddr, ImportState: true, ImportStateId: "nsd",
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					a := states[0].Attributes
+					if a["notification_settings.repeat_interval"] != "1d" || a["notification_settings.group_interval"] != "1h30m" ||
+						a["in_sync"] != "true" {
+						return fmt.Errorf("imported %v", a)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestAlert_NotificationSettingsDurationInvalid(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: alertConfig(ums.URL(), `
+  uid    = "nsx"
+  title  = "Direct"
+  folder = "f1"
+  metrics { query = "up" }
+  condition { threshold = 1 }
+  notification_settings = {
+    receiver        = "pager"
+    repeat_interval = "1.5h"
+  }
+`),
+			ExpectError: regexp.MustCompile(`"1.5h" isn.t a duration`),
+		}},
 	})
 }
