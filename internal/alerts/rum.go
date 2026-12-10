@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -471,6 +472,21 @@ func (r Rum) Validate(s *Spec) []error {
 			include[f.Attribute] = true
 		case FilterNeq:
 			exclude[f.Attribute] = true
+		case FilterRegex:
+			// The values are joined into one chip that the editor splits at
+			// " OR ": a value ending in " OR" would merge with the next one
+			// ("x OR" and "y" read back as "x" and "OR y").
+			if len(f.Values) > 1 {
+				var want []string
+				for _, v := range f.Values {
+					want = append(want, strings.Split(v, rumRegexOr)...)
+				}
+				joined := strings.Join(f.Values, rumRegexOr)
+				if got := strings.Split(joined, rumRegexOr); !slices.Equal(got, want) {
+					add("%s: the values are written as one chip, %q, which the editor splits at \" OR \" into %q; "+
+						"remove the trailing OR from a value", p, joined, got)
+				}
+			}
 		case FilterNotRegex:
 			for _, v := range f.Values {
 				if strings.Contains(v, " OR ") {

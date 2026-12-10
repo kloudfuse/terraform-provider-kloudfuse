@@ -99,4 +99,4 @@ make testacc
 
 ## Releases
 
-Releases are built by GoReleaser from `v*` tags. The release workflow and signing are not set up yet; how the provider is distributed (public Terraform Registry or private) is still being decided.
+Releases are built by GoReleaser from `v*` tags by `.github/workflows/release.yml`, which creates a draft GitHub release. The files are signed with the repository secrets `GPG_PRIVATE_KEY` and `PASSPHRASE`; without them a tag release fails, unless the repository variable `ALLOW_UNSIGNED_RELEASE` is `true`, in which case the draft is marked UNSIGNED. The release job runs in the `release` environment: before the first tag, a repository admin adds required reviewers to that environment or a tag ruleset for `v*`, since GitHub creates the environment unprotected on first use. How the provider is distributed (public Terraform Registry or private) is still being decided.

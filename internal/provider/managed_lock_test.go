@@ -314,15 +314,22 @@ resource "kloudfuse_team" "t" {
 	})
 }
 
-// user-mgmt-service answers 400 for a marker type it doesn't know: the
-// install predates locking that kind of object, which the error says.
+// user-mgmt-service answers 400 "invalid entity_type, ..." for a marker type
+// it doesn't know: the install predates locking that kind of object, which
+// the error says. Other 400s and other statuses don't get that hint.
 func TestMarkerErrorDetail_UnknownTypeNeedsUpgrade(t *testing.T) {
-	err := &client.APIError{Method: "GET", Path: "/rbac/managed-objects/query_priority/group:x", StatusCode: 400, Body: "unknown entity type"}
+	err := &client.APIError{Method: "GET", Path: "/rbac/managed-objects/query_priority/group:x", StatusCode: 400,
+		Body: "invalid entity_type, must be one of: dashboard, folder, group"}
 	if got := markerErrorDetail(client.ManagedTypeQueryPriority, err); !strings.Contains(got, "upgrade Kloudfuse") {
 		t.Errorf("400 detail = %q, want an upgrade hint", got)
 	}
 	err.StatusCode = 500
 	if got := markerErrorDetail(client.ManagedTypeQueryPriority, err); strings.Contains(got, "upgrade") {
 		t.Errorf("500 detail = %q, want no upgrade hint", got)
+	}
+	other := &client.APIError{Method: "PUT", Path: "/rbac/managed-objects/query_priority/group:x", StatusCode: 400,
+		Body: "Marking an object as managed requires the X-Kloudfuse-Managed-By: terraform header"}
+	if got := markerErrorDetail(client.ManagedTypeQueryPriority, other); strings.Contains(got, "upgrade") {
+		t.Errorf("other 400 detail = %q, want no upgrade hint", got)
 	}
 }

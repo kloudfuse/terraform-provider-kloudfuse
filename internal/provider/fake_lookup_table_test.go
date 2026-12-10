@@ -28,14 +28,20 @@ type fakeLookupTables struct {
 	lastEdit map[string]any
 	// writes counts the mutations that changed something.
 	writes int
-	// pinotDown makes getLookUpTables answer null, as logs-query-service
-	// does when it can't reach Pinot's controller (ExecGetLookUpTables
-	// drops the error).
+	// pinotDown makes getLookUpTables fail, as logs-query-service does
+	// when it can't read Pinot's controller or a table's config
+	// (logs-query-service#1041: an error, not a short or empty list).
 	pinotDown bool
 	// failCreateAfterStore makes createDimensionTable fail after storing
 	// the table, as when Pinot made the schema and table but the segment
 	// upload failed (or the client timed out).
 	failCreateAfterStore bool
+	// pinotDownAfterFailedCreate sets pinotDown when failCreateAfterStore
+	// fails a create, as when the controller went away mid-upload.
+	pinotDownAfterFailedCreate bool
+	// hiddenFolders leaves tables in these folders out of getLookUpTables,
+	// as folder RBAC does for a token that can't see them.
+	hiddenFolders map[string]bool
 }
 
 func lookupTableState(f *fakeUMS) *fakeLookupTables {
@@ -77,12 +83,18 @@ func init() {
 	}
 	registerLogsOp("getLookUpTables", func(f *fakeUMS, _ map[string]any, _ bool) (any, *configErr) {
 		s := lookupTableState(f)
-		// No tables is null too: the server's list starts as a nil slice.
-		if s.pinotDown || len(s.tables) == 0 {
+		if s.pinotDown {
+			return nil, &configErr{msg: "Could not list the lookup tables"}
+		}
+		// No tables is null: the server's list starts as a nil slice.
+		if len(s.tables) == 0 {
 			return nil, nil
 		}
 		out := []client.LookupTable{}
 		for _, t := range s.tables {
+			if t.table.FolderUID != nil && s.hiddenFolders[*t.table.FolderUID] {
+				continue
+			}
 			out = append(out, t.table)
 		}
 		return out, nil
@@ -119,6 +131,7 @@ func init() {
 		}
 		s.writes++
 		if s.failCreateAfterStore {
+			s.pinotDown = s.pinotDownAfterFailedCreate
 			return nil, &configErr{msg: "failed to upload segment"}
 		}
 		return true, nil

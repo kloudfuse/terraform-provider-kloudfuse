@@ -38,6 +38,10 @@ var QueryPriorities = []string{"blocked", "high", "medium", "low"}
 type QuerySlot struct {
 	Priority  *string `json:"priority,omitempty"`
 	TimeoutMs *int64  `json:"timeout_ms,omitempty"`
+	// UpdatedBy is read-only: who last wrote the row through the API. UMS
+	// records the caller (never empty for an authenticated user or service
+	// account); rows only ever set by Kloudfuse's migrations have none.
+	UpdatedBy string `json:"updated_by,omitempty"`
 }
 
 // QuerySlots maps class -> stream -> slot.
@@ -77,6 +81,14 @@ func (c *Client) GetQueryPriority(ctx context.Context, entityType, entityName st
 // response is safely resolved by the next apply.
 func (c *Client) UpdateQueryPriority(ctx context.Context, entityType, entityName string, update QuerySlotsUpdate) error {
 	return c.DoOnce(ctx, http.MethodPut, queryPriorityPath(entityType, entityName), nil, update, nil)
+}
+
+// RewriteQueryPriority is UpdateQueryPriority with automatic retries, for
+// the write that follows a delete PUT (rows that lose a field are deleted,
+// then written again). Until it lands the rows are missing, so it's worth
+// retrying, and it's safe to: every slot carries absolute values.
+func (c *Client) RewriteQueryPriority(ctx context.Context, entityType, entityName string, update QuerySlotsUpdate) error {
+	return c.Put(ctx, queryPriorityPath(entityType, entityName), update, nil)
 }
 
 const classDefaultsPath = "/rbac/admin/class-defaults"

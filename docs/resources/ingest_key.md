@@ -3,12 +3,12 @@
 page_title: "kloudfuse_ingest_key Resource - kloudfuse"
 subcategory: ""
 description: |-
-  An ingest key (Admin > Ingest Auth/API Keys): a key that authenticates data ingestion, whose labels are stamped onto every data point ingested with it. Terraform creates the key with one token and keeps the token's secret in state as token (sensitive: use an encrypted remote state backend), since Kloudfuse keeps only its hash and never returns it. The lock also blocks adding or deleting tokens in the UI (an admin can detach the key first), and tokens other than Terraform's aren't modelled. To rotate the token, change token_name or token_expires_at: Terraform adds a new token to the key, then deletes the old one, so the key, its labels and its other tokens stay, and data sent with the old token is refused from then on. Replacing the resource (terraform apply -replace=...) instead deletes the key with all its tokens, and creates a new key with a new id. Keys defined in the operator's YAML configuration are read-only and can't be imported.
+  An ingest key (Admin > Ingest Auth/API Keys): a key that authenticates data ingestion, whose labels are stamped onto every data point ingested with it. Terraform creates the key with one token and keeps the token's secret in state as token (sensitive: use an encrypted remote state backend), since Kloudfuse keeps only its hash and never returns it. The lock also blocks adding or deleting tokens in the UI (an admin can detach the key first), and tokens other than Terraform's aren't modelled. To rotate the token, change token_name or token_expires_at: Terraform adds a new token to the key, then deletes the old one, all in the same apply, so the key, its labels and its other tokens stay, and data sent with the old token is refused from then on, before senders can have the new one. To rotate without that gap, run two keys side by side: add a second kloudfuse_ingest_key with the same labels and a new display_name (display names are unique) and apply, so both tokens work; move the senders to the new key's token; then remove the old key from the configuration and apply. The new key has a new id, so update anything that matches the old one (such as a rate-control label rule on api_key). Replacing the resource (terraform apply -replace=...) instead deletes the key with all its tokens, and creates a new key with a new id. Keys defined in the operator's YAML configuration are read-only and can't be imported.
 ---
 
 # kloudfuse_ingest_key (Resource)
 
-An ingest key (Admin > Ingest Auth/API Keys): a key that authenticates data ingestion, whose labels are stamped onto every data point ingested with it. Terraform creates the key with one token and keeps the token's secret in state as `token` (sensitive: use an encrypted remote state backend), since Kloudfuse keeps only its hash and never returns it. The lock also blocks adding or deleting tokens in the UI (an admin can detach the key first), and tokens other than Terraform's aren't modelled. To rotate the token, change `token_name` or `token_expires_at`: Terraform adds a new token to the key, then deletes the old one, so the key, its labels and its other tokens stay, and data sent with the old token is refused from then on. Replacing the resource (`terraform apply -replace=...`) instead deletes the key with all its tokens, and creates a new key with a new id. Keys defined in the operator's YAML configuration are read-only and can't be imported.
+An ingest key (Admin > Ingest Auth/API Keys): a key that authenticates data ingestion, whose labels are stamped onto every data point ingested with it. Terraform creates the key with one token and keeps the token's secret in state as `token` (sensitive: use an encrypted remote state backend), since Kloudfuse keeps only its hash and never returns it. The lock also blocks adding or deleting tokens in the UI (an admin can detach the key first), and tokens other than Terraform's aren't modelled. To rotate the token, change `token_name` or `token_expires_at`: Terraform adds a new token to the key, then deletes the old one, all in the same apply, so the key, its labels and its other tokens stay, and data sent with the old token is refused from then on, before senders can have the new one. To rotate without that gap, run two keys side by side: add a second `kloudfuse_ingest_key` with the same `labels` and a new `display_name` (display names are unique) and apply, so both tokens work; move the senders to the new key's `token`; then remove the old key from the configuration and apply. The new key has a new id, so update anything that matches the old one (such as a rate-control label rule on `api_key`). Replacing the resource (`terraform apply -replace=...`) instead deletes the key with all its tokens, and creates a new key with a new id. Keys defined in the operator's YAML configuration are read-only and can't be imported.
 
 ## Example Usage
 
@@ -34,7 +34,10 @@ resource "kloudfuse_ingest_key" "staging" {
 
 # The token is sensitive and lives in state: use an encrypted backend. To
 # rotate it, change token_name or token_expires_at: a new token is added to the
-# key, then the old one is deleted.
+# key, then the old one is deleted in the same apply, so senders still on the
+# old token are refused until they switch. To rotate without that gap, add a
+# second key with the same labels and a new display_name, move the senders to
+# its token, then remove the old key.
 output "otel_prod_token" {
   value     = kloudfuse_ingest_key.otel_prod.token
   sensitive = true
@@ -53,7 +56,7 @@ output "otel_prod_token" {
 - `enabled` (Boolean) Whether data may be ingested with the key. `false` refuses every token of the key at the ingester. Defaults to `true`. A new key is created enabled and then disabled.
 - `labels` (Map of String) Labels stamped onto every data point ingested with the key. Names are letters, digits and underscores, not starting with a digit or `__`; at most 64 labels, values at most 1024 characters.
 - `token_expires_at` (String) When the token expires (RFC 3339, for example `2027-06-30T00:00:00Z`), in the future when the key is created or the token rotated. Unset, the token doesn't expire. Terraform doesn't replace an expired token on its own. Changing it rotates the token (a new token is added, then the old one deleted), except after an import, when it's only recorded.
-- `token_name` (String) Name of the token Terraform creates with the key. Defaults to `terraform`. At most 64 characters, without surrounding spaces. Changing it rotates the token: a new token is added to the key, then the old one is deleted. After an import it's only recorded, since Terraform didn't create the key's tokens.
+- `token_name` (String) Name of the token Terraform creates with the key. Defaults to `terraform`. At most 64 characters, without surrounding spaces. Changing it rotates the token: a new token is added to the key, then the old one is deleted, in the same apply (see the resource description for a rotation without a gap). After an import it's only recorded, since Terraform didn't create the key's tokens.
 
 ### Read-Only
 

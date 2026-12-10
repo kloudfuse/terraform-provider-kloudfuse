@@ -362,7 +362,7 @@ func (r *ScheduledSearchResource) ModifyPlan(ctx context.Context, req resource.M
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_scheduled_search", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_scheduled_search", req, resp)
 }
 
 func (r *ScheduledSearchResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

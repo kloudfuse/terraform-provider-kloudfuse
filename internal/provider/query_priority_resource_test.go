@@ -86,6 +86,28 @@ func TestQueryPriorityResource_Lifecycle(t *testing.T) {
 	}
 }
 
+// Clearing a field deletes the row and writes it again (a merge PUT can't
+// clear one). The rewrite is retried, so a transient error doesn't leave a
+// blocked row deleted.
+func TestQueryPriorityResource_ClearFieldRewriteRetried(t *testing.T) {
+	ums := newFakeUMS(t)
+	rows := func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") }
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "blocked", timeout_ms = 1000 },`),
+				Check:  expectStrings("rows", rows, "interactive/*=blocked,1000"),
+			},
+			{
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.dropWritePuts = 1 }) },
+				Config:    teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "blocked" },`),
+				Check:     expectStrings("rows", rows, "interactive/*=blocked,-"),
+			},
+		},
+	})
+}
+
 // A row added outside Terraform is drift: the next apply removes it.
 func TestQueryPriorityResource_DriftRemoved(t *testing.T) {
 	ums := newFakeUMS(t)
@@ -458,11 +480,15 @@ resource "kloudfuse_query_priority" "test" {
 	}
 }
 
-// Create refuses class defaults changed from the shipped values, unless they
-// already match the configuration.
+// Create refuses class defaults someone has written through the API, unless
+// they already match the configuration.
 func TestQueryClassDefaultsResource_CreateCustomizedSuggestsImport(t *testing.T) {
 	ums := newFakeUMS(t)
-	ums.set(func(f *fakeUMS) { f.classDefaults[client.QueryClassMachine]["*"] = qslot("low", 120000) })
+	ums.set(func(f *fakeUMS) {
+		s := qslot("low", 120000)
+		s.UpdatedBy = "admin@example.com" // changed in the UI
+		f.classDefaults[client.QueryClassMachine]["*"] = s
+	})
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{{
@@ -475,7 +501,7 @@ resource "kloudfuse_query_class_defaults" "test" {
   ]
 }
 `,
-			ExpectError: regexp.MustCompile(`(?s)changed from the values Kloudfuse ships with.*terraform import <address> "class-defaults"`),
+			ExpectError: regexp.MustCompile(`(?s)changed since install.*terraform import <address> "class-defaults"`),
 		}, {
 			// Matching the customized values adopts them.
 			Config: providerConfig(ums.URL()) + `
@@ -488,6 +514,29 @@ resource "kloudfuse_query_class_defaults" "test" {
 }
 `,
 			Check: resource.TestCheckResourceAttr(cdAddr, "id", "class-defaults"),
+		}},
+	})
+}
+
+// Defaults a Kloudfuse upgrade retuned (written by a migration, so with no
+// updated_by) aren't a customization: create takes them over.
+func TestQueryClassDefaultsResource_CreateOverRetunedDefaults(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) { f.classDefaults[client.QueryClassMachine]["*"] = qslot("low", 75000) })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [
+    { class = "interactive", stream = "*", priority = "medium", timeout_ms = 180000 },
+    { class = "machine", stream = "*", priority = "low", timeout_ms = 90000 },
+    { class = "scheduled", stream = "*", priority = "high", timeout_ms = 50000 },
+  ]
+}
+`,
+			Check: expectStrings("rows", ums.defaultRows,
+				"interactive/*=medium,180000", "machine/*=low,90000", "scheduled/*=high,50000"),
 		}},
 	})
 }
@@ -538,7 +587,7 @@ resource "kloudfuse_team" "t" {
 					ums.setQPRow(client.EntityTypeTeam, "payments", client.QueryClassInteractive, "*", qslot("blocked", 1000))
 				},
 				Config:      cfg("pay"),
-				ExpectError: regexp.MustCompile(`(?s)has 1 query priority row`),
+				ExpectError: regexp.MustCompile(`(?s)has 1 query priority row.*terraform\s+import\s+kloudfuse_query_priority.<name>\s+team/payments`),
 			},
 		},
 	})
@@ -604,6 +653,49 @@ func TestQueryPriorityResource_RowsGoneIsDrift(t *testing.T) {
 						return nil
 					},
 				),
+			},
+		},
+	})
+}
+
+// An owner deleted outside Terraform takes its rows with it. The resource
+// stays in state (only Delete removes the lock), so apply says what happened
+// and how to get out; removing the block then destroys it and the lock.
+func TestQueryPriorityResource_OwnerDeletedOutside(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	key := client.ManagedTypeQueryPriority + "/user:alice@example.com"
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "user"
+  entity_name = "alice@example.com"
+  slots       = [{ class = "interactive", stream = "*", priority = "high" }]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: expectMarked(ums, client.ManagedTypeQueryPriority, "user:alice@example.com")},
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					delete(ums.users, "alice@example.com")
+					delete(ums.qp, client.EntityTypeUser+"|alice@example.com") // UMS DeleteByEntity
+					ums.mu.Unlock()
+				},
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)No user named "alice@example.com".*deleted outside Terraform.*remove this\s+kloudfuse_query_priority`),
+			},
+			{
+				Config: providerConfig(ums.URL()),
+				Check: func(*terraform.State) error {
+					ums.mu.Lock()
+					defer ums.mu.Unlock()
+					if ums.markers[key] {
+						return fmt.Errorf("marker %s left after the resource was removed", key)
+					}
+					return nil
+				},
 			},
 		},
 	})
