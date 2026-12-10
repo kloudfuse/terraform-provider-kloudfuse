@@ -122,7 +122,7 @@ func (r *DashboardResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_dashboard", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_dashboard", req, resp)
 }
 
 func (r *DashboardResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
