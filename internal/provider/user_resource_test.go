@@ -243,6 +243,27 @@ resource "kloudfuse_user" "test" {
 	}
 }
 
+// Policy names go into the mapping request path, so "." and ".." are refused.
+func TestUserResource_PolicyNameDotSegments(t *testing.T) {
+	for _, n := range []string{".", ".."} {
+		t.Run(n, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: providerConfig("https://kfuse.example.com") + `
+resource "kloudfuse_user" "test" {
+  email    = "alice@example.com"
+  policies = ["` + n + `"]
+}
+`,
+					PlanOnly:    true,
+					ExpectError: regexp.MustCompile(`value must be none of`),
+				}},
+			})
+		})
+	}
+}
+
 func TestUserResource_UnknownPolicy(t *testing.T) {
 	ums := newFakeUMS(t)
 	resource.UnitTest(t, resource.TestCase{
