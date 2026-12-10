@@ -120,8 +120,8 @@ func isExistsFilter(op string) bool { return op == FilterExists || op == FilterN
 // joinRegexAlternatives turns each =~ filter with several values into one
 // with a single alternation, (a)|(b): the query services AND separate regex
 // chips (firebird writes one chip per value), so the values of one filter
-// would otherwise have to match all at once. The services anchor a pattern
-// as ^(?:...)$, so each alternative still matches the whole value. The
+// would otherwise have to match all at once. Where the service anchors a
+// pattern as ^(?:...)$, each alternative still matches the whole value. The
 // legacy editor's import reads several positive regex values the same way.
 func joinRegexAlternatives(filters []Filter) []Filter {
 	out := make([]Filter, len(filters))

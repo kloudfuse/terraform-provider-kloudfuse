@@ -551,8 +551,10 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Blocks: map[string]schema.Block{
 					"filter": alertFilterBlock(alerts.TracesFilterOperators, " `>=` and `<=` bound the span duration: the attribute "+
 						"is `duration_ns` or `duration_ms`, with one value, a number in its unit or with `ns`, `us`, `ms`, `s`, `m` "+
-						"or `h`. Attributes starting with `$.` are JSON paths. Several `=~` values are written as one "+
-						"anchored pattern, `(a)|(b)`, which the editor shows as one chip: trace-query-service ANDs separate "+
+						"or `h`. Attributes starting with `$.` are JSON paths. A `=~` pattern must match the whole value, except "+
+						"on a `$.` attribute whose key has a type suffix (`$.hc_attributes.['k:STRING']`), which "+
+						"trace-query-service matches unanchored when schemaless attributes are on. Several `=~` values are written "+
+						"as one pattern, `(a)|(b)`, which the editor shows as one chip: trace-query-service ANDs separate "+
 						"regex chips, which is what the editor writes for several values."),
 				},
 			},
