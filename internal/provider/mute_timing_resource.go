@@ -186,7 +186,7 @@ func (r *MuteTimingResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_mute_timing", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_mute_timing", req, resp)
 }
 
 func (r *MuteTimingResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
