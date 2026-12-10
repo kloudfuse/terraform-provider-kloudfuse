@@ -181,7 +181,7 @@ func (r *LlmModelPriceResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_llm_model_price", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_llm_model_price", req, resp)
 }
 
 func (r *LlmModelPriceResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
