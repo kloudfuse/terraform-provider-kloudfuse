@@ -109,7 +109,8 @@ func newFakeUMS(t *testing.T) *fakeUMS {
 		users:    map[string]string{},
 		mappings: map[mappingKey]bool{},
 		qp:       map[string]client.QuerySlots{},
-		// The shipped defaults (UMS migration 000011).
+		// The shipped defaults (UMS migration 000011), with no updated_by
+		// since a migration, not an API caller, wrote them.
 		classDefaults: client.QuerySlots{
 			client.QueryClassInteractive: {"*": qslot("medium", 180000)},
 			client.QueryClassMachine:     {"*": qslot("low", 90000)},
@@ -1009,7 +1010,9 @@ func (f *fakeUMS) serveClassDefaults(w http.ResponseWriter, r *http.Request) {
 				if f.classDefaults[class] == nil {
 					f.classDefaults[class] = map[string]client.QuerySlot{}
 				}
-				f.classDefaults[class][stream] = *slot
+				written := *slot
+				written.UpdatedBy = "sa-1-terraform" // UMS records the caller of every API write
+				f.classDefaults[class][stream] = written
 			}
 		}
 		f.armedGetFailure = f.failGetAfterPut

@@ -38,6 +38,10 @@ var QueryPriorities = []string{"blocked", "high", "medium", "low"}
 type QuerySlot struct {
 	Priority  *string `json:"priority,omitempty"`
 	TimeoutMs *int64  `json:"timeout_ms,omitempty"`
+	// UpdatedBy is read-only: who last wrote the row through the API. UMS
+	// records the caller (never empty for an authenticated user or service
+	// account); rows only ever set by Kloudfuse's migrations have none.
+	UpdatedBy string `json:"updated_by,omitempty"`
 }
 
 // QuerySlots maps class -> stream -> slot.

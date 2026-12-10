@@ -431,11 +431,15 @@ resource "kloudfuse_query_priority" "test" {
 	}
 }
 
-// Create refuses class defaults changed from the shipped values, unless they
-// already match the configuration.
+// Create refuses class defaults someone has written through the API, unless
+// they already match the configuration.
 func TestQueryClassDefaultsResource_CreateCustomizedSuggestsImport(t *testing.T) {
 	ums := newFakeUMS(t)
-	ums.set(func(f *fakeUMS) { f.classDefaults[client.QueryClassMachine]["*"] = qslot("low", 120000) })
+	ums.set(func(f *fakeUMS) {
+		s := qslot("low", 120000)
+		s.UpdatedBy = "admin@example.com" // changed in the UI
+		f.classDefaults[client.QueryClassMachine]["*"] = s
+	})
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{{
@@ -448,7 +452,7 @@ resource "kloudfuse_query_class_defaults" "test" {
   ]
 }
 `,
-			ExpectError: regexp.MustCompile(`(?s)changed from the values Kloudfuse ships with.*terraform import <address> "class-defaults"`),
+			ExpectError: regexp.MustCompile(`(?s)changed since install.*terraform import <address> "class-defaults"`),
 		}, {
 			// Matching the customized values adopts them.
 			Config: providerConfig(ums.URL()) + `
@@ -461,6 +465,29 @@ resource "kloudfuse_query_class_defaults" "test" {
 }
 `,
 			Check: resource.TestCheckResourceAttr(cdAddr, "id", "class-defaults"),
+		}},
+	})
+}
+
+// Defaults a Kloudfuse upgrade retuned (written by a migration, so with no
+// updated_by) aren't a customization: create takes them over.
+func TestQueryClassDefaultsResource_CreateOverRetunedDefaults(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) { f.classDefaults[client.QueryClassMachine]["*"] = qslot("low", 75000) })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: providerConfig(ums.URL()) + `
+resource "kloudfuse_query_class_defaults" "test" {
+  slots = [
+    { class = "interactive", stream = "*", priority = "medium", timeout_ms = 180000 },
+    { class = "machine", stream = "*", priority = "low", timeout_ms = 90000 },
+    { class = "scheduled", stream = "*", priority = "high", timeout_ms = 50000 },
+  ]
+}
+`,
+			Check: expectStrings("rows", ums.defaultRows,
+				"interactive/*=medium,180000", "machine/*=low,90000", "scheduled/*=high,50000"),
 		}},
 	})
 }
