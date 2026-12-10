@@ -19,7 +19,7 @@ type fakeRum struct {
 func (f *fakeUMS) rum() *fakeRum {
 	if f.rumState == nil {
 		f.rumState = &fakeRum{apps: []client.RumApplication{
-			{ID: "app-web-1", Name: "web", Type: "browser"},
+			{ID: "app-web-1", Name: "web", Type: "web"},
 			{ID: "app-ios-1", Name: "mobile", Type: "ios"},
 			{ID: "app-android-1", Name: "mobile", Type: "android"},
 		}}
