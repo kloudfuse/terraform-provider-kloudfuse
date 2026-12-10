@@ -87,6 +87,8 @@ type fakeUMS struct {
 
 	// failMarkerGet makes GETs of this "type/name" marker answer 500.
 	failMarkerGet string
+	// failDetach: a marker DELETE of this "type/name" fails with 500.
+	failDetach string
 	// markAfterGets sets a "type/name" marker once it has been read that many
 	// times (a lock appearing between two reads).
 	markAfterGets map[string]int
@@ -1210,6 +1212,12 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 			http.Error(w, "Failed to read query priority", http.StatusInternalServerError)
 			return
 		}
+		// UMS looks users up by email for a GET (404 if unknown); teams and
+		// service accounts are read by name without a lookup.
+		if _, ok := f.users[strings.ToLower(name)]; entityType == client.EntityTypeUser && !ok {
+			http.Error(w, fmt.Sprintf("User '%s' not found", name), http.StatusNotFound)
+			return
+		}
 		out := struct {
 			EntityType string            `json:"entity_type"`
 			EntityName string            `json:"entity_name"`
@@ -1785,13 +1793,23 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypeFavoriteFacet: true, client.ManagedTypeLookupTable: true,
 	client.ManagedTypeRumApplication: true, client.ManagedTypeRumCustomFacet: true,
 	client.ManagedTypeArchiveConfig: true, client.ManagedTypeLlmModelPrice: true,
-	client.ManagedTypeSavedQuery: true,
+	client.ManagedTypeSavedQuery:         true,
+	client.ManagedTypeQueryClassDefaults: true, client.ManagedTypeQueryPriority: true,
+}
+
+func fakeManagedTypeNames() []string {
+	var out []string
+	for t := range fakeManagedTypes {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
 	key := typ + "/" + name
 	if !fakeManagedTypes[typ] {
-		http.Error(w, "invalid entity type", http.StatusBadRequest)
+		http.Error(w, "invalid entity_type, must be one of: "+strings.Join(fakeManagedTypeNames(), ", "), http.StatusBadRequest)
 		return
 	}
 	switch r.Method {
@@ -1832,6 +1850,10 @@ func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name 
 		_, _ = w.Write([]byte(`{"entity_type":"` + typ + `","entity_name":"` + name + `","managed_by":"terraform"}`))
 	case http.MethodDelete:
 		f.detached = append(f.detached, key)
+		if key == f.failDetach {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
 		if !f.markers[key] {
 			http.Error(w, "not managed", http.StatusNotFound)
 			return

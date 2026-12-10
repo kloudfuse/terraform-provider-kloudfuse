@@ -43,6 +43,9 @@ func TestQueryPriorityResource_Lifecycle(t *testing.T) {
 			if r := rows(); len(r) != 0 {
 				return fmt.Errorf("rows left after destroy: %v", r)
 			}
+			if ums.markers[client.ManagedTypeQueryPriority+"/group:payments"] {
+				return fmt.Errorf("query_priority marker left after destroy")
+			}
 			return nil
 		},
 		Steps: []resource.TestStep{
@@ -54,6 +57,14 @@ func TestQueryPriorityResource_Lifecycle(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(qpAddr, "id", "team/payments"),
 					resource.TestCheckResourceAttr(qpAddr, "slots.#", "3"),
+					// The rows lock by their own key.
+					resource.TestCheckResourceAttr(qpAddr, "managed", "true"),
+					func(*terraform.State) error {
+						if !ums.markers[client.ManagedTypeQueryPriority+"/group:payments"] {
+							return fmt.Errorf("query_priority marker not set: %v", ums.markers)
+						}
+						return nil
+					},
 					expectStrings("rows", rows,
 						"interactive/*=high,60000", "interactive/logs=medium,-", "machine/metrics=low,30000"),
 				),
@@ -217,9 +228,12 @@ func TestQueryClassDefaultsResource_Lifecycle(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		CheckDestroy: func(*terraform.State) error {
-			// Destroy leaves the defaults in place.
+			// Destroy leaves the defaults in place, and unlocks them.
 			if r := ums.defaultRows(); len(r) == 0 {
 				return fmt.Errorf("defaults removed on destroy")
+			}
+			if ums.markers[client.ManagedTypeQueryClassDefaults+"/default"] {
+				return fmt.Errorf("class defaults marker left after destroy")
 			}
 			return nil
 		},
@@ -230,6 +244,13 @@ func TestQueryClassDefaultsResource_Lifecycle(t *testing.T) {
     { class = "interactive", stream = "metrics", priority = "high", timeout_ms = 120000 },`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(cdAddr, "id", "class-defaults"),
+					resource.TestCheckResourceAttr(cdAddr, "managed", "true"),
+					func(*terraform.State) error {
+						if !ums.markers[client.ManagedTypeQueryClassDefaults+"/default"] {
+							return fmt.Errorf("class defaults marker not set: %v", ums.markers)
+						}
+						return nil
+					},
 					expectStrings("defaults", ums.defaultRows,
 						"interactive/*=medium,60000", "interactive/metrics=high,120000",
 						"machine/*=low,120000", "scheduled/*=low,300000"),
@@ -327,6 +348,9 @@ func TestQueryPriorityResource_ReadBackFailureKeepsState(t *testing.T) {
 	cfg := teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "high" },`)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		// The first step fails with only the read error: the state saved
+		// before it has no unknown managed value for Terraform to report too.
+		ErrorCheck: readBackErrorOnly(`Failed to read query priority after update`),
 		CheckDestroy: func(*terraform.State) error {
 			if r := ums.qpRows(client.EntityTypeTeam, "payments"); len(r) != 0 {
 				return fmt.Errorf("rows orphaned after destroy: %v", r)
@@ -335,9 +359,9 @@ func TestQueryPriorityResource_ReadBackFailureKeepsState(t *testing.T) {
 		},
 		Steps: []resource.TestStep{
 			{
-				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
-				Config:      cfg,
-				ExpectError: regexp.MustCompile(`Failed to read query priority after update`),
+				// See ErrorCheck.
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
+				Config:    cfg,
 			},
 			{
 				// Tracked (tainted), so Terraform plans a replace, not a create.
@@ -358,11 +382,14 @@ func TestQueryClassDefaultsResource_ReadBackFailureKeepsState(t *testing.T) {
     { class = "interactive", stream = "metrics", priority = "high", timeout_ms = 120000 },`)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		// The first step fails with only the read error: the state saved
+		// before it has no unknown managed value for Terraform to report too.
+		ErrorCheck: readBackErrorOnly(`Failed to read class defaults after update`),
 		Steps: []resource.TestStep{
 			{
-				PreConfig:   func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
-				Config:      cfg,
-				ExpectError: regexp.MustCompile(`Failed to read class defaults after update`),
+				// See ErrorCheck.
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.failGetAfterPut = true }) },
+				Config:    cfg,
 			},
 			{
 				// Tracked (tainted) despite the failure: Terraform plans a
@@ -586,4 +613,175 @@ func TestTeamRename_WithReferencingQueryPriority(t *testing.T) {
 			},
 		},
 	})
+}
+
+// Rows removed outside Terraform are drift: refresh keeps the resource (with
+// no slots) and doesn't touch the marker, so plan and import never write;
+// the next apply writes the rows back in place.
+func TestQueryPriorityResource_RowsGoneIsDrift(t *testing.T) {
+	ums := newFakeUMS(t)
+	key := client.ManagedTypeQueryPriority + "/group:payments"
+	slots := `
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 60000 },`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: teamQPConfig(ums.URL(), slots)},
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					delete(ums.qp, client.EntityTypeTeam+"|payments")
+					ums.detached = nil
+					ums.mu.Unlock()
+				},
+				Config: teamQPConfig(ums.URL(), slots),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(qpAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectStrings("rows", func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") },
+						"interactive/*=high,60000"),
+					func(*terraform.State) error {
+						ums.mu.Lock()
+						defer ums.mu.Unlock()
+						if len(ums.detached) != 0 {
+							return fmt.Errorf("marker detached outside destroy: %v", ums.detached)
+						}
+						if !ums.markers[key] {
+							return fmt.Errorf("marker gone")
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+// An owner deleted outside Terraform takes its rows with it. The resource
+// stays in state (only Delete removes the lock), so apply says what happened
+// and how to get out; removing the block then destroys it and the lock.
+func TestQueryPriorityResource_OwnerDeletedOutside(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addUser("alice@example.com")
+	key := client.ManagedTypeQueryPriority + "/user:alice@example.com"
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_query_priority" "test" {
+  entity_type = "user"
+  entity_name = "alice@example.com"
+  slots       = [{ class = "interactive", stream = "*", priority = "high" }]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: expectMarked(ums, client.ManagedTypeQueryPriority, "user:alice@example.com")},
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					delete(ums.users, "alice@example.com")
+					delete(ums.qp, client.EntityTypeUser+"|alice@example.com") // UMS DeleteByEntity
+					ums.mu.Unlock()
+				},
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`(?s)No user named "alice@example.com".*deleted outside Terraform.*remove this\s+kloudfuse_query_priority`),
+			},
+			{
+				Config: providerConfig(ums.URL()),
+				Check: func(*terraform.State) error {
+					ums.mu.Lock()
+					defer ums.mu.Unlock()
+					if ums.markers[key] {
+						return fmt.Errorf("marker %s left after the resource was removed", key)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// Create refuses rows or class defaults that already carry the marker:
+// another configuration, workspace or provider alias manages them, and
+// destroying one owner would remove what the other still manages.
+func TestQueryLocks_CreateRefusedWhenAlreadyMarked(t *testing.T) {
+	for _, c := range []struct{ name, key, config string }{
+		{"query priority", client.ManagedTypeQueryPriority + "/group:payments", ""},
+		{"class defaults", client.ManagedTypeQueryClassDefaults + "/default", "defaults"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			config := teamQPConfig(ums.URL(), `
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 60000 },`)
+			if c.config == "defaults" {
+				config = cdConfig(ums.URL(), "")
+			}
+			ums.mu.Lock()
+			ums.markers = map[string]bool{c.key: true}
+			ums.mu.Unlock()
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config:      config,
+					ExpectError: regexp.MustCompile(`(?s)already locked as managed by\s+Terraform.*terraform\s+import`),
+				}},
+			})
+		})
+	}
+}
+
+// A failed detach fails destroy, so the resource stays in state and the next
+// destroy retries (the marker would otherwise outlive Terraform's record).
+func TestQueryLocks_FailedDetachKeepsResource(t *testing.T) {
+	for _, c := range []struct{ name, key, config string }{
+		{"query priority", client.ManagedTypeQueryPriority + "/group:payments", ""},
+		{"class defaults", client.ManagedTypeQueryClassDefaults + "/default", "defaults"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			config := teamQPConfig(ums.URL(), `
+    { class = "interactive", stream = "*", priority = "high", timeout_ms = 60000 },`)
+			if c.config == "defaults" {
+				config = cdConfig(ums.URL(), "")
+			}
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{Config: config},
+					{
+						PreConfig:   func() { ums.mu.Lock(); ums.failDetach = c.key; ums.mu.Unlock() },
+						Config:      config,
+						Destroy:     true,
+						ExpectError: regexp.MustCompile(`Run\s+destroy\s+again`),
+					},
+					{
+						// Still in state, so destroy runs again and now succeeds.
+						PreConfig: func() { ums.mu.Lock(); ums.failDetach = ""; ums.mu.Unlock() },
+						Config:    config,
+						Destroy:   true,
+						Check: func(*terraform.State) error {
+							ums.mu.Lock()
+							defer ums.mu.Unlock()
+							if ums.markers[c.key] {
+								return fmt.Errorf("marker %s left after the retried destroy", c.key)
+							}
+							return nil
+						},
+					},
+				},
+			})
+		})
+	}
+}
+
+// readBackErrorOnly accepts an error that contains msg and not Terraform's
+// "Provider returned invalid result object after apply".
+func readBackErrorOnly(msg string) resource.ErrorCheckFunc {
+	return func(err error) error {
+		text := strings.Join(strings.Fields(err.Error()), " ")
+		if strings.Contains(text, msg) && !strings.Contains(text, "invalid result object") {
+			return nil
+		}
+		return err
+	}
 }

@@ -3,16 +3,16 @@
 page_title: "kloudfuse_query_priority Resource - kloudfuse"
 subcategory: ""
 description: |-
-  Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults).
-  Creating the resource fails if the entity already has rows (set in the UI, say); import them instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects them as an unknown user (unlike kloudfuse_user policies, which can be assigned in advance).
+  Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's kloudfuse_query_class_defaults). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock. If the user, team or service account is deleted outside Terraform, the resource stays and apply fails until it exists again or the resource is removed from the configuration. With create_before_destroy, a replacement for the same entity (-replace) is refused: both instances would hold the same rows.
+  Creating the resource fails if the entity already has rows (set in the UI, say), or if the rows are already locked, that is, managed by another configuration, workspace or provider alias; import them instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects them as an unknown user (unlike kloudfuse_user policies, which can be assigned in advance).
   Kloudfuse's update can set a row's fields but not clear one, so a change that drops a field from an existing row (for example blocked with timeout_ms = 1000 to blocked alone) deletes the row and then writes it again. The second write is retried, but if it still fails the row stays missing, and its values inherited, until the next apply.
 ---
 
 # kloudfuse_query_priority (Resource)
 
-Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`).
+Query priority and timeout set directly on a user, team or service account. The resource owns all of the entity's rows: rows not listed are removed. Values not set here are inherited (a user's own rows, then their teams, then the cluster's `kloudfuse_query_class_defaults`). While Terraform manages them, the rows are locked: the UI can't change that entity's query priority, even when Terraform doesn't manage the user, team or service account itself. Destroying the resource removes the rows and the lock. If the user, team or service account is deleted outside Terraform, the resource stays and apply fails until it exists again or the resource is removed from the configuration. With `create_before_destroy`, a replacement for the same entity (`-replace`) is refused: both instances would hold the same rows.
 
-Creating the resource fails if the entity already has rows (set in the UI, say); import them instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects them as an unknown user (unlike `kloudfuse_user` policies, which can be assigned in advance).
+Creating the resource fails if the entity already has rows (set in the UI, say), or if the rows are already locked, that is, managed by another configuration, workspace or provider alias; import them instead. A user's rows can only be set once the user has signed in at least once: until then Kloudfuse rejects them as an unknown user (unlike `kloudfuse_user` policies, which can be assigned in advance).
 
 Kloudfuse's update can set a row's fields but not clear one, so a change that drops a field from an existing row (for example `blocked` with `timeout_ms = 1000` to `blocked` alone) deletes the row and then writes it again. The second write is retried, but if it still fails the row stays missing, and its values inherited, until the next apply.
 
@@ -47,6 +47,7 @@ resource "kloudfuse_query_priority" "payments" {
 ### Read-Only
 
 - `id` (String) `<entity_type>/<entity_name>`.
+- `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
 
 <a id="nestedatt--slots"></a>
 ### Nested Schema for `slots`
