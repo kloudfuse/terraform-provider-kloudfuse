@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -36,11 +37,13 @@ var (
 	_ resource.ResourceWithValidateConfig = &ContactPointResource{}
 )
 
-// secretSettingKeys are the top-level settings Grafana treats as secret, by
-// integration type (lowercase), from the Secure fields of grafana/alerting's
-// receivers/<type>/v1 schemas (the version Grafana 12.4 uses). Grafana
+// secretSettingKeys are the settings Grafana treats as secret, by
+// integration type (lowercase), as dotted paths into the settings object:
+// the Secure fields of grafana/alerting's receivers/<type>/v1 schemas
+// (GetSecretFieldsPaths, at the commit Grafana v12.4.3 pins). Grafana
 // returns them as [REDACTED], so in `settings` they could never be compared
-// and would sit in state in plain text: they belong in secure_settings.
+// and would sit in state in plain text: they belong in secure_settings,
+// under the same dotted path.
 var secretSettingKeys = map[string][]string{
 	"prometheus-alertmanager": {"basicAuthPassword"},
 	"dingding":                {"url"},
@@ -49,30 +52,64 @@ var secretSettingKeys = map[string][]string{
 	"jira":                    {"user", "password", "api_token"},
 	"kafka":                   {"password"},
 	"line":                    {"token"},
-	"mqtt":                    {"password"},
+	"mqtt":                    {"password", "tlsConfig.caCertificate", "tlsConfig.clientCertificate", "tlsConfig.clientKey"},
 	"oncall":                  {"password", "authorization_credentials"},
 	"opsgenie":                {"apiKey"},
 	"pagerduty":               {"integrationKey"},
 	"pushover":                {"apiToken", "userKey"},
 	"sensugo":                 {"apikey"},
 	"slack":                   {"token", "url"},
-	"sns":                     {"access_key", "secret_key"},
+	"sns":                     {"sigv4.access_key", "sigv4.secret_key"},
 	"telegram":                {"bottoken"},
 	"threema":                 {"api_secret"},
 	"victorops":               {"url"},
 	"webex":                   {"bot_token"},
-	"webhook":                 {"password", "authorization_credentials", "secret"},
-	"wecom":                   {"url", "secret"},
+	"webhook": {"password", "authorization_credentials", "hmacConfig.secret",
+		"tlsConfig.caCertificate", "tlsConfig.clientCertificate", "tlsConfig.clientKey",
+		"http_config.oauth2.client_secret", "http_config.oauth2.tls_config.caCertificate",
+		"http_config.oauth2.tls_config.clientCertificate", "http_config.oauth2.tls_config.clientKey"},
+	"wecom": {"url", "secret"},
 }
 
-// isSecretSetting reports whether key is a secret setting of the type.
-func isSecretSetting(typ, key string) bool {
+// isSecretSetting reports whether the dotted path is a secret setting of
+// the type. Grafana matches settings keys case-insensitively.
+func isSecretSetting(typ, path string) bool {
 	for _, k := range secretSettingKeys[strings.ToLower(typ)] {
-		if k == key {
+		if strings.EqualFold(k, path) {
 			return true
 		}
 	}
 	return false
+}
+
+// settingPaths calls fn with the dotted path of every value in settings,
+// objects included, outermost first.
+func settingPaths(settings map[string]any, prefix string, fn func(path string, v any)) {
+	for k, v := range settings {
+		p := prefix + k
+		fn(p, v)
+		if m, ok := v.(map[string]any); ok {
+			settingPaths(m, p+".", fn)
+		}
+	}
+}
+
+// setSettingPath sets the value at a dotted path, creating the objects on
+// the way; it does nothing when a non-object is in the way.
+func setSettingPath(settings map[string]any, path string, v any) {
+	parts := strings.Split(path, ".")
+	for _, p := range parts[:len(parts)-1] {
+		next, ok := settings[p].(map[string]any)
+		if !ok {
+			if _, set := settings[p]; set {
+				return
+			}
+			next = map[string]any{}
+			settings[p] = next
+		}
+		settings = next
+	}
+	settings[parts[len(parts)-1]] = v
 }
 
 // NewContactPointResource returns the kloudfuse_contact_point resource.
@@ -141,7 +178,10 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 			"routed": schema.BoolAttribute{
 				MarkdownDescription: "Whether the contact point's route is in the notification policy tree as " +
 					"configured. Reads `false` when the route was removed or changed outside Terraform (for " +
-					"example by a UI save of another contact point racing this one); the next apply restores it.",
+					"example by a UI save of another contact point racing this one); the next apply restores it. " +
+					"Contact points in one Terraform run update the tree one at a time, but separate runs (two " +
+					"workspaces or configurations applying at once) aren't serialized: one can overwrite the " +
+					"other's route change, which then shows here.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.Bool{planManagedTrue{}},
 			},
@@ -157,7 +197,10 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 								"to one existing integration (useful for two integrations of the same type whose " +
 								"secrets aren't in the configuration), or to choose a new integration's uid. When " +
 								"it isn't set, blocks are matched to the existing integrations by type, preferring " +
-								"one whose settings match, not by position; see the resource description.",
+								"one whose settings match, not by position; see the resource description. When a " +
+								"block's settings don't single out one integration of its type (say, one of two " +
+								"Slack integrations removed and the other's settings changed), the plan fails and " +
+								"asks for `uid` rather than guess.",
 							Optional:      true,
 							Computed:      true,
 							PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -184,7 +227,12 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 						"secure_settings": schema.MapAttribute{
 							MarkdownDescription: "Secret settings (webhook URLs, tokens, passwords), merged into " +
 								"`settings` when written. Grafana never returns them, so changes made outside " +
-								"Terraform aren't detected. Removing a key here leaves the stored secret in place.",
+								"Terraform aren't detected. Removing a key here leaves the stored secret in place. " +
+								"A secret inside an object takes its dotted path as the key (a webhook's " +
+								"`tlsConfig.clientKey`, `hmacConfig.secret` or `http_config.oauth2.client_secret`, " +
+								"SNS's `sigv4.secret_key`). Keep those here for as long as they're needed: Grafana " +
+								"(12.4) keeps a stored secret on an update only when it's a top-level setting, so an " +
+								"update without a nested one clears it.",
 							ElementType: types.StringType,
 							Optional:    true,
 							Sensitive:   true,
@@ -206,7 +254,7 @@ func (r *ContactPointResource) ModifyPlan(ctx context.Context, req resource.Modi
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_contact_point", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_contact_point", req, resp)
 	// id follows name.
 	var name types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &name)...)
@@ -248,14 +296,25 @@ var integrationUIDRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
 //
 //  1. a block that sets uid takes that integration (which must have the
 //     same type; a uid not in state is a new integration created with it);
-//  2. a block takes the first unpaired integration of its type whose
-//     settings are the block's, and whose secure_settings (as configured
-//     earlier) match the block's; then, the same with settings that carry
-//     every key the block sets with the same value;
-//  3. a block takes the first unpaired integration of its type, in state
-//     order.
+//  2. an unchanged block takes the first unpaired integration of its type
+//     whose settings are exactly the block's, and whose secure_settings (as
+//     configured earlier) match the block's: the integration's settings
+//     stay as they are, so no secret goes with other settings;
+//  3. any other block takes the integration of its type that shares the
+//     most settings values with it (see sharedSettings), when that
+//     integration is the block's only best one and the block is the
+//     integration's only best one;
+//  4. the one block of a type left takes the one integration of that type
+//     left (an edit of it).
 //
-// Integrations left unpaired are deleted by the apply.
+// Anything else is a guess: a block left with more than one integration of
+// its type to choose from (say, one of two Slack integrations removed and
+// the other's settings edited), or one integration left for more than one
+// block. Pairing the wrong one would write the block's settings onto an
+// integration whose stored secrets then go with them, while the plan shows
+// only a settings change. So the plan fails and asks for `uid` instead.
+// Blocks of a type with no integration left are created; integrations left
+// unpaired are deleted by the apply.
 func pairIntegrations(config, state []IntegrationModel) ([]types.String, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	out := make([]types.String, len(config))
@@ -288,32 +347,132 @@ func pairIntegrations(config, state []IntegrationModel) ([]types.String, diag.Di
 			}
 		}
 	}
-	pick := func(match func(c, st IntegrationModel) bool) {
-		for i, c := range config {
-			if done[i] {
-				continue
-			}
-			for j, st := range state {
-				if used[j] || st.UID.IsNull() || st.UID.IsUnknown() ||
-					!strings.EqualFold(st.Type.ValueString(), c.Type.ValueString()) || !match(c, st) {
-					continue
-				}
+	// candidate: state integration j is unpaired and of block c's type.
+	candidate := func(c IntegrationModel, j int) bool {
+		st := state[j]
+		return !used[j] && !st.UID.IsNull() && !st.UID.IsUnknown() &&
+			strings.EqualFold(st.Type.ValueString(), c.Type.ValueString())
+	}
+	for i, c := range config {
+		if done[i] {
+			continue
+		}
+		for j, st := range state {
+			if candidate(c, j) && sameSettings(c, st) && sameSecureSettings(c, st) {
 				used[j], done[i] = true, true
 				out[i] = st.UID
 				break
 			}
 		}
 	}
-	pick(func(c, st IntegrationModel) bool { return sameSettings(c, st, true) && sameSecureSettings(c, st) })
-	pick(func(c, st IntegrationModel) bool { return sameSettings(c, st, false) && sameSecureSettings(c, st) })
-	pick(func(c, st IntegrationModel) bool { return true })
+	for progress := true; progress; {
+		progress = false
+		for i, c := range config {
+			if done[i] {
+				continue
+			}
+			best, bestScore, tie := -1, 0, false
+			for j := range state {
+				if !candidate(c, j) {
+					continue
+				}
+				switch score := sharedSettings(c, state[j]); {
+				case score > bestScore:
+					best, bestScore, tie = j, score, false
+				case score == bestScore && score > 0:
+					tie = true
+				}
+			}
+			if best < 0 || tie {
+				continue
+			}
+			unique := true
+			for k, other := range config {
+				if k != i && !done[k] && candidate(other, best) && sharedSettings(other, state[best]) >= bestScore {
+					unique = false
+					break
+				}
+			}
+			if unique {
+				used[best], done[i] = true, true
+				out[i] = state[best].UID
+				progress = true
+			}
+		}
+	}
+	// What's left, by type.
+	blocksOf, leftOf := map[string][]int{}, map[string][]int{}
+	var typeOrder []string
+	for i, c := range config {
+		if done[i] {
+			continue
+		}
+		t := strings.ToLower(c.Type.ValueString())
+		if _, seen := blocksOf[t]; !seen {
+			typeOrder = append(typeOrder, t)
+		}
+		blocksOf[t] = append(blocksOf[t], i)
+	}
+	for _, t := range typeOrder {
+		blocks := blocksOf[t]
+		for j := range state {
+			if candidate(config[blocks[0]], j) {
+				leftOf[t] = append(leftOf[t], j)
+			}
+		}
+		left := leftOf[t]
+		switch {
+		case len(left) == 0:
+			// created
+		case len(blocks) == 1 && len(left) == 1:
+			used[left[0]] = true
+			out[blocks[0]] = state[left[0]].UID
+		default:
+			uids := make([]string, len(left))
+			for n, j := range left {
+				uids[n] = strconv.Quote(state[j].UID.ValueString())
+			}
+			for _, i := range blocks {
+				diags.AddAttributeError(path.Root("integration").AtListIndex(i).AtName("uid"),
+					"Can't tell which integration this block updates",
+					fmt.Sprintf("This %s block could update any of the existing %s integrations %s: its settings "+
+						"don't match one of them. Updating the wrong one would keep that integration's stored "+
+						"secrets (a webhook URL or token not in the configuration) with this block's settings. "+
+						"Set `uid` to the integration this block updates (`terraform state show` lists them), or "+
+						"to a new uid to create a new integration.", config[i].Type.ValueString(),
+						config[i].Type.ValueString(), strings.Join(uids, ", ")))
+			}
+		}
+	}
 	return out, diags
 }
 
-// sameSettings: every key the block's settings set has that value in the
-// integration's settings as last read, and (exact) no other key is set
-// there. Unknown settings never match.
-func sameSettings(c, st IntegrationModel, exact bool) bool {
+// sharedSettings counts the settings keys the block sets to the value the
+// integration has as last read, plus one when the block sets
+// secure_settings and they are the ones state recorded for it.
+func sharedSettings(c, st IntegrationModel) int {
+	n := 0
+	if !c.Settings.IsUnknown() && !c.Settings.IsNull() {
+		var want, have map[string]any
+		if json.Unmarshal([]byte(c.Settings.ValueString()), &want) == nil &&
+			json.Unmarshal([]byte(st.Settings.ValueString()), &have) == nil {
+			for k, v := range want {
+				if hv, ok := have[k]; ok && reflect.DeepEqual(normalizeJSON(v), normalizeJSON(hv)) {
+					n++
+				}
+			}
+		}
+	}
+	if !c.SecureSettings.IsNull() && !c.SecureSettings.IsUnknown() && len(c.SecureSettings.Elements()) > 0 &&
+		c.SecureSettings.Equal(st.SecureSettings) {
+		n++
+	}
+	return n
+}
+
+// sameSettings: the block's settings are the integration's settings as last
+// read (same keys, same values). Unknown settings never match.
+func sameSettings(c, st IntegrationModel) bool {
 	if c.Settings.IsUnknown() {
 		return false
 	}
@@ -322,7 +481,7 @@ func sameSettings(c, st IntegrationModel, exact bool) bool {
 		json.Unmarshal([]byte(st.Settings.ValueString()), &have) != nil {
 		return false
 	}
-	if exact && len(want) != len(have) {
+	if len(want) != len(have) {
 		return false
 	}
 	for k, v := range want {
@@ -342,14 +501,30 @@ func sameSecureSettings(c, st IntegrationModel) bool {
 	return c.SecureSettings.Equal(st.SecureSettings)
 }
 
-// ValidateConfig refuses a known secret in `settings` (see
-// secretSettingKeys): it would show as a change on every plan, and sit in
-// state in plain text.
+// ValidateConfig refuses two blocks with one uid, and a known secret in
+// `settings` (see secretSettingKeys): it would show as a change on every
+// plan, and sit in state in plain text.
 func (r *ContactPointResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var integrations []IntegrationModel
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("integration"), &integrations)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	// One block per uid: two would both update (or create) the same
+	// integration, the last one winning.
+	firstWithUID := map[string]int{}
+	for i, m := range integrations {
+		if m.UID.IsNull() || m.UID.IsUnknown() {
+			continue
+		}
+		uid := m.UID.ValueString()
+		if first, dup := firstWithUID[uid]; dup {
+			resp.Diagnostics.AddAttributeError(path.Root("integration").AtListIndex(i).AtName("uid"),
+				"Duplicate integration uid",
+				fmt.Sprintf("Integration blocks %d and %d both have uid %q; each integration has one block.", first+1, i+1, uid))
+			continue
+		}
+		firstWithUID[uid] = i
 	}
 	for i, m := range integrations {
 		if m.Type.IsNull() || m.Type.IsUnknown() || m.Settings.IsNull() || m.Settings.IsUnknown() {
@@ -360,11 +535,11 @@ func (r *ContactPointResource) ValidateConfig(ctx context.Context, req resource.
 			continue // jsonObject reports it
 		}
 		var keys []string
-		for k := range settings {
-			if isSecretSetting(m.Type.ValueString(), k) {
-				keys = append(keys, k)
+		settingPaths(settings, "", func(p string, _ any) {
+			if isSecretSetting(m.Type.ValueString(), p) {
+				keys = append(keys, p)
 			}
-		}
+		})
 		if len(keys) == 0 {
 			continue
 		}
@@ -451,7 +626,7 @@ func (r *ContactPointResource) Read(ctx context.Context, req resource.ReadReques
 	if name == "" {
 		name = state.ID.ValueString()
 	}
-	server, err := r.client.ListContactPointIntegrations(ctx, name)
+	server, err := r.integrationsOf(ctx, name, getPendingRename(ctx, req.Private.GetKey))
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read contact point", err.Error())
 		return
@@ -505,8 +680,9 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 	// integrations were renamed, then relabelling or retiring the old route
 	// failed; see failAfterRename).
 	var routeFrom []string
-	if p := getPendingRename(ctx, req.Private.GetKey); p != nil && p.From != to {
-		routeFrom = append(routeFrom, p.From)
+	pending := getPendingRename(ctx, req.Private.GetKey)
+	if pending != nil && pending.From != to {
+		routeFrom = append(routeFrom, pending.From)
 	}
 	if renaming {
 		routeFrom = append(routeFrom, from)
@@ -565,8 +741,9 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 		}
 	}
 
-	// Current integrations, to keep secrets the configuration doesn't mention.
-	current, err := r.client.ListContactPointIntegrations(ctx, from)
+	// Current integrations, to keep secrets the configuration doesn't mention
+	// (with those an unfinished rename left under the old name).
+	current, err := r.integrationsOf(ctx, from, pending)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read contact point", err.Error())
 		return
@@ -619,8 +796,24 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 			}
 		}
 		if len(failed) > 0 {
-			return fmt.Sprintf("%s. Undoing the partial rename also failed for integrations %s: the contact point is "+
-				"split between %q and %q until the next apply.", cause, strings.Join(failed, ", "), from, to)
+			// Split between the two names: track it under the new one, with the
+			// old one pending, so Read finds the integrations under either name
+			// and the next apply finishes the rename (as after a routing
+			// failure). Blocks not written yet have no integration to track.
+			saved := plan
+			saved.Integrations = nil
+			for _, m := range plan.Integrations {
+				if !m.UID.IsUnknown() && !m.UID.IsNull() {
+					saved.Integrations = append(saved.Integrations, m)
+				}
+			}
+			saved.Routed, saved.Managed = types.BoolValue(false), types.BoolValue(false)
+			raw, _ := json.Marshal(pendingRename{From: from, To: to})
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, raw)...)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &saved)...)
+			return fmt.Sprintf("%s. Undoing the partial rename also failed for integrations %s, so the contact point is "+
+				"split between %q and %q. Terraform now tracks it under %q; the next apply finishes the rename.",
+				cause, strings.Join(failed, ", "), from, to, to)
 		}
 		return fmt.Sprintf("%s. The rename was undone; %q is unchanged.", cause, from)
 	}
@@ -694,13 +887,20 @@ func (r *ContactPointResource) Update(ctx context.Context, req resource.UpdateRe
 			return
 		}
 	}
-	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, nil)...)
 	for _, uid := range removed {
 		if err := r.client.DeleteContactPointIntegration(ctx, uid); err != nil && !client.IsNotFound(err) {
+			if len(routeFrom) > 0 {
+				// A removed integration still carries the old name (it wasn't
+				// renamed): keep that name pending so Read lists it and the
+				// next apply deletes it.
+				raw, _ := json.Marshal(pendingRename{From: routeFrom[len(routeFrom)-1], To: to})
+				resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, raw)...)
+			}
 			failAfterRename(true, "Failed to delete contact point integration", err.Error())
 			return
 		}
 	}
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyPendingRename, nil)...)
 	if len(routeFrom) == 0 {
 		if err := r.upsertRoute(ctx, to, mutes); err != nil {
 			failAfterRename(false, "Failed to write the contact point's route", err.Error())
@@ -752,7 +952,7 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 
-	server, err := r.client.ListContactPointIntegrations(ctx, name)
+	server, err := r.integrationsOf(ctx, name, getPendingRename(ctx, req.Private.GetKey))
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read contact point", err.Error())
 		return
@@ -789,6 +989,31 @@ func (r *ContactPointResource) Delete(ctx context.Context, req resource.DeleteRe
 			return
 		}
 	}
+}
+
+// integrationsOf lists the contact point's integrations: those named name
+// and, after a rename that didn't finish (p), any still under the old name
+// (not renamed back by a failed undo, or removed from the configuration but
+// not yet deleted).
+func (r *ContactPointResource) integrationsOf(ctx context.Context, name string, p *pendingRename) ([]client.ContactPointIntegration, error) {
+	out, err := r.client.ListContactPointIntegrations(ctx, name)
+	if err != nil || p == nil || p.From == name {
+		return out, err
+	}
+	old, err := r.client.ListContactPointIntegrations(ctx, p.From)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, ci := range out {
+		seen[ci.UID] = true
+	}
+	for _, ci := range old {
+		if !seen[ci.UID] {
+			out = append(out, ci)
+		}
+	}
+	return out, nil
 }
 
 func (r *ContactPointResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -903,7 +1128,7 @@ func buildIntegration(name string, m IntegrationModel, stored map[string]any) (c
 	if !m.SecureSettings.IsNull() && !m.SecureSettings.IsUnknown() {
 		for k, v := range m.SecureSettings.Elements() {
 			if s, ok := v.(types.String); ok && !s.IsNull() {
-				settings[k] = s.ValueString()
+				setSettingPath(settings, k, s.ValueString())
 			}
 		}
 	}
@@ -963,13 +1188,7 @@ func mergeIntegrations(prior []IntegrationModel, server []client.ContactPointInt
 // readSettings returns prior when every key it sets still has that value on
 // the server; otherwise the server's non-secret settings as JSON.
 func readSettings(prior string, server map[string]any, secure map[string]bool, diags *diag.Diagnostics) string {
-	visible := map[string]any{}
-	for k, v := range server {
-		if secure[k] || v == client.RedactedValue {
-			continue
-		}
-		visible[k] = v
-	}
+	visible := withoutSecrets(server, secure, "")
 	if prior != "" {
 		var want map[string]any
 		if err := json.Unmarshal([]byte(prior), &want); err == nil {
@@ -991,6 +1210,27 @@ func readSettings(prior string, server map[string]any, secure map[string]bool, d
 		return prior
 	}
 	return string(b)
+}
+
+// withoutSecrets copies settings without the redacted values and the paths
+// secure_settings sets, at any depth. An object left empty by that is
+// dropped (a webhook's tlsConfig holding only its client key, say).
+func withoutSecrets(settings map[string]any, secure map[string]bool, prefix string) map[string]any {
+	out := map[string]any{}
+	for k, v := range settings {
+		if secure[prefix+k] || v == client.RedactedValue {
+			continue
+		}
+		if m, ok := v.(map[string]any); ok && len(m) > 0 {
+			rest := withoutSecrets(m, secure, prefix+k+".")
+			if len(rest) == 0 {
+				continue
+			}
+			v = rest
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // normalizeJSON round-trips a value through JSON so numbers and nested types
