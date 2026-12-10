@@ -154,7 +154,7 @@ func (r *TeamResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 	if req.Plan.Raw.IsNull() {
 		return // destroy: always allowed
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_team", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_team", req, resp)
 	if resp.Diagnostics.HasError() || req.State.Raw.IsNull() {
 		return
 	}

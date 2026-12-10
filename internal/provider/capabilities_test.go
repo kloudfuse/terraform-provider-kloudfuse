@@ -14,7 +14,10 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
 
 const policyCfg = `
@@ -170,6 +173,51 @@ resource "kloudfuse_team" "test" {
 				// Re-enable so the test can destroy the team.
 				PreConfig: func() { ums.set(func(f *fakeUMS) { f.capsUnavailable = nil }) },
 				Config:    cfg("a@example.com"),
+			},
+		},
+	})
+}
+
+// A detached (or just imported) resource whose type becomes unavailable plans
+// as a no-op with a warning: the lock is left off rather than refusing the
+// plan for "managed = false -> true". Once the type is back, the plan locks it.
+func TestAvailability_UnlockedNoOpPlanWarnsWhenUnavailable(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_team" "test" {
+  name = "t"
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() {
+					ums.detachMarker(client.ManagedTypeGroup, "t")
+					ums.set(func(f *fakeUMS) { f.capsUnavailable = map[string]string{"kloudfuse_team": "disabled"} })
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kloudfuse_team.test", plancheck.ResourceActionNoop),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("kloudfuse_team.test", "managed", "false"),
+					func(*terraform.State) error {
+						if ums.isMarked(client.ManagedTypeGroup, "t") {
+							return fmt.Errorf("team was locked while its type was unavailable")
+						}
+						return nil
+					},
+				),
+			},
+			{
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.capsUnavailable = nil }) },
+				Config:    cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kloudfuse_team.test", plancheck.ResourceActionUpdate),
+				}},
+				Check: expectMarked(ums, client.ManagedTypeGroup, "t"),
 			},
 		},
 	})
