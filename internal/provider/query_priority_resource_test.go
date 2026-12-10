@@ -75,6 +75,28 @@ func TestQueryPriorityResource_Lifecycle(t *testing.T) {
 	}
 }
 
+// Clearing a field deletes the row and writes it again (a merge PUT can't
+// clear one). The rewrite is retried, so a transient error doesn't leave a
+// blocked row deleted.
+func TestQueryPriorityResource_ClearFieldRewriteRetried(t *testing.T) {
+	ums := newFakeUMS(t)
+	rows := func() []string { return ums.qpRows(client.EntityTypeTeam, "payments") }
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "blocked", timeout_ms = 1000 },`),
+				Check:  expectStrings("rows", rows, "interactive/*=blocked,1000"),
+			},
+			{
+				PreConfig: func() { ums.set(func(f *fakeUMS) { f.dropWritePuts = 1 }) },
+				Config:    teamQPConfig(ums.URL(), `{ class = "interactive", stream = "*", priority = "blocked" },`),
+				Check:     expectStrings("rows", rows, "interactive/*=blocked,-"),
+			},
+		},
+	})
+}
+
 // A row added outside Terraform is drift: the next apply removes it.
 func TestQueryPriorityResource_DriftRemoved(t *testing.T) {
 	ums := newFakeUMS(t)

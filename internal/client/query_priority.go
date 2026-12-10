@@ -83,6 +83,14 @@ func (c *Client) UpdateQueryPriority(ctx context.Context, entityType, entityName
 	return c.DoOnce(ctx, http.MethodPut, queryPriorityPath(entityType, entityName), nil, update, nil)
 }
 
+// RewriteQueryPriority is UpdateQueryPriority with automatic retries, for
+// the write that follows a delete PUT (rows that lose a field are deleted,
+// then written again). Until it lands the rows are missing, so it's worth
+// retrying, and it's safe to: every slot carries absolute values.
+func (c *Client) RewriteQueryPriority(ctx context.Context, entityType, entityName string, update QuerySlotsUpdate) error {
+	return c.Put(ctx, queryPriorityPath(entityType, entityName), update, nil)
+}
+
 const classDefaultsPath = "/rbac/admin/class-defaults"
 
 // GetClassDefaults returns the cluster-wide class defaults.

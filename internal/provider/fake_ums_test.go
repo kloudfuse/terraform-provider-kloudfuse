@@ -44,6 +44,9 @@ type fakeUMS struct {
 	// losePutResponse makes the next query-priority or class-defaults PUT
 	// take effect but answer 503 (a lost response).
 	losePutResponse bool
+	// dropWritePuts makes the next n query-priority PUTs that delete nothing
+	// fail with 503 before taking effect (a transient error).
+	dropWritePuts int
 
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
@@ -878,6 +881,17 @@ func (f *fakeUMS) tokenID(saName, tokenName string) int64 {
 	return 0
 }
 
+func hasDelete(u client.QuerySlotsUpdate) bool {
+	for _, streams := range u {
+		for _, slot := range streams {
+			if slot == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func qslot(priority string, timeout int64) client.QuerySlot {
 	return client.QuerySlot{Priority: &priority, TimeoutMs: &timeout}
 }
@@ -922,6 +936,11 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 		var req client.QuerySlotsUpdate
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid request payload", http.StatusBadRequest)
+			return
+		}
+		if f.dropWritePuts > 0 && !hasDelete(req) {
+			f.dropWritePuts--
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		if f.qp[key] == nil {
