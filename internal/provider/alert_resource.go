@@ -989,12 +989,20 @@ func (r *AlertResource) deleteRule(ctx context.Context, uid string) error {
 	return r.client.DeleteAlertRuleByUID(ctx, uid)
 }
 
-// removeRules takes the alert's rules out of a group that isn't (or is no
-// longer) its own: the whole group when only they are in it.
-func (r *AlertResource) removeRules(ctx context.Context, folderUID, group string, uids ...string) error {
+// removeRules takes the alert's rules out of a group: the whole group when
+// only they are in it. Besides uids, a rule there whose parentRuleUid is
+// parent is the alert's too: a warning added in the alert editor, which has
+// a uid of its own the state doesn't know.
+func (r *AlertResource) removeRules(ctx context.Context, folderUID, group, parent string, uids ...string) error {
 	g, err := r.client.GetRulerGroup(ctx, folderUID, group)
 	if err != nil || g == nil {
 		return err
+	}
+	uids = append([]string(nil), uids...)
+	for _, rule := range g.Rules {
+		if rule.Annotations["parentRuleUid"] == parent && !contains(uids, rule.GrafanaAlert.UID) {
+			uids = append(uids, rule.GrafanaAlert.UID)
+		}
 	}
 	if len(foreignRules(g, uids...)) == 0 {
 		return r.client.DeleteRuleGroup(ctx, folderUID, group)
@@ -1294,7 +1302,7 @@ func (r *AlertResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	// A folder move (or a group change made in the editor) leaves the old
 	// group behind when Grafana didn't move the rules with the write.
 	if current != nil && (current.FolderUID != s.FolderUID || current.RuleGroup != alerts.GroupName(uid)) {
-		if err := r.removeRules(ctx, current.FolderUID, current.RuleGroup, ours...); err != nil {
+		if err := r.removeRules(ctx, current.FolderUID, current.RuleGroup, uid, ours...); err != nil {
 			resp.Diagnostics.AddError("Failed to clean up the alert's previous rule group", err.Error())
 			return
 		}
@@ -1331,7 +1339,7 @@ func (r *AlertResource) Delete(ctx context.Context, req resource.DeleteRequest, 
 	if main != nil {
 		folder, group = main.FolderUID, main.RuleGroup
 	}
-	if err := r.removeRules(ctx, folder, group, ours...); err != nil {
+	if err := r.removeRules(ctx, folder, group, uid, ours...); err != nil {
 		resp.Diagnostics.AddError("Failed to delete alert", err.Error())
 		return
 	}

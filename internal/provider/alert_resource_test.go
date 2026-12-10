@@ -1253,6 +1253,97 @@ func TestAlert_UIWarningChildIsOwned(t *testing.T) {
 	})
 }
 
+// A warning added in the alert editor goes with the alert on destroy.
+func TestAlert_UIWarningChildDeletedOnDestroy(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	cfg := alertConfig(ums.URL(), `
+  uid    = "kdel"
+  title  = "T"
+  folder = "f1"
+  metrics { query = "up" }
+  condition { threshold = 1 }
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if ums.alertRule("ui-made-w") != nil {
+				return fmt.Errorf("UI-added warning rule left behind")
+			}
+			if got := ums.rulesInGroup("f1", "tf_kdel"); len(got) != 0 {
+				return fmt.Errorf("tf_kdel = %v", got)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						w, _ := deepCopyJSON(n.ruleByUID("kdel")).(map[string]any)
+						w["uid"], w["title"] = "ui-made-w", "T [Warning]"
+						ann, _ := w["annotations"].(map[string]any)
+						ann["parentRuleUid"] = "kdel"
+						n.rules = append(n.rules, w)
+					})
+				},
+				RefreshState:       true,
+				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+// A UI save that adds a warning and changes "Evaluate every" moves the
+// alert to another group; the next apply brings the main rule back and
+// removes the UI-added warning from the group it was left in.
+func TestAlert_UIWarningChildInMovedGroupIsRemoved(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "Team A")
+	cfg := alertConfig(ums.URL(), `
+  uid    = "kmv"
+  title  = "T"
+  folder = "f1"
+  metrics { query = "up" }
+  condition { threshold = 1 }
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() {
+					ums.addForeignRule("Team_A_5m", "other", "Other", map[string]any{})
+					ums.withNotif(func(n *fakeNotifications) {
+						main := n.ruleByUID("kmv")
+						main["ruleGroup"] = "Team_A_5m"
+						w, _ := deepCopyJSON(main).(map[string]any)
+						w["uid"], w["title"] = "ui-made-w", "T [Warning]"
+						ann, _ := w["annotations"].(map[string]any)
+						ann["parentRuleUid"] = "kmv"
+						n.rules = append(n.rules, w)
+						delete(n.alerts().intervals, alertGroupKey{"f1", "tf_kmv"})
+					})
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					expectChange("in_sync", false, true),
+				}},
+				Check: func(*terraform.State) error {
+					if got := ums.rulesInGroup("f1", "tf_kmv"); len(got) != 1 || got[0] != "kmv" {
+						return fmt.Errorf("tf_kmv = %v", got)
+					}
+					if got := ums.rulesInGroup("f1", "Team_A_5m"); len(got) != 1 || got[0] != "other" {
+						return fmt.Errorf("Team_A_5m = %v", got)
+					}
+					return nil
+				},
+			},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
 // An alert a newer editor saved reads as out of sync instead of failing
 // the plan; the next apply writes it back.
 func TestAlert_NewerEditorVersionOnManagedAlert(t *testing.T) {
