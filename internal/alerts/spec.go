@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/prometheus/common/model"
 )
 
 // Spec is one alert as the provider's schema describes it.
@@ -280,6 +282,14 @@ func (s Spec) Validate() []error {
 		}
 		if contains(s.ContactPoints, ns.Receiver) {
 			add("notification_settings.receiver: %q is also in contact_points; the receiver is notified directly, so don't also select it by label", ns.Receiver)
+		}
+		for _, d := range []struct{ name, v string }{{"group_wait", ns.GroupWait}, {"group_interval", ns.GroupInterval}, {"repeat_interval", ns.RepeatInterval}} {
+			if d.v == "" {
+				continue
+			}
+			if _, err := model.ParseDuration(d.v); err != nil {
+				add("notification_settings.%s: %q isn't a duration such as 30s, 5m or 1h30m", d.name, d.v)
+			}
 		}
 	}
 	if m := s.MissingSeriesEvalsToResolve; m != nil && *m < 1 {
