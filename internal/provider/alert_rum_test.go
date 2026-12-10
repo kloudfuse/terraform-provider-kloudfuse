@@ -39,7 +39,7 @@ data "kloudfuse_rum_application" "x" {
 				Config: ds("web"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("data.kloudfuse_rum_application.x", "id", "app-web-1"),
-					resource.TestCheckResourceAttr("data.kloudfuse_rum_application.x", "type", "browser"),
+					resource.TestCheckResourceAttr("data.kloudfuse_rum_application.x", "type", "web"),
 				),
 			},
 			{Config: ds("mobile"), ExpectError: regexp.MustCompile(`(?s)2 RUM applications are named "mobile".*id app-android-1, type android.*id app-ios-1, type ios`)},
