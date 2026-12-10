@@ -172,7 +172,7 @@ func (r *QueryPriorityResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_query_priority", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_query_priority", req, resp)
 }
 
 func (r *QueryPriorityResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
