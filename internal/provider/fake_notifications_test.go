@@ -15,8 +15,10 @@ import (
 // UMS's /grafana proxy, with the behaviours the provider depends on:
 //
 //   - secret settings (secretSettingKeys, per type, from Grafana's schemas)
-//     come back as [REDACTED], and writing [REDACTED] keeps
-//     the stored value;
+//     come back as [REDACTED], at any depth; writing [REDACTED] keeps the
+//     stored value of a top-level secret only (Grafana 12.4's
+//     UpdateContactPoint looks the dotted path up as one key), so a nested
+//     one is stored as the literal [REDACTED];
 //   - renaming a receiver repoints routes at the new name but keeps their
 //     label matchers;
 //   - a receiver a route still names, or a mute timing a route uses, can't
@@ -156,14 +158,36 @@ func (f *fakeUMS) serveProvisioning(w http.ResponseWriter, r *http.Request, seg 
 
 func (n *fakeNotifications) redacted(ci *client.ContactPointIntegration) client.ContactPointIntegration {
 	out := *ci
-	out.Settings = map[string]any{}
-	for k, v := range ci.Settings {
-		if isSecretSetting(ci.Type, k) {
-			v = client.RedactedValue
+	out.Settings = deepCopySettings(ci.Settings)
+	for _, p := range secretSettingKeys[strings.ToLower(ci.Type)] {
+		if v, ok := settingAt(out.Settings, p); ok {
+			if str, isStr := v.(string); isStr && str != "" {
+				setSettingPath(out.Settings, p, client.RedactedValue)
+			}
 		}
-		out.Settings[k] = v
 	}
 	return out
+}
+
+func deepCopySettings(in map[string]any) map[string]any {
+	b, _ := json.Marshal(in)
+	out := map[string]any{}
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+// settingAt returns the value at a dotted path.
+func settingAt(settings map[string]any, path string) (any, bool) {
+	parts := strings.Split(path, ".")
+	for _, p := range parts[:len(parts)-1] {
+		next, ok := settings[p].(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		settings = next
+	}
+	v, ok := settings[parts[len(parts)-1]]
+	return v, ok
 }
 
 func (n *fakeNotifications) integration(uid string) *client.ContactPointIntegration {
@@ -184,18 +208,21 @@ func (n *fakeNotifications) receiverExists(name string) bool {
 	return false
 }
 
-// keepSecrets replaces [REDACTED] with the stored value and records secrets.
+// keepSecrets replaces a top-level [REDACTED] secret with the stored value
+// and records secrets.
 func (n *fakeNotifications) keepSecrets(in *client.ContactPointIntegration, stored *client.ContactPointIntegration) {
-	for k, v := range in.Settings {
-		if v == client.RedactedValue {
+	for _, p := range secretSettingKeys[strings.ToLower(in.Type)] {
+		v, ok := settingAt(in.Settings, p)
+		if !ok {
+			continue
+		}
+		if v == client.RedactedValue && !strings.Contains(p, ".") {
 			if stored != nil {
-				in.Settings[k] = stored.Settings[k]
+				in.Settings[p] = stored.Settings[p]
 			}
 			continue
 		}
-		if isSecretSetting(in.Type, k) {
-			n.secretsWritten[in.Name+"/"+k] = fmt.Sprint(v)
-		}
+		n.secretsWritten[in.Name+"/"+p] = fmt.Sprint(v)
 	}
 }
 

@@ -37,11 +37,13 @@ var (
 	_ resource.ResourceWithValidateConfig = &ContactPointResource{}
 )
 
-// secretSettingKeys are the top-level settings Grafana treats as secret, by
-// integration type (lowercase), from the Secure fields of grafana/alerting's
-// receivers/<type>/v1 schemas (the version Grafana 12.4 uses). Grafana
+// secretSettingKeys are the settings Grafana treats as secret, by
+// integration type (lowercase), as dotted paths into the settings object:
+// the Secure fields of grafana/alerting's receivers/<type>/v1 schemas
+// (GetSecretFieldsPaths, at the commit Grafana v12.4.3 pins). Grafana
 // returns them as [REDACTED], so in `settings` they could never be compared
-// and would sit in state in plain text: they belong in secure_settings.
+// and would sit in state in plain text: they belong in secure_settings,
+// under the same dotted path.
 var secretSettingKeys = map[string][]string{
 	"prometheus-alertmanager": {"basicAuthPassword"},
 	"dingding":                {"url"},
@@ -50,30 +52,64 @@ var secretSettingKeys = map[string][]string{
 	"jira":                    {"user", "password", "api_token"},
 	"kafka":                   {"password"},
 	"line":                    {"token"},
-	"mqtt":                    {"password"},
+	"mqtt":                    {"password", "tlsConfig.caCertificate", "tlsConfig.clientCertificate", "tlsConfig.clientKey"},
 	"oncall":                  {"password", "authorization_credentials"},
 	"opsgenie":                {"apiKey"},
 	"pagerduty":               {"integrationKey"},
 	"pushover":                {"apiToken", "userKey"},
 	"sensugo":                 {"apikey"},
 	"slack":                   {"token", "url"},
-	"sns":                     {"access_key", "secret_key"},
+	"sns":                     {"sigv4.access_key", "sigv4.secret_key"},
 	"telegram":                {"bottoken"},
 	"threema":                 {"api_secret"},
 	"victorops":               {"url"},
 	"webex":                   {"bot_token"},
-	"webhook":                 {"password", "authorization_credentials", "secret"},
-	"wecom":                   {"url", "secret"},
+	"webhook": {"password", "authorization_credentials", "hmacConfig.secret",
+		"tlsConfig.caCertificate", "tlsConfig.clientCertificate", "tlsConfig.clientKey",
+		"http_config.oauth2.client_secret", "http_config.oauth2.tls_config.caCertificate",
+		"http_config.oauth2.tls_config.clientCertificate", "http_config.oauth2.tls_config.clientKey"},
+	"wecom": {"url", "secret"},
 }
 
-// isSecretSetting reports whether key is a secret setting of the type.
-func isSecretSetting(typ, key string) bool {
+// isSecretSetting reports whether the dotted path is a secret setting of
+// the type. Grafana matches settings keys case-insensitively.
+func isSecretSetting(typ, path string) bool {
 	for _, k := range secretSettingKeys[strings.ToLower(typ)] {
-		if k == key {
+		if strings.EqualFold(k, path) {
 			return true
 		}
 	}
 	return false
+}
+
+// settingPaths calls fn with the dotted path of every value in settings,
+// objects included, outermost first.
+func settingPaths(settings map[string]any, prefix string, fn func(path string, v any)) {
+	for k, v := range settings {
+		p := prefix + k
+		fn(p, v)
+		if m, ok := v.(map[string]any); ok {
+			settingPaths(m, p+".", fn)
+		}
+	}
+}
+
+// setSettingPath sets the value at a dotted path, creating the objects on
+// the way; it does nothing when a non-object is in the way.
+func setSettingPath(settings map[string]any, path string, v any) {
+	parts := strings.Split(path, ".")
+	for _, p := range parts[:len(parts)-1] {
+		next, ok := settings[p].(map[string]any)
+		if !ok {
+			if _, set := settings[p]; set {
+				return
+			}
+			next = map[string]any{}
+			settings[p] = next
+		}
+		settings = next
+	}
+	settings[parts[len(parts)-1]] = v
 }
 
 // NewContactPointResource returns the kloudfuse_contact_point resource.
@@ -188,7 +224,12 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 						"secure_settings": schema.MapAttribute{
 							MarkdownDescription: "Secret settings (webhook URLs, tokens, passwords), merged into " +
 								"`settings` when written. Grafana never returns them, so changes made outside " +
-								"Terraform aren't detected. Removing a key here leaves the stored secret in place.",
+								"Terraform aren't detected. Removing a key here leaves the stored secret in place. " +
+								"A secret inside an object takes its dotted path as the key (a webhook's " +
+								"`tlsConfig.clientKey`, `hmacConfig.secret` or `http_config.oauth2.client_secret`, " +
+								"SNS's `sigv4.secret_key`). Keep those here for as long as they're needed: Grafana " +
+								"(12.4) keeps a stored secret on an update only when it's a top-level setting, so an " +
+								"update without a nested one clears it.",
 							ElementType: types.StringType,
 							Optional:    true,
 							Sensitive:   true,
@@ -491,11 +532,11 @@ func (r *ContactPointResource) ValidateConfig(ctx context.Context, req resource.
 			continue // jsonObject reports it
 		}
 		var keys []string
-		for k := range settings {
-			if isSecretSetting(m.Type.ValueString(), k) {
-				keys = append(keys, k)
+		settingPaths(settings, "", func(p string, _ any) {
+			if isSecretSetting(m.Type.ValueString(), p) {
+				keys = append(keys, p)
 			}
-		}
+		})
 		if len(keys) == 0 {
 			continue
 		}
@@ -1034,7 +1075,7 @@ func buildIntegration(name string, m IntegrationModel, stored map[string]any) (c
 	if !m.SecureSettings.IsNull() && !m.SecureSettings.IsUnknown() {
 		for k, v := range m.SecureSettings.Elements() {
 			if s, ok := v.(types.String); ok && !s.IsNull() {
-				settings[k] = s.ValueString()
+				setSettingPath(settings, k, s.ValueString())
 			}
 		}
 	}
@@ -1094,13 +1135,7 @@ func mergeIntegrations(prior []IntegrationModel, server []client.ContactPointInt
 // readSettings returns prior when every key it sets still has that value on
 // the server; otherwise the server's non-secret settings as JSON.
 func readSettings(prior string, server map[string]any, secure map[string]bool, diags *diag.Diagnostics) string {
-	visible := map[string]any{}
-	for k, v := range server {
-		if secure[k] || v == client.RedactedValue {
-			continue
-		}
-		visible[k] = v
-	}
+	visible := withoutSecrets(server, secure, "")
 	if prior != "" {
 		var want map[string]any
 		if err := json.Unmarshal([]byte(prior), &want); err == nil {
@@ -1122,6 +1157,27 @@ func readSettings(prior string, server map[string]any, secure map[string]bool, d
 		return prior
 	}
 	return string(b)
+}
+
+// withoutSecrets copies settings without the redacted values and the paths
+// secure_settings sets, at any depth. An object left empty by that is
+// dropped (a webhook's tlsConfig holding only its client key, say).
+func withoutSecrets(settings map[string]any, secure map[string]bool, prefix string) map[string]any {
+	out := map[string]any{}
+	for k, v := range settings {
+		if secure[prefix+k] || v == client.RedactedValue {
+			continue
+		}
+		if m, ok := v.(map[string]any); ok && len(m) > 0 {
+			rest := withoutSecrets(m, secure, prefix+k+".")
+			if len(rest) == 0 {
+				continue
+			}
+			v = rest
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // normalizeJSON round-trips a value through JSON so numbers and nested types

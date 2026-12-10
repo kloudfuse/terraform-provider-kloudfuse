@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -305,4 +306,84 @@ resource "kloudfuse_contact_point" "test" {
 			ExpectError: regexp.MustCompile(`(?s)Duplicate integration uid.*blocks 1 and 2`),
 		}},
 	})
+}
+
+// A secret nested in an object (a webhook's TLS client key, SNS's sigv4
+// keys) is refused in settings too, and in secure_settings goes under its
+// dotted path to that place in the settings Grafana gets. Read back
+// redacted, it doesn't show as drift.
+func TestContactPoint_NestedSecrets(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(typ, settings, secure string) string {
+		s := ""
+		if secure != "" {
+			s = "\n    secure_settings = " + secure
+		}
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_contact_point" "test" {
+  name = "nested"
+  integration {
+    type     = "` + typ + `"
+    settings = jsonencode(` + settings + `)` + s + `
+  }
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("webhook",
+					`{ url = "https://hooks.test", tlsConfig = { insecureSkipVerify = true, clientKey = "k" }, hmacConfig = { secret = "s" } }`, ""),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`hmacConfig\.secret, tlsConfig\.clientKey: secret for a webhook`),
+			},
+			{
+				Config:      cfg("sns", `{ topic_arn = "arn:x", sigv4 = { region = "us-east-1", secret_key = "s" } }`, ""),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`sigv4\.secret_key: secret for a sns integration`),
+			},
+			{
+				Config: cfg("webhook", `{ url = "https://hooks.test", tlsConfig = { insecureSkipVerify = true } }`,
+					`{ "tlsConfig.clientKey" = "client-key", "hmacConfig.secret" = "hmac" }`),
+				Check: func(*terraform.State) error {
+					ints := ums.integrationsNamed("nested")
+					if len(ints) != 1 {
+						return fmt.Errorf("integrations = %+v", ints)
+					}
+					tls, _ := ints[0].Settings["tlsConfig"].(map[string]any)
+					hmac, _ := ints[0].Settings["hmacConfig"].(map[string]any)
+					if tls["clientKey"] != "client-key" || tls["insecureSkipVerify"] != true || hmac["secret"] != "hmac" {
+						return fmt.Errorf("settings = %+v", ints[0].Settings)
+					}
+					if _, flat := ints[0].Settings["tlsConfig.clientKey"]; flat {
+						return fmt.Errorf("settings = %+v", ints[0].Settings)
+					}
+					return nil
+				},
+			},
+			{
+				Config: cfg("webhook", `{ url = "https://hooks.test", tlsConfig = { insecureSkipVerify = true } }`,
+					`{ "tlsConfig.clientKey" = "client-key", "hmacConfig.secret" = "hmac" }`),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// Read leaves redacted values out of settings at any depth, and an object
+// holding nothing else.
+func TestWithoutSecrets(t *testing.T) {
+	got := withoutSecrets(map[string]any{
+		"url":        "https://hooks.test",
+		"password":   client.RedactedValue,
+		"tlsConfig":  map[string]any{"insecureSkipVerify": true, "clientKey": client.RedactedValue},
+		"hmacConfig": map[string]any{"secret": client.RedactedValue},
+		"extra":      map[string]any{},
+		"sigv4":      map[string]any{"region": "r", "access_key": "configured"},
+	}, map[string]bool{"sigv4.access_key": true}, "")
+	want := `{"extra":{},"sigv4":{"region":"r"},"tlsConfig":{"insecureSkipVerify":true},"url":"https://hooks.test"}`
+	if b, _ := json.Marshal(got); string(b) != want {
+		t.Errorf("got %s, want %s", b, want)
+	}
 }
