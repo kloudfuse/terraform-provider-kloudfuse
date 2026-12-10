@@ -73,7 +73,8 @@ func nameFor(m map[string]string, v string) string {
 // the editor reopens one. intervalSecs is the rule group's interval.
 // userTrueLabels are labels whose value is "true" that are labels, not
 // contact points. Fields it can't derive are listed in the error.
-func FromRules(main Rule, warning *Rule, intervalSecs int64, userTrueLabels map[string]bool) (Spec, error) {
+// minStepSecs is the stream datasource's minimum step.
+func FromRules(main Rule, warning *Rule, intervalSecs, minStepSecs int64, userTrueLabels map[string]bool) (Spec, error) {
 	if err := CheckVersion(main); err != nil {
 		return Spec{}, err
 	}
@@ -102,8 +103,9 @@ func FromRules(main Rule, warning *Rule, intervalSecs int64, userTrueLabels map[
 	if m := EffectiveMissingSeriesEvals(main.MissingSeriesEvalsToResolve); m != DefaultMissingSeriesEvalsToResolve {
 		s.MissingSeriesEvalsToResolve = ptr(m)
 	}
-	if rt := ann["ruleType"]; rt != "metrics" {
-		return Spec{}, fmt.Errorf("alert rule %q is a %q alert; this provider version manages metrics alerts only", main.UID, rt)
+	ruleType := ann["ruleType"]
+	if ruleType != "metrics" && ruleType != "logs" {
+		return Spec{}, fmt.Errorf("alert rule %q is a %q alert; this provider version manages metrics and logs alerts only", main.UID, ruleType)
 	}
 	alertType := ann["alertType"]
 	if !contains([]string{TypeThreshold, TypeChange, TypeOutliers, TypeForecast, TypeAnomaly}, alertType) {
@@ -141,7 +143,7 @@ func FromRules(main Rule, warning *Rule, intervalSecs int64, userTrueLabels map[
 		problems = append(problems, fmt.Sprintf("evaluate_every: the rule group runs every %ds, which isn't one of %v", intervalSecs, EvalIntervals))
 	}
 
-	defaultZero := main.NoDataState == "OK" && ann["defaultZero"] == "true" && Metrics{}.SupportsDefaultZero(alertType)
+	defaultZero := ruleType == "metrics" && main.NoDataState == "OK" && ann["defaultZero"] == "true" && Metrics{}.SupportsDefaultZero(alertType)
 	s.NoDataState = main.NoDataState
 	if defaultZero {
 		s.NoDataState = EvaluateAsZero
@@ -153,73 +155,16 @@ func FromRules(main Rule, warning *Rule, intervalSecs int64, userTrueLabels map[
 	}
 	expr, _ := qa.Model["expr"].(string)
 	step := qa.stepSecs()
-	d := &s.Detection
-	base := ""
-	switch alertType {
-	case TypeThreshold:
-		base = expr
-		if defaultZero {
-			base, _ = StripDefaultZero(expr)
+	switch ruleType {
+	case "logs":
+		p, err := readLogs(&s, ann, expr, step, minStepSecs)
+		if err != nil {
+			return Spec{}, fmt.Errorf("alert rule %q can't be managed: %w", main.UID, err)
 		}
-	case TypeOutliers:
-		p := parseOutlierExpr(expr)
-		switch {
-		case p == nil:
-			problems = append(problems, "outliers: query A isn't a dbscan() the editor writes")
-		case p.defaultZero != defaultZero:
-			problems = append(problems, "outliers: the default_zero() wrapper doesn't match no_data_state")
-		default:
-			base, d.Tolerance = p.expr, p.tolerance
-		}
-	case TypeChange:
-		if p := parseChangeExpr(expr); p != nil {
-			base, d.ChangeType, d.CompareTo = p.expr, p.changeType, p.period
-		} else {
-			problems = append(problems, "change: query A isn't a change query the editor writes")
-		}
-	case TypeForecast:
-		if p := parseForecastExpr(expr); p != nil {
-			base, d.Algorithm, d.Duration = p.expr, p.algorithm, p.duration
-			if p.algorithm == ForecastSeasonal {
-				d.Seasonality = nameFor(seasonalityOrdinal, p.seasonalityOrdinal)
-				if d.Seasonality == "" {
-					problems = append(problems, fmt.Sprintf("forecast.seasonality: unknown ordinal %q", p.seasonalityOrdinal))
-				} else if iv := seasonalForecastIntervals[d.Seasonality]; step != iv.def {
-					d.Interval = secondsLabel(step)
-				}
-			}
-		} else {
-			problems = append(problems, "forecast: query A isn't a forecast the editor writes")
-		}
-	case TypeAnomaly:
-		if p := parseMetricsAnomalyExpr(expr); p != nil {
-			base, d.Algorithm, d.Band, d.Bound = p.expr, p.algorithm, p.band, p.bound
-			if p.algorithm == AnomalyBasic || p.algorithm == AnomalyRobust {
-				d.AnomalyWindow = p.window
-			}
-			switch p.algorithm {
-			case AnomalyRobust:
-				if step > 0 {
-					for name, secs := range seasonalitySecs {
-						if max(int64(1), secs/step) == p.period {
-							d.Seasonality = name
-						}
-					}
-				}
-				if d.Seasonality == "" {
-					problems = append(problems, fmt.Sprintf("anomaly.seasonality: a period of %d points at a %ds step isn't hourly, daily or weekly", p.period, step))
-				}
-			case AnomalyAgileRobust:
-				d.Seasonality = nameFor(seasonalityOrdinal, p.prophetOrdinal)
-				if d.Seasonality == "" {
-					problems = append(problems, fmt.Sprintf("anomaly.seasonality: unknown ordinal %q", p.prophetOrdinal))
-				}
-			}
-		} else {
-			problems = append(problems, "anomaly: query A isn't an anomaly function the editor writes")
-		}
+		problems = append(problems, p...)
+	default:
+		problems = append(problems, readMetrics(&s, expr, step, defaultZero)...)
 	}
-	s.Stream = Metrics{Query: base}
 
 	// The condition.
 	c := &s.Condition
@@ -307,6 +252,81 @@ func FromRules(main Rule, warning *Rule, intervalSecs int64, userTrueLabels map[
 		return s, fmt.Errorf("alert rule %q can't be read as a Terraform alert: %s", main.UID, strings.Join(problems, "; "))
 	}
 	return s, nil
+}
+
+// readMetrics reads a metrics rule's base query and detection settings
+// from query A.
+func readMetrics(s *Spec, expr string, step int64, defaultZero bool) []string {
+	var problems []string
+	alertType := s.Detection.Type
+	d := &s.Detection
+	base := ""
+	switch alertType {
+	case TypeThreshold:
+		base = expr
+		if defaultZero {
+			base, _ = StripDefaultZero(expr)
+		}
+	case TypeOutliers:
+		p := parseOutlierExpr(expr)
+		switch {
+		case p == nil:
+			problems = append(problems, "outliers: query A isn't a dbscan() the editor writes")
+		case p.defaultZero != defaultZero:
+			problems = append(problems, "outliers: the default_zero() wrapper doesn't match no_data_state")
+		default:
+			base, d.Tolerance = p.expr, p.tolerance
+		}
+	case TypeChange:
+		if p := parseChangeExpr(expr); p != nil {
+			base, d.ChangeType, d.CompareTo = p.expr, p.changeType, p.period
+		} else {
+			problems = append(problems, "change: query A isn't a change query the editor writes")
+		}
+	case TypeForecast:
+		if p := parseForecastExpr(expr); p != nil {
+			base, d.Algorithm, d.Duration = p.expr, p.algorithm, p.duration
+			if p.algorithm == ForecastSeasonal {
+				d.Seasonality = nameFor(seasonalityOrdinal, p.seasonalityOrdinal)
+				if d.Seasonality == "" {
+					problems = append(problems, fmt.Sprintf("forecast.seasonality: unknown ordinal %q", p.seasonalityOrdinal))
+				} else if iv := seasonalForecastIntervals[d.Seasonality]; step != iv.def {
+					d.Interval = secondsLabel(step)
+				}
+			}
+		} else {
+			problems = append(problems, "forecast: query A isn't a forecast the editor writes")
+		}
+	case TypeAnomaly:
+		if p := parseMetricsAnomalyExpr(expr); p != nil {
+			base, d.Algorithm, d.Band, d.Bound = p.expr, p.algorithm, p.band, p.bound
+			if p.algorithm == AnomalyBasic || p.algorithm == AnomalyRobust {
+				d.AnomalyWindow = p.window
+			}
+			switch p.algorithm {
+			case AnomalyRobust:
+				if step > 0 {
+					for name, secs := range seasonalitySecs {
+						if max(int64(1), secs/step) == p.period {
+							d.Seasonality = name
+						}
+					}
+				}
+				if d.Seasonality == "" {
+					problems = append(problems, fmt.Sprintf("anomaly.seasonality: a period of %d points at a %ds step isn't hourly, daily or weekly", p.period, step))
+				}
+			case AnomalyAgileRobust:
+				d.Seasonality = nameFor(seasonalityOrdinal, p.prophetOrdinal)
+				if d.Seasonality == "" {
+					problems = append(problems, fmt.Sprintf("anomaly.seasonality: unknown ordinal %q", p.prophetOrdinal))
+				}
+			}
+		} else {
+			problems = append(problems, "anomaly: query A isn't an anomaly function the editor writes")
+		}
+	}
+	s.Stream = Metrics{Query: base}
+	return problems
 }
 
 // FindWarningChild returns the rule among rules whose parentRuleUid is uid.

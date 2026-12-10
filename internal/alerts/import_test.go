@@ -28,11 +28,11 @@ func TestImport_RoundTripsFirebirdFixtures(t *testing.T) {
 					userTrue[k] = true
 				}
 			}
-			s, err := FromRules(main, warning, IntervalSeconds(f.Expected.EvalInterval), userTrue)
+			s, err := FromRules(main, warning, IntervalSeconds(f.Expected.EvalInterval), f.MinStepSecs, userTrue)
 			if err != nil {
 				t.Fatal(err)
 			}
-			ds := Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs}
+			ds := f.datasource()
 			rebuilt, rebuiltWarning, err := BuildRules(s, ds)
 			if err != nil {
 				t.Fatal(err)
@@ -66,18 +66,33 @@ func TestImport_Refusals(t *testing.T) {
 	}
 	r := base()
 	r.Annotations["kfuseAlertVersion"] = "2.1.0"
-	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "newer Kloudfuse release") {
+	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "newer Kloudfuse release") {
 		t.Errorf("unknown version: %v", err)
 	}
 	r = base()
 	delete(r.Annotations, "kfuseAlertVersion")
-	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "wasn't written by the Kloudfuse alert editor") {
+	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "wasn't written by the Kloudfuse alert editor") {
 		t.Errorf("no version: %v", err)
 	}
 	r = base()
-	r.Annotations["ruleType"] = "logs"
-	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "metrics alerts only") {
-		t.Errorf("logs: %v", err)
+	r.Annotations["ruleType"] = "traces"
+	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "metrics and logs alerts only") {
+		t.Errorf("traces: %v", err)
+	}
+	// LogQL logs rules, by their extraData or legacy's logQL annotation.
+	for _, ann := range []map[string]string{
+		{"extraData": `{"queryLangType":"logql","queries":[{"expr":"{app=\"api\"} |= \"error\""}]}`},
+		{"logQL": `sum(count_over_time({app="api"}[5m]))`},
+	} {
+		r = base()
+		r.Annotations["ruleType"] = "logs"
+		for k, v := range ann {
+			r.Annotations[k] = v
+		}
+		r.Data = []Query{{RefID: "A", Model: map[string]any{"expr": `{app="api"} |= "error"`}}}
+		if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "LogQL") {
+			t.Errorf("LogQL %v: %v", ann, err)
+		}
 	}
 }
 
@@ -196,18 +211,18 @@ func TestImport_RefusesQueriesItWouldRewrite(t *testing.T) {
 	entry, _ := conds[0].(map[string]any)
 	ev, _ := entry["evaluator"].(map[string]any)
 	ev["type"] = OpLT
-	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
 		t.Errorf("band against operator: %v", err)
 	}
 	// Evaluate-as-zero marked, but query A has no default_zero().
 	r = fixtureRule(t, "threshold_basic")
 	r.NoDataState, r.Annotations["defaultZero"] = "OK", "true"
-	if _, err := FromRules(r, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
+	if _, err := FromRules(r, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "isn't what the editor writes") {
 		t.Errorf("defaultZero without wrapper: %v", err)
 	}
 	// The untouched rules import.
 	for _, name := range []string{"forecast_seasonal_daily", "threshold_basic", "threshold_evaluate_as_zero"} {
-		if _, err := FromRules(fixtureRule(t, name), nil, 60, nil); err != nil {
+		if _, err := FromRules(fixtureRule(t, name), nil, 60, 15, nil); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -222,7 +237,7 @@ func TestImport_AnomalyThresholdNotation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := FromRules(main, nil, 60, nil)
+		got, err := FromRules(main, nil, 60, 15, nil)
 		if err != nil {
 			t.Errorf("%v: %v", v, err)
 			continue
@@ -245,7 +260,7 @@ func TestImport_AnomalyThresholdOutOfRange(t *testing.T) {
 	}
 	d := main.query("D")
 	d.Model["expression"] = "$B / $C * 100 > 1e999"
-	if _, err := FromRules(main, nil, 60, nil); err == nil || !strings.Contains(err.Error(), "isn't a finite number") {
+	if _, err := FromRules(main, nil, 60, 15, nil); err == nil || !strings.Contains(err.Error(), "isn't a finite number") {
 		t.Fatalf("err = %v", err)
 	}
 }

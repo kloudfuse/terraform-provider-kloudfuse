@@ -678,6 +678,7 @@ func TestAlert_Refusals(t *testing.T) {
 	ums.addForeignRule("Team_A_1m", "exists", "Existing", map[string]any{"kfuseAlertVersion": "2.0.4"})
 	ums.addForeignRule("Team_A_1m", "future", "Future", map[string]any{"kfuseAlertVersion": "3.0.0", "ruleType": "metrics"})
 	ums.addForeignRule("Team_A_1m", "logs", "Logs", map[string]any{"kfuseAlertVersion": "2.0.4", "ruleType": "logs", "alertType": "threshold"})
+	ums.addForeignRule("Team_A_1m", "traces", "Traces", map[string]any{"kfuseAlertVersion": "2.0.4", "ruleType": "traces", "alertType": "threshold"})
 	body := func(uid string) string {
 		return `
   uid    = "` + uid + `"
@@ -697,8 +698,13 @@ func TestAlert_Refusals(t *testing.T) {
 				ExpectError: regexp.MustCompile(`(?s)kfuseAlertVersion "3.0.0".*newer\s+Kloudfuse\s+release`),
 			},
 			{
+				// A logs rule on another datasource than KfuseQLDatasource is LogQL.
 				Config: alertConfig(ums.URL(), body("logs")), ResourceName: alertAddr, ImportState: true, ImportStateId: "logs",
-				ExpectError: regexp.MustCompile(`metrics\s+alerts\s+only`),
+				ExpectError: regexp.MustCompile(`(?s)LogQL\s+alert`),
+			},
+			{
+				Config: alertConfig(ums.URL(), body("traces")), ResourceName: alertAddr, ImportState: true, ImportStateId: "traces",
+				ExpectError: regexp.MustCompile(`metrics\s+and\s+logs\s+alerts\s+only`),
 			},
 		},
 	})

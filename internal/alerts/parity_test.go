@@ -21,6 +21,7 @@ import (
 type fixtureTF struct {
 	Title     string            `json:"title"`
 	Folder    string            `json:"folder"`
+	Stream    string            `json:"stream"`
 	Query     string            `json:"query"`
 	Detection map[string]any    `json:"detection"`
 	Condition fixtureCondition  `json:"condition"`
@@ -82,6 +83,9 @@ func (f fixture) spec(t *testing.T) Spec {
 		RunbookURL:    tf.Runbook,
 		IsPaused:      tf.Paused,
 	}
+	if tf.Stream == "logs" {
+		s.Stream = Logs{Query: tf.Query}
+	}
 	if d := tf.Detection; d != nil {
 		s.Detection = Detection{
 			Type:          str(d, "type"),
@@ -109,6 +113,14 @@ func (f fixture) spec(t *testing.T) Spec {
 	}
 	s.Created = main.Annotations["created"]
 	return s
+}
+
+// datasource is the one the generator's stub resolves for the stream.
+func (f fixture) datasource() Datasource {
+	if f.TF.Stream == "logs" {
+		return Datasource{UID: "kfuseql-ds", Type: "loki", MinStepSecs: f.MinStepSecs}
+	}
+	return Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs}
 }
 
 func loadFixtures(t *testing.T) []fixture {
@@ -207,7 +219,7 @@ func TestParity_FirebirdFixtures(t *testing.T) {
 			if errs := s.Validate(); len(errs) > 0 {
 				t.Fatalf("spec invalid: %v", errs)
 			}
-			main, warning, err := BuildRules(s, Datasource{UID: "kfuse-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs})
+			main, warning, err := BuildRules(s, f.datasource())
 			if err != nil {
 				t.Fatal(err)
 			}

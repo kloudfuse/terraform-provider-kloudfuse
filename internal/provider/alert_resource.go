@@ -54,6 +54,7 @@ type AlertResourceModel struct {
 	Title         types.String         `tfsdk:"title"`
 	Folder        types.String         `tfsdk:"folder"`
 	Metrics       *AlertMetricsModel   `tfsdk:"metrics"`
+	Logs          *AlertLogsModel      `tfsdk:"logs"`
 	Change        *AlertChangeModel    `tfsdk:"change"`
 	Outliers      *AlertOutliersModel  `tfsdk:"outliers"`
 	Forecast      *AlertForecastModel  `tfsdk:"forecast"`
@@ -86,6 +87,11 @@ type AlertNotificationSettingsModel struct {
 	RepeatInterval      types.String `tfsdk:"repeat_interval"`
 	MuteTimeIntervals   types.List   `tfsdk:"mute_time_intervals"`
 	ActiveTimeIntervals types.List   `tfsdk:"active_time_intervals"`
+}
+
+// AlertLogsModel is the logs stream block.
+type AlertLogsModel struct {
+	Query types.String `tfsdk:"query"`
 }
 
 // AlertMetricsModel is the metrics stream block.
@@ -148,7 +154,7 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 	durations := func(list []string) string { return "`" + strings.Join(list, "`, `") + "`" }
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "An alert rule, written exactly as the Kloudfuse alert editor writes it, so it can be " +
-			"opened and inspected in the editor. The query comes from one stream block (`metrics` in this release) " +
+			"opened and inspected in the editor. The query comes from one stream block, `metrics` (PromQL) or `logs` (FuseQL), " +
 			"and is evaluated by one detection method: threshold (no detection block), `change`, `outliers`, " +
 			"`forecast` or `anomaly`. Each alert lives in a rule group of its own, `tf_<uid>`, together with its " +
 			"warning rule; `evaluate_every` is that group's interval. Contact points are selected by label " +
@@ -310,12 +316,31 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 		},
 		Blocks: map[string]schema.Block{
 			"metrics": schema.SingleNestedBlock{
-				MarkdownDescription: "The metrics stream: a PromQL query on the Kloudfuse metrics datasource. Required " +
-					"(it is the only stream in this release). Grafana variables such as `$__rate_interval` are allowed.",
+				MarkdownDescription: "The metrics stream: a PromQL query on the Kloudfuse metrics datasource. Exactly " +
+					"one stream block (`metrics` or `logs`) is required. Grafana variables such as `$__rate_interval` are allowed.",
 				Attributes: map[string]schema.Attribute{
 					"query": schema.StringAttribute{
 						MarkdownDescription: "The PromQL query, without detection wrappers.",
 						Optional:            true,
+					},
+				},
+			},
+			"logs": schema.SingleNestedBlock{
+				MarkdownDescription: "The logs stream: a FuseQL query on the Kloudfuse logs datasource (KfuseQLDatasource). " +
+					"Detection (outliers, forecast, anomaly) is appended to it as a pipe stage, and `timeslice auto` is " +
+					"replaced with the bucket the alert's `window` calls for, as the alert editor does. LogQL isn't " +
+					"supported.\n\n" +
+					"Refused at plan time for logs: a query holding a detection stage (`outlier`, `anomaly`, `predict`), a " +
+					"backslash outside quotes (the escaped form older UIs stored; write the query unescaped), `change` " +
+					"detection, anomaly algorithms other than `basic` and `agile`, `anomaly.band` other than `both`, a query ending in a " +
+					"comment when detection appends a stage to it, and `EvaluateAsZero` " +
+					"states. The provider doesn't parse FuseQL grammar: syntax errors are reported by Grafana or the logs " +
+					"query service when the alert is written or evaluated.",
+				Attributes: map[string]schema.Attribute{
+					"query": schema.StringAttribute{
+						MarkdownDescription: "The FuseQL query, without a detection stage, e.g. " +
+							"`level=\"error\" | timeslice 1m | count by (_timeslice)`.",
+						Optional: true,
 					},
 				},
 			},
@@ -548,6 +573,12 @@ func (m *AlertResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) 
 			s.Stream = alerts.Metrics{Query: strVal(m.Metrics.Query)}
 		}
 	}
+	if m.Logs != nil {
+		vals = append(vals, m.Logs.Query)
+		if !m.Logs.Query.IsNull() {
+			s.Stream = alerts.Logs{Query: strVal(m.Logs.Query)}
+		}
+	}
 	s.Detection.Type = alerts.TypeThreshold
 	switch {
 	case m.Change != nil:
@@ -666,8 +697,12 @@ func (m *AlertResourceModel) fromSpec(s alerts.Spec) {
 	if v := s.MissingSeriesEvalsToResolve; v != nil {
 		m.MissingSeriesEvalsToResolve = types.Int64Value(*v)
 	}
-	if q, ok := s.Stream.(alerts.Metrics); ok {
+	m.Metrics, m.Logs = nil, nil
+	switch q := s.Stream.(type) {
+	case alerts.Metrics:
 		m.Metrics = &AlertMetricsModel{Query: types.StringValue(q.Query)}
+	case alerts.Logs:
+		m.Logs = &AlertLogsModel{Query: types.StringValue(q.Query)}
 	}
 	m.Change, m.Outliers, m.Forecast, m.Anomaly = nil, nil, nil, nil
 	d := s.Detection
@@ -715,9 +750,24 @@ func (r *AlertResource) ValidateConfig(ctx context.Context, req resource.Validat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if m.Metrics == nil || m.Metrics.Query.IsNull() {
+	metricsSet, logsSet := m.Metrics != nil, m.Logs != nil
+	switch {
+	case metricsSet && logsSet:
+		resp.Diagnostics.AddError("Conflicting stream blocks",
+			"An alert has exactly one stream block: metrics or logs, not both.")
+	case !metricsSet && !logsSet:
 		resp.Diagnostics.AddAttributeError(path.Root("metrics"), "Missing stream block",
-			"An alert needs exactly one stream block with its query: metrics { query = \"...\" }.")
+			"An alert needs exactly one stream block with its query: metrics { query = \"...\" } or logs { query = \"...\" }.")
+	case metricsSet && m.Metrics.Query.IsNull():
+		resp.Diagnostics.AddAttributeError(path.Root("metrics").AtName("query"), "Missing query", "Set the metrics query.")
+	case logsSet && m.Logs.Query.IsNull():
+		resp.Diagnostics.AddAttributeError(path.Root("logs").AtName("query"), "Missing query", "Set the logs query.")
+	}
+	// The editor carries a fixed band into a logs anomaly stage; the setting does nothing there.
+	// The default, "both", is allowed: state holds it, so generated configuration writes it.
+	if logsSet && m.Anomaly != nil && !m.Anomaly.Band.IsNull() && !m.Anomaly.Band.IsUnknown() && m.Anomaly.Band.ValueString() != alerts.BandBoth {
+		resp.Diagnostics.AddAttributeError(path.Root("anomaly").AtName("band"), "Band not used by logs anomaly detection",
+			"A logs anomaly alert uses the band the alert editor fixes for logs; remove anomaly.band.")
 	}
 	if m.Condition == nil {
 		resp.Diagnostics.AddAttributeError(path.Root("condition"), "Missing condition block",
@@ -1164,7 +1214,24 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 			}
 		}
 	}
-	derived, derr := alerts.FromRules(*main, warning, group.Interval, userTrue)
+	// The stream's datasource: its minimum step reads a forecast's interval
+	// back, and a logs rule on another datasource is LogQL.
+	var minStep int64
+	if stream := alerts.StreamFor(main.Annotations["ruleType"]); stream != nil {
+		ds, err := r.client.DatasourceByName(ctx, stream.DatasourceName())
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to read alert", fmt.Sprintf("looking up the %s datasource: %s", stream.DatasourceName(), err))
+			return
+		}
+		minStep = ds.MinStepSecs()
+		if importing && stream.RuleType() == "logs" && alerts.QueryDatasourceUID(*main) != ds.UID {
+			resp.Diagnostics.AddError("Can't import alert", fmt.Sprintf("Alert rule %q queries datasource %q, not %s: it is a "+
+				"LogQL alert. The Kloudfuse alert editor no longer edits LogQL alerts, and the provider manages FuseQL logs alerts only.",
+				uid, alerts.QueryDatasourceUID(*main), stream.DatasourceName()))
+			return
+		}
+	}
+	derived, derr := alerts.FromRules(*main, warning, group.Interval, minStep, userTrue)
 	if importing {
 		if derr != nil {
 			resp.Diagnostics.AddError("Can't import alert", derr.Error())
