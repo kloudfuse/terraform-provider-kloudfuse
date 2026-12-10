@@ -511,7 +511,7 @@ resource "kloudfuse_team" "t" {
 					ums.setQPRow(client.EntityTypeTeam, "payments", client.QueryClassInteractive, "*", qslot("blocked", 1000))
 				},
 				Config:      cfg("pay"),
-				ExpectError: regexp.MustCompile(`(?s)has 1 query priority row`),
+				ExpectError: regexp.MustCompile(`(?s)has 1 query priority row.*terraform\s+import\s+kloudfuse_query_priority.<name>\s+team/payments`),
 			},
 		},
 	})
