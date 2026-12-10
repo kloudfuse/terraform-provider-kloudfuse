@@ -418,9 +418,14 @@ func (r *SLOResource) Create(ctx context.Context, req resource.CreateRequest, re
 	// createSLO answers the window it stored, which isn't always the one
 	// asked for: without short windows, 1 is stored as 7.
 	if int64(slo.TimeWindow) != plan.TimeWindow.ValueInt64() {
-		r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("time_window"), "SLO time window not supported",
+		if !r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("time_window"), "SLO time window not supported",
 			fmt.Sprintf("Kloudfuse stored time_window = %d as %d: short (1 day) windows aren't enabled on this install. "+
-				"Use 7 or 30.", plan.TimeWindow.ValueInt64(), slo.TimeWindow))
+				"Use 7 or 30.", plan.TimeWindow.ValueInt64(), slo.TimeWindow)) {
+			plan.TimeWindow = types.Int64Value(int64(slo.TimeWindow))
+			plan.AlertFolderUID = types.StringNull()
+			plan.Managed = types.BoolValue(false)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		}
 		return
 	}
 	// createSLO's alertFolder is the alert folder's title, and it has no
@@ -428,7 +433,10 @@ func (r *SLOResource) Create(ctx context.Context, req resource.CreateRequest, re
 	// refresh will see it.
 	readBack, ok := r.readBack(ctx, &plan, &resp.Diagnostics)
 	if ok && !readBack.Folder.Equal(plan.Folder) {
-		r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("folder"), "SLO folder not supported", sloFolderIgnored(plan.Folder, readBack.Folder))
+		if !r.rollback(ctx, slo.ID, &resp.Diagnostics, path.Root("folder"), "SLO folder not supported", sloFolderIgnored(plan.Folder, readBack.Folder)) {
+			readBack.Managed = types.BoolValue(false)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &readBack)...)
+		}
 		return
 	}
 	if ok {
@@ -459,14 +467,20 @@ func (r *SLOResource) readBack(ctx context.Context, m *SLOResourceModel, diags *
 }
 
 // rollback deletes an SLO just created that can't converge with its
-// configuration, and reports why.
-func (r *SLOResource) rollback(ctx context.Context, id string, diags *diag.Diagnostics, attr path.Path, summary, detail string) {
-	if err := r.client.DeleteSLO(ctx, id); err != nil {
-		detail += fmt.Sprintf(" Deleting the SLO it created (%s) failed too, so delete it in the UI: %s", id, err)
+// configuration, reports why, and returns whether the delete worked. If it
+// didn't, the caller saves the SLO in state as it is: with the error,
+// Terraform keeps it tainted and the next apply replaces it, instead of
+// leaving an SLO and its alert rules that nothing tracks.
+func (r *SLOResource) rollback(ctx context.Context, id string, diags *diag.Diagnostics, attr path.Path, summary, detail string) bool {
+	err := r.client.DeleteSLO(ctx, id)
+	if err != nil {
+		detail += fmt.Sprintf(" Deleting the SLO it created (%s) failed too (%s), so it's saved in state as it is, "+
+			"and the next apply replaces it.", id, err)
 	} else {
 		detail += " The SLO it created was deleted."
 	}
 	diags.AddAttributeError(attr, summary, detail)
+	return err == nil
 }
 
 // sloFolderIgnored explains a folder Kloudfuse didn't file the SLO in.

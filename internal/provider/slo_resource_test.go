@@ -333,6 +333,103 @@ func TestSLO_ShortWindow(t *testing.T) {
 	})
 }
 
+// A refused create whose cleanup delete fails too saves the SLO in state,
+// tainted, rather than leaving it and its alert rules untracked: the next
+// apply replaces it.
+func TestSLO_ShortWindowCleanupFails(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withSLO(func(f *fakeSLO) { f.deleteErr = "delete refused" })
+	cfg := sloConfig(ums.URL(), `
+  name               = "short"
+  type               = "Custom"
+  good_events_query  = "a"
+  total_events_query = "b"
+  objective          = 99
+  time_window        = 1
+`)
+	var firstID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, ExpectError: regexp.MustCompile(`(?s)failed\s+too.*saved\s+in\s+state\s+as\s+it\s+is`)},
+			{
+				PreConfig: func() {
+					ums.withSLO(func(f *fakeSLO) {
+						if len(f.slos) != 1 {
+							t.Fatalf("want the SLO the cleanup couldn't delete, got %v", f.slos)
+						}
+						for id := range f.slos {
+							firstID = id
+						}
+						f.deleteErr = ""
+						f.shortWindows = true
+					})
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(sloAddr, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(sloAddr, "time_window", "1"),
+					func(*terraform.State) error {
+						var err error
+						ums.withSLO(func(f *fakeSLO) {
+							if len(f.slos) != 1 || f.slos[firstID] != nil {
+								err = fmt.Errorf("the tainted SLO %s wasn't replaced: %v", firstID, f.slos)
+							}
+						})
+						return err
+					},
+				),
+			},
+		},
+	})
+}
+
+// The same for a folder that was ignored (folder mapping off).
+func TestSLO_FolderMappingOffCleanupFails(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("f1", "SRE")
+	ums.withSLO(func(f *fakeSLO) { f.folderMappingOff, f.deleteErr = true, "delete refused" })
+	body := func(folder string) string {
+		return `
+  name               = "ingest"
+  type               = "Custom"
+  good_events_query  = "a"
+  total_events_query = "b"
+  objective          = 99
+` + folder
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      sloConfig(ums.URL(), body(`  folder = "f1"`)),
+				ExpectError: regexp.MustCompile(`(?s)folder\s+mapping\s+is\s+off.*saved\s+in\s+state\s+as\s+it\s+is`),
+			},
+			{
+				PreConfig: func() {
+					ums.withSLO(func(f *fakeSLO) {
+						if len(f.slos) != 1 {
+							t.Fatalf("want the SLO the cleanup couldn't delete, got %v", f.slos)
+						}
+						f.deleteErr = ""
+					})
+				},
+				Config: sloConfig(ums.URL(), body("")),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(sloAddr, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+			},
+		},
+	})
+	ums.withSLO(func(f *fakeSLO) {
+		if len(f.slos) != 0 {
+			t.Errorf("SLOs left after destroy: %v", f.slos)
+		}
+	})
+}
+
 // createSLO and editSLO answer the alert folder's title: alert_folder_uid is
 // the uid getSLO reports, from the apply that creates or moves the SLO.
 func TestSLO_AlertFolderUID(t *testing.T) {
