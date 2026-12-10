@@ -70,7 +70,7 @@ resource "kloudfuse_slo" "ingest_success" {
 - `latency_threshold` (Number) For `Latency`: the duration, in milliseconds, above which a request counts as bad.
 - `matchers` (String) For `Availability` and `Latency`: extra filters on the service's spans, as the editor writes them, for example `span_name="POST /checkout"`.
 - `service` (Object) For `Availability` and `Latency`: the APM service, usually a `kloudfuse_apm_service` data source (`service = data.kloudfuse_apm_service.checkout`). Its `name` and `hash` are used. Changing it replaces the SLO. (see [below for nested schema](#nestedatt--service))
-- `time_window` (Number) The window, in days: `7` (the default) or `30`, or `1` where short windows are enabled (Kloudfuse would store `1` as `7` elsewhere, so the provider refuses it there). Changing it replaces the SLO.
+- `time_window` (Number) The window, in days: `7` (the default) or `30`, or `1` where short windows are enabled (Kloudfuse would store `1` as `7` elsewhere, so the provider refuses it there). Changing it replaces the SLO, deleting the old one first; Kloudfuse doesn't report whether short windows are enabled, so a change to `1` on an install without them deletes the SLO and then fails the create (the plan warns).
 - `total_events_query` (String) For `Custom`: the PromQL query for total events, with each range as `[{{.time_window}}]`.
 
 ### Read-Only

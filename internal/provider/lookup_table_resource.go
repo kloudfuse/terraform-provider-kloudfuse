@@ -231,7 +231,7 @@ func (r *LookupTableResource) ModifyPlan(ctx context.Context, req resource.Modif
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_lookup_table", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_lookup_table", req, resp)
 	var file types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("file"), &file)...)
 	if resp.Diagnostics.HasError() {
@@ -379,7 +379,18 @@ func (r *LookupTableResource) Create(ctx context.Context, req resource.CreateReq
 		// the response is lost): keep a table that exists now in the state,
 		// so Terraform marks it tainted and the next apply replaces it,
 		// rather than refusing to create over it.
-		if t, gerr := r.client.GetLookupTable(ctx, name); gerr == nil && t != nil {
+		t, gerr := r.client.GetLookupTable(ctx, name)
+		if gerr != nil {
+			// The list fails as a whole when Pinot can't be read: whether
+			// the table was made is unknown.
+			resp.Diagnostics.AddError("Lookup table may have been created incompletely",
+				fmt.Sprintf("Creating lookup table %q failed, and the lookup tables couldn't be listed afterwards "+
+					"to tell whether it was made anyway: %s. If it exists now, the next apply refuses to create "+
+					"over it: import it (terraform import <address> %s) and apply, which uploads the file again.",
+					name, gerr, name))
+			return
+		}
+		if t != nil {
 			plan.ID = types.StringValue(name)
 			plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeLookupTable, name, &resp.Diagnostics)
 			resp.Diagnostics.AddError("Lookup table created incompletely",
@@ -407,8 +418,8 @@ func (r *LookupTableResource) Read(ctx context.Context, req resource.ReadRequest
 	}
 	if t == nil {
 		if goneFromState(ctx, r.client, client.ManagedTypeLookupTable, state.TableName.ValueString(), "lookup table",
-			"logs-query-service leaves a table out of its list when it fails to read it from Pinot (and answers "+
-				"no list at all when Pinot's controller can't be reached), or when the token can't see its folder.",
+			"logs-query-service leaves a table out of its list when the token can't see its folder (the "+
+				"folder's permissions).",
 			&resp.Diagnostics) {
 			resp.State.RemoveResource(ctx)
 		}

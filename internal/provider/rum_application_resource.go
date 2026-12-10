@@ -119,7 +119,7 @@ func (r *RumApplicationResource) ModifyPlan(ctx context.Context, req resource.Mo
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_rum_application", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_rum_application", req, resp)
 }
 
 func (r *RumApplicationResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
