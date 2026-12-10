@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+	"github.com/prometheus/common/model"
 )
 
 // The fake's alert-rule side: the AlertProxy routes the provider uses, with
@@ -92,9 +93,19 @@ func grafanaView(r client.AlertRule) map[string]any {
 	out["provenance"] = ""
 	out["keep_firing_for"] = "0s"
 	// user-mgmt-service's rule conversion stores 2 for an unset or zero
-	// value; notification_settings is kept as written.
+	// value. notification_settings durations are Prometheus model.Duration
+	// in Grafana and read back canonical (24h as 1d, 90m as 1h30m).
 	if v, _ := out["missingSeriesEvalsToResolve"].(float64); v <= 0 {
 		out["missingSeriesEvalsToResolve"] = 2
+	}
+	if ns, ok := out["notification_settings"].(map[string]any); ok {
+		for _, k := range []string{"group_wait", "group_interval", "repeat_interval"} {
+			if v, ok := ns[k].(string); ok {
+				if d, err := model.ParseDuration(v); err == nil {
+					ns[k] = d.String()
+				}
+			}
+		}
 	}
 	if _, ok := out["notification_settings"]; !ok {
 		out["notification_settings"] = nil
