@@ -45,7 +45,7 @@ resource "kloudfuse_service_account" "test" {
 					resource.TestCheckResourceAttr(saAddr, "id", "ci deploy"),
 					resource.TestCheckResourceAttr(saAddr, "role", "Admin"),
 					resource.TestCheckResourceAttr(saAddr, "disabled", "false"),
-					// The list doesn't return the login; it comes from the by-name GET.
+					// The list doesn't return the login; it comes from Grafana by id.
 					resource.TestCheckResourceAttr(saAddr, "login", "sa-1-ci-deploy"),
 					resource.TestCheckResourceAttrSet(saAddr, "grafana_id"),
 					expectStrings("mappings", func() []string { return ums.saMappings("ci deploy") }, "logs-read"),
@@ -123,7 +123,12 @@ resource "kloudfuse_service_account" "test" {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
-			{Config: cfg("Viewer")}, // create goes by body, and reads use the exact list
+			{
+				// Create goes by body, and reads use the exact list. The login
+				// is read by id: the by-name GET would answer with "aci".
+				Config: cfg("Viewer"),
+				Check:  resource.TestCheckResourceAttr(saAddr, "login", "sa-1-ci"),
+			},
 			{
 				Config:      cfg("Admin"),
 				ExpectError: regexp.MustCompile(`(?s)Unsafe service account name.*resolves\s+"ci"\s+to\s+the\s+account\s+"aci"`),

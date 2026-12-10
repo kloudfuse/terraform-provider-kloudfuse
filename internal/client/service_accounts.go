@@ -137,6 +137,25 @@ func (c *Client) GetServiceAccountByName(ctx context.Context, name string) (*Ser
 	return &got, nil
 }
 
+// GetServiceAccountLogin returns the Grafana login of the account with
+// Grafana id id, from Grafana's GET /api/serviceaccounts/{id} (proxied by UMS
+// at /grafana/api/...). UMS's own list and create responses leave the login
+// out, and its by-name GET may resolve to another account (bugzilla#1831),
+// so this by-id lookup is the only exact source.
+func (c *Client) GetServiceAccountLogin(ctx context.Context, id int64) (string, error) {
+	var got struct {
+		ID    int64  `json:"id"`
+		Login string `json:"login"`
+	}
+	if err := c.Get(ctx, fmt.Sprintf("/grafana/api/serviceaccounts/%d", id), nil, &got); err != nil {
+		return "", err
+	}
+	if got.ID != id {
+		return "", fmt.Errorf("grafana returned service account id %d for id %d", got.ID, id)
+	}
+	return got.Login, nil
+}
+
 // CheckResolves verifies that UMS's by-name endpoints resolve name to the
 // account sa (found by FindServiceAccount). It returns an error wrapping
 // ErrNameResolvesElsewhere when they wouldn't.

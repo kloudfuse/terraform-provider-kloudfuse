@@ -137,6 +137,12 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		seg = append(seg, d)
 	}
+	// Grafana's GET /api/serviceaccounts/{id}, through UMS's /grafana proxy:
+	// the one place the login is returned for an exact account.
+	if len(seg) == 4 && seg[0] == "grafana" && seg[1] == "api" && seg[2] == "serviceaccounts" && r.Method == http.MethodGet {
+		f.serveGrafanaServiceAccount(w, seg[3])
+		return
+	}
 	if len(seg) < 2 || seg[0] != "rbac" {
 		f.unexpected(w, r)
 		return
@@ -685,6 +691,19 @@ func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, s
 	default:
 		f.unexpected(w, r)
 	}
+}
+
+func (f *fakeUMS) serveGrafanaServiceAccount(w http.ResponseWriter, id string) {
+	for _, sa := range f.sas {
+		if fmt.Sprint(sa.LocalGrafanaID) == id {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": sa.LocalGrafanaID, "name": sa.Name, "login": sa.Login, "orgId": 1,
+				"isDisabled": sa.IsDisabled, "role": sa.Role,
+			})
+			return
+		}
+	}
+	http.Error(w, `{"message":"service account not found"}`, http.StatusNotFound)
 }
 
 // --- service account helpers for tests ---

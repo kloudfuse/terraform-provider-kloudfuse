@@ -358,25 +358,23 @@ func (r *ServiceAccountResource) readInto(ctx context.Context, name string, m *S
 	return true
 }
 
-// login returns the account's Grafana login. The list endpoint doesn't
-// return it (UMS GetServiceAccounts leaves it out), so it comes from the
-// by-name GET, used only if it resolves to this account (it matches names
-// loosely, bugzilla#1831). The login never changes for an account (a new
+// login returns the account's Grafana login. UMS's list doesn't return it
+// and its by-name GET is a substring search that can answer with another
+// account (bugzilla#1831: "prod" beside "ops-prod"), so it's read from
+// Grafana by the account's id. The login never changes for an account (a new
 // name replaces the account), so a known one is kept without asking again.
 func (r *ServiceAccountResource) login(ctx context.Context, sa *client.ServiceAccount, m *ServiceAccountResourceModel, diags *diag.Diagnostics) string {
 	if prior := m.Login.ValueString(); prior != "" && m.GrafanaID.ValueInt64() == sa.LocalGrafanaID {
 		return prior
 	}
-	got, err := r.client.GetServiceAccountByName(ctx, sa.Name)
+	login, err := r.client.GetServiceAccountLogin(ctx, sa.LocalGrafanaID)
 	if err != nil {
 		diags.AddWarning("Couldn't read the service account's login",
-			fmt.Sprintf("Reading %q by name failed, so login is left empty for now: %s", sa.Name, err))
+			fmt.Sprintf("Reading service account %q (Grafana id %d) failed, so login is left empty for now; the next "+
+				"refresh tries again: %s", sa.Name, sa.LocalGrafanaID, err))
 		return ""
 	}
-	if got.LocalGrafanaID != sa.LocalGrafanaID {
-		return "" // resolves to another account; CheckResolves reports it on writes
-	}
-	return got.Login
+	return login
 }
 
 func stringOrNull(s types.String) types.String {
