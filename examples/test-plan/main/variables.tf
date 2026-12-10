@@ -63,7 +63,7 @@ variable "llm_model_price" {
 # and clears it on destroy, so they're off unless you turn them on.
 
 variable "manage_archives" {
-  description = "Terraform owns EVERY archive: create is refused while the install has archives not in the configuration (import them first), destroy deletes them all."
+  description = "Terraform owns EVERY archive: create is refused while the install has archives not in the configuration or configured differently (import them first); destroy deletes only the archives in state."
   type        = bool
   default     = false
 }
