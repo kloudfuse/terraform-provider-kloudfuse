@@ -95,10 +95,14 @@ func TestRegexAlternatives(t *testing.T) {
 	if got := splitRegexAlternatives(joined[0].Values[0]); strings.Join(got, ",") != `GET .*,x|y,\(z` {
 		t.Errorf("split %q", got)
 	}
-	for _, v := range []string{"GET .*", "(a)", "(a)(b)|(c)", "(a)|b", "(a|b)", "([)])|(c)x", "(a))|((b)"} {
+	for _, v := range []string{"GET .*", "(a)", "(a)(b)|(c)", "(a)|b", "(a|b)", "([)])|(c)x", "(a))|((b)", "(?:a)|(?:b)", "(?i:GET .*)|(POST)", "(a)|(?i)b"} {
 		if got := splitRegexAlternatives(v); got != nil {
 			t.Errorf("%q split into %q", v, got)
 		}
+	}
+	// A value holding a flag group is wrapped in a plain group, and splits back.
+	if got := splitRegexAlternatives(joinRegexAlternatives([]Filter{{Operator: FilterRegex, Values: []string{"(?i)get", "(?:post)"}}})[0].Values[0]); strings.Join(got, ",") != "(?i)get,(?:post)" {
+		t.Errorf("flag groups: %q", got)
 	}
 	if got := splitRegexAlternatives("([)])|(c)"); strings.Join(got, ",") != "[)],c" {
 		t.Errorf("class: %q", got)
