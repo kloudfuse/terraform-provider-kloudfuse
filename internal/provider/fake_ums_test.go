@@ -107,6 +107,9 @@ type fakeUMS struct {
 	// failConfigOps makes the next n calls of a config-mgmt-service root
 	// field (pauseMetricShapingRule, ...) answer a GraphQL error, unapplied.
 	failConfigOps map[string]int
+	// passConfigOps lets the next n calls of a root field through before
+	// failConfigOps applies to it (to fail its second call, say).
+	passConfigOps map[string]int
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool

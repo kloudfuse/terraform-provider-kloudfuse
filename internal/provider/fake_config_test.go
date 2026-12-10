@@ -114,7 +114,9 @@ func (f *fakeUMS) serveConfigGraph(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(strings.TrimSpace(body.Query), "mutation") {
 		f.configWrites++
 	}
-	if f.failConfigOps[root] > 0 {
+	if f.passConfigOps[root] > 0 {
+		f.passConfigOps[root]--
+	} else if f.failConfigOps[root] > 0 {
 		f.failConfigOps[root]--
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{root: nil}, "errors": []any{map[string]any{"message": "boom"}}})
 		return

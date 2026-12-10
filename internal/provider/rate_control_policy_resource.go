@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -142,7 +143,9 @@ func (r *RateControlPolicyResource) Schema(ctx context.Context, req resource.Sch
 					"gives each class a share in proportion to the class's rate (in whole percent of `ingestion_rate`), and " +
 					"never less than 1. Traffic is charged to the bucket per series (the samples it carries) or per event, and " +
 					"per batch for Kinesis and Heroku logs, so a charge larger than a class's bucket is always dropped. `0` " +
-					"doesn't turn bursting off: every bucket is then 1, which drops every such charge (the plan warns).",
+					"doesn't turn bursting off: every bucket is then 1, which drops every such charge. The plan warns about `0`, " +
+					"and about any class whose share is 1 even on a single ingester (a class under 1% of `ingestion_rate` " +
+					"always is).",
 				Required:   true,
 				Validators: rcRateValidators(),
 			},
@@ -307,31 +310,75 @@ func (r *RateControlPolicyResource) ValidateConfig(ctx context.Context, req reso
 	}
 }
 
-// rcWarnZeroRates warns about the zeros the ingester doesn't read as "no
-// limit": burst 0 is a bucket of 1 (UpdatePolicy raises a 0 bucket to 1),
-// and rate 0 is a class whose traffic is all dropped (Limit 0).
+// rcBurstCharge is what a bucket of 1 means for traffic, for the warnings.
+const rcBurstCharge = "Traffic is charged per series (all the samples a series carries in one request) or per event, and " +
+	"per batch for Kinesis and Heroku logs: a series with more than one sample, or a batch of more than one line, is " +
+	"always dropped. Set burst so that each class's share (burst / ingester replicas x the class's whole percent of " +
+	"ingestion_rate) covers the largest batch you expect."
+
+// rcClassBucket is the largest bucket the ingester gives a class of rate
+// out of burst: its share on a single ingester (UpdatePolicy: the class's
+// whole percent of ingestionRate, times burst / replicas, at least 1). More
+// replicas only make it smaller.
+func rcClassBucket(burst, ingestionRate, rate int64) int64 {
+	pct := rate * 100 / ingestionRate
+	if b := int64(float64(burst) * float64(pct) / 100); b > 1 {
+		return b
+	}
+	return 1
+}
+
+// rcWarnZeroRates warns about the values the ingester doesn't read as "no
+// limit": a class whose bucket works out to 1 (burst 0, or a share of
+// burst below 2: UpdatePolicy raises a 0 bucket to 1), and rate 0, a class
+// whose traffic is all dropped (Limit 0).
 func rcWarnZeroRates(m *RateControlPolicyResourceModel, def rcDefaultModel, classes []rcClassModel, diags *diag.Diagnostics) {
-	if !m.Burst.IsUnknown() && !m.Burst.IsNull() && m.Burst.ValueInt64() == 0 {
+	burstKnown := !m.Burst.IsUnknown() && !m.Burst.IsNull()
+	if burstKnown && m.Burst.ValueInt64() == 0 {
 		diags.AddAttributeWarning(path.Root("burst"), "burst = 0 is a bucket of 1, not unlimited",
-			"The ingester gives every class a bucket of at least 1, so with burst = 0 each class's bucket is 1. Traffic is "+
-				"charged per series (all the samples a series carries in one request) or per event, and per batch for Kinesis "+
-				"and Heroku logs: a series with more than one sample, or a batch of more than one line, is always dropped. Set "+
-				"burst so that each class's share (burst / ingester replicas x the class's percent of ingestion_rate) covers the "+
-				"largest batch you expect.")
+			"The ingester gives every class a bucket of at least 1, so with burst = 0 each class's bucket is 1. "+rcBurstCharge)
+	} else if burstKnown && !m.IngestionRate.IsUnknown() && !m.IngestionRate.IsNull() && m.IngestionRate.ValueInt64() > 0 {
+		burst, ingest := m.Burst.ValueInt64(), m.IngestionRate.ValueInt64()
+		var ones []string
+		if !def.Rate.IsUnknown() && !def.Rate.IsNull() && def.Rate.ValueInt64() > 0 && rcClassBucket(burst, ingest, def.Rate.ValueInt64()) == 1 {
+			ones = append(ones, strconv.Quote(client.RateControlDefaultClass))
+		}
+		for _, c := range classes {
+			if c.Name.IsUnknown() || c.Rate.IsUnknown() || c.Rate.IsNull() || c.Rate.ValueInt64() <= 0 || !rcHasRules(c) {
+				continue
+			}
+			if rcClassBucket(burst, ingest, c.Rate.ValueInt64()) == 1 {
+				ones = append(ones, strconv.Quote(c.Name.ValueString()))
+			}
+		}
+		if len(ones) > 0 {
+			which := "bucket of class " + ones[0] + " is"
+			if len(ones) > 1 {
+				which = "buckets of classes " + strings.Join(ones, ", ") + " are"
+			}
+			diags.AddAttributeWarning(path.Root("burst"), "A class's burst bucket is 1",
+				fmt.Sprintf("The ingester gives each class a bucket of burst / ingester replicas x the class's whole percent of "+
+					"ingestion_rate, and at least 1. With burst = %d, the %s 1 even on a single ingester. %s",
+					burst, which, rcBurstCharge))
+		}
 	}
 	if !def.Rate.IsUnknown() && !def.Rate.IsNull() && def.Rate.ValueInt64() == 0 {
 		diags.AddAttributeWarning(path.Root("default_class").AtName("rate"), "The default class's rate is 0",
 			"Rate 0 drops all of a class's traffic, so all traffic that no custom class's label rules route elsewhere is dropped.")
 	}
 	for i, c := range classes {
-		if c.Rate.IsUnknown() || c.Rate.IsNull() || c.Rate.ValueInt64() != 0 || c.LabelRule.IsNull() ||
-			(!c.LabelRule.IsUnknown() && len(c.LabelRule.Elements()) == 0) {
+		if c.Rate.IsUnknown() || c.Rate.IsNull() || c.Rate.ValueInt64() != 0 || !rcHasRules(c) {
 			continue
 		}
 		diags.AddAttributeWarning(path.Root("custom_class").AtListIndex(i).AtName("rate"), "A custom class's rate is 0",
 			fmt.Sprintf("Rate 0 drops all of a class's traffic, so all traffic the label rules of class %q match is dropped. "+
 				"To stop routing traffic to the class, remove its label rules instead.", c.Name.ValueString()))
 	}
+}
+
+// rcHasRules reports whether c may have label rules (unknown counts).
+func rcHasRules(c rcClassModel) bool {
+	return !c.LabelRule.IsNull() && (c.LabelRule.IsUnknown() || len(c.LabelRule.Elements()) > 0)
 }
 
 // rcEvaluationOrder is the class of each label rule the provider writes for
@@ -430,7 +477,8 @@ func (r *RateControlPolicyResource) write(ctx context.Context, m *RateControlPol
 		diags.AddError("Failed to read the rate control class label rules", err.Error())
 		return false
 	}
-	if kept, removed := rcPruneRules(current, p); len(removed) > 0 {
+	kept, removed := rcPruneRules(current, p)
+	if len(removed) > 0 {
 		if err := r.client.PutRateControlLabelRules(ctx, p.StreamType, kept); err != nil {
 			diags.AddError("Failed to save the rate control class label rules",
 				fmt.Sprintf("Before saving the %s policy, Terraform removes the label rules for %s, which the policy no longer "+
@@ -439,13 +487,30 @@ func (r *RateControlPolicyResource) write(ctx context.Context, m *RateControlPol
 			return false
 		}
 	}
+	// pruned says what the prune step already changed, for the errors of
+	// the steps after it.
+	pruned := ""
+	if len(removed) > 0 {
+		pruned = fmt.Sprintf(" The label rules for %s had already been removed, so until an apply succeeds the traffic they "+
+			"matched goes to the next matching rule or to the default class, and is held to that class's rate (dropped "+
+			"if the rate is 0).", strings.Join(rcQuoteAll(removed), ", "))
+	}
 	if err := r.client.PutRateControlPolicy(ctx, p); err != nil {
-		diags.AddError("Failed to save the rate control policy", err.Error())
+		if pruned == "" {
+			diags.AddError("Failed to save the rate control policy",
+				fmt.Sprintf("The %s policy and its class label rules weren't changed: %s", p.StreamType, err))
+		} else {
+			diags.AddError("Failed to save the rate control policy",
+				fmt.Sprintf("The %s policy wasn't saved: %s.%s The policy and the other rules weren't changed; the next apply "+
+					"saves them.", p.StreamType, err, pruned))
+		}
 		return false
 	}
 	if err := r.client.PutRateControlLabelRules(ctx, p.StreamType, rules); err != nil {
 		diags.AddError("Failed to save the rate control class label rules",
-			fmt.Sprintf("The %s policy was saved, but its class label rules weren't: %s", p.StreamType, err))
+			fmt.Sprintf("The %s policy was saved, but its class label rules weren't: %s. Until an apply saves them, the "+
+				"stream keeps its previous rules (less any for classes the new policy doesn't have), so the planned rules "+
+				"don't route any traffic yet.%s The next apply saves the rules.", p.StreamType, err, pruned))
 		return true
 	}
 	return true

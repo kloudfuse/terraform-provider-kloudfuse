@@ -817,6 +817,110 @@ func TestRateControlPolicy_RenameClassDropsNothing(t *testing.T) {
 	})
 }
 
+// A failure at each write step: removing the dropped class's rules, saving
+// the policy, saving the new rules. Each error says what was already
+// changed, no state routes a rule to a missing class, and the next apply
+// finishes the change.
+func TestRateControlPolicy_WriteFailures(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(second string) string {
+		return rcConfig(ums.URL(), `
+  stream_type    = "METRICS"
+  ingestion_rate = 1000
+  burst          = 100
+  default_class  = { rate = 500 }
+  custom_class = [
+    {
+      name       = "batch"
+      rate       = 100
+      label_rule = [{ labels = { namespace = "batch-.*" } }]
+    },
+    {
+      name       = "`+second+`"
+      rate       = 100
+      label_rule = [{ labels = { service = "chatty" } }]
+    },
+  ]
+`)
+	}
+	rulesNoisy := []client.RateControlLabelRule{
+		{ClassName: "batch", Labels: []client.RateControlLabelSel{{Key: "namespace", Value: "batch-.*"}}},
+		{ClassName: "noisy", Labels: []client.RateControlLabelSel{{Key: "service", Value: "chatty"}}},
+	}
+	// expect checks the fake's policy classes and rules, and that no write
+	// left a rule routing to a missing class.
+	expect := func(classes, rules string) {
+		t.Helper()
+		ums.withConfig(func() {
+			s := ums.rateControl()
+			var names []string
+			for _, c := range s.policies["METRICS"].CustomClasses {
+				names = append(names, c.Name)
+			}
+			if got := strings.Join(names, " "); got != classes {
+				t.Errorf("policy classes = %q, want %q", got, classes)
+			}
+			if got := rcRuleSummary(s.rules["METRICS"]); got != rules {
+				t.Errorf("rules = %q, want %q", got, rules)
+			}
+			if len(s.dropped) > 0 {
+				t.Errorf("traffic dropped: %v", s.dropped)
+			}
+		})
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("noisy")},
+			{
+				// Step 1, removing the "noisy" rules, fails: nothing changes.
+				PreConfig: func() {
+					ums.withConfig(func() { ums.failConfigOps = map[string]int{"addOrUpdateRateControlClassLabelRules": 1} })
+				},
+				Config:      cfg("loud"),
+				ExpectError: regexp.MustCompile(`(?s)Failed to save the rate control class label rules.*"noisy".*nothing\s+was\s+changed`),
+			},
+			{
+				// Step 2, the policy, fails after the "noisy" rules are gone:
+				// the error says so.
+				PreConfig: func() {
+					expect("batch noisy", "batch{namespace=batch-.*} noisy{service=chatty}")
+					ums.withConfig(func() { ums.failConfigOps = map[string]int{"addOrUpdateRateControlPolicy": 1} })
+				},
+				Config: cfg("loud"),
+				ExpectError: regexp.MustCompile(`(?s)Failed to save the rate control policy.*rules\s+for\s+"noisy"\s+had\s+already\s+been\s+removed.*` +
+					`default\s+class`),
+			},
+			{
+				// Step 3, the new rules, fails after the policy is saved.
+				PreConfig: func() {
+					expect("batch noisy", "batch{namespace=batch-.*}")
+					ums.withConfig(func() {
+						ums.rateControl().rules["METRICS"] = rulesNoisy
+						ums.passConfigOps = map[string]int{"addOrUpdateRateControlClassLabelRules": 1}
+						ums.failConfigOps = map[string]int{"addOrUpdateRateControlClassLabelRules": 1}
+					})
+				},
+				Config: cfg("loud"),
+				ExpectError: regexp.MustCompile(`(?s)policy\s+was\s+saved,\s+but\s+its\s+class\s+label\s+rules\s+weren't.*` +
+					`rules\s+for\s+"noisy"\s+had\s+already\s+been\s+removed`),
+			},
+			{
+				// The next apply finishes the change.
+				PreConfig: func() { expect("batch loud", "batch{namespace=batch-.*}") },
+				Config:    cfg("loud"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rcAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: func(*terraform.State) error {
+					expect("batch loud", "batch{namespace=batch-.*} loud{service=chatty}")
+					return nil
+				},
+			},
+		},
+	})
+}
+
 func TestRateControlPolicy_ZeroWarnings(t *testing.T) {
 	rule := types.ListValueMust(rcRuleType, []attr.Value{types.ObjectValueMust(rcRuleAttrTypes, map[string]attr.Value{
 		"labels": types.MapValueMust(types.StringType, map[string]attr.Value{"a": types.StringValue("b")}),
@@ -844,5 +948,43 @@ func TestRateControlPolicy_ZeroWarnings(t *testing.T) {
 	want := []string{"burst = 0 is a bucket of 1, not unlimited", "The default class's rate is 0", "A custom class's rate is 0"}
 	if !slices.Equal(got, want) {
 		t.Errorf("warnings = %v, want %v", got, want)
+	}
+
+	// Buckets of 1 from a nonzero burst: the class's whole percent of
+	// ingestion_rate times burst, at least 1, on a single ingester.
+	buckets := func(burst, def int64, classes ...rcClassModel) []string {
+		var diags diag.Diagnostics
+		m := RateControlPolicyResourceModel{Burst: types.Int64Value(burst), IngestionRate: types.Int64Value(1000)}
+		rcWarnZeroRates(&m, rcDefaultModel{Rate: types.Int64Value(def)}, classes, &diags)
+		var out []string
+		for _, d := range diags.Warnings() {
+			out = append(out, d.Summary()+": "+d.Detail())
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name    string
+		burst   int64
+		def     int64
+		classes []rcClassModel
+		want    string // a substring of the only warning, "" for none
+	}{
+		{"shares above 1", 100, 500, []rcClassModel{class("a", 100, rule)}, ""},
+		// 9 / 1000 is 0%: a bucket of 1 whatever burst is.
+		{"class under 1%", 1000000, 500, []rcClassModel{class("a", 9, rule)}, `bucket of class "a" is 1`},
+		// 10% of 15 is 1.5, truncated to 1.
+		{"share of 1", 15, 500, []rcClassModel{class("a", 100, rule)}, `bucket of class "a" is 1`},
+		{"default class", 5, 100, []rcClassModel{class("a", 800, rule)}, `bucket of class "default" is 1`},
+		{"several", 1, 500, []rcClassModel{class("a", 400, rule)}, `buckets of classes "default", "a" are 1`},
+		// A class without label rules gets no traffic.
+		{"no rules", 15, 500, []rcClassModel{class("spare", 100, types.ListNull(rcRuleType))}, ""},
+	} {
+		got := buckets(tc.burst, tc.def, tc.classes...)
+		switch {
+		case tc.want == "" && len(got) != 0:
+			t.Errorf("%s: unexpected warnings %v", tc.name, got)
+		case tc.want != "" && (len(got) != 1 || !strings.Contains(got[0], "A class's burst bucket is 1") || !strings.Contains(got[0], tc.want)):
+			t.Errorf("%s: warnings = %v, want one with %q", tc.name, got, tc.want)
+		}
 	}
 }
