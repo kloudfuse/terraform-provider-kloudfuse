@@ -54,6 +54,9 @@ type fakeUMS struct {
 	// losePutResponse makes the next query-priority or class-defaults PUT
 	// take effect but answer 503 (a lost response).
 	losePutResponse bool
+	// dropWritePuts makes the next n query-priority PUTs that delete nothing
+	// fail with 503 before taking effect (a transient error).
+	dropWritePuts int
 
 	// Capabilities and lock settings (see serveCapabilities).
 	capsMissing      bool              // the capabilities query doesn't exist (422, like gqlgen)
@@ -72,6 +75,7 @@ type fakeUMS struct {
 	loseFolderCreateResponse  bool // create the folder, then answer 502
 	failFolderCreate502       bool // answer 502 without creating
 	loseDashboardSaveResponse bool // save the dashboard, then answer 502
+	failDashboardGets         int  // the next n dashboard GETs answer 502
 	// rewriteDashboardOnSave, if set, changes a dashboard model as it's
 	// stored, like a server-side migration (e.g. of schemaVersion).
 	rewriteDashboardOnSave func(model map[string]any)
@@ -172,7 +176,8 @@ func newFakeUMS(t *testing.T) *fakeUMS {
 		folderKFObjects: map[string]bool{},
 		folderPerms:     map[string][]client.FolderPermissionItem{},
 		dashboards:      map[string]*fakeDashboard{},
-		// The shipped defaults (UMS migration 000011).
+		// The shipped defaults (UMS migration 000011), with no updated_by
+		// since a migration, not an API caller, wrote them.
 		classDefaults: client.QuerySlots{
 			client.QueryClassInteractive: {"*": qslot("medium", 180000)},
 			client.QueryClassMachine:     {"*": qslot("low", 90000)},
@@ -247,6 +252,12 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(seg) >= 3 && seg[0] == "grafana" && seg[1] == "apis" && seg[2] == "notifications.alerting.grafana.app" {
 		f.serveTemplateAPI(w, r, seg[2:])
+		return
+	}
+	// Grafana's GET /api/serviceaccounts/{id}, through UMS's /grafana proxy:
+	// the one place the login is returned for an exact account.
+	if len(seg) == 4 && seg[0] == "grafana" && seg[1] == "api" && seg[2] == "serviceaccounts" && r.Method == http.MethodGet {
+		f.serveGrafanaServiceAccount(w, seg[3])
 		return
 	}
 	if len(seg) >= 3 && seg[0] == "grafana" && seg[1] == "api" {
@@ -980,6 +991,19 @@ func (f *fakeUMS) serveServiceAccounts(w http.ResponseWriter, r *http.Request, s
 	}
 }
 
+func (f *fakeUMS) serveGrafanaServiceAccount(w http.ResponseWriter, id string) {
+	for _, sa := range f.sas {
+		if fmt.Sprint(sa.LocalGrafanaID) == id {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": sa.LocalGrafanaID, "name": sa.Name, "login": sa.Login, "orgId": 1,
+				"isDisabled": sa.IsDisabled, "role": sa.Role,
+			})
+			return
+		}
+	}
+	http.Error(w, `{"message":"service account not found"}`, http.StatusNotFound)
+}
+
 // --- service account helpers for tests ---
 
 func (f *fakeUMS) addSA(name string) {
@@ -1114,6 +1138,17 @@ func (f *fakeUMS) tokenID(saName, tokenName string) int64 {
 	return 0
 }
 
+func hasDelete(u client.QuerySlotsUpdate) bool {
+	for _, streams := range u {
+		for _, slot := range streams {
+			if slot == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func qslot(priority string, timeout int64) client.QuerySlot {
 	return client.QuerySlot{Priority: &priority, TimeoutMs: &timeout}
 }
@@ -1158,6 +1193,11 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 		var req client.QuerySlotsUpdate
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid request payload", http.StatusBadRequest)
+			return
+		}
+		if f.dropWritePuts > 0 && !hasDelete(req) {
+			f.dropWritePuts--
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		if f.qp[key] == nil {
@@ -1246,7 +1286,9 @@ func (f *fakeUMS) serveClassDefaults(w http.ResponseWriter, r *http.Request) {
 				if f.classDefaults[class] == nil {
 					f.classDefaults[class] = map[string]client.QuerySlot{}
 				}
-				f.classDefaults[class][stream] = *slot
+				written := *slot
+				written.UpdatedBy = "sa-1-terraform" // UMS records the caller of every API write
+				f.classDefaults[class][stream] = written
 			}
 		}
 		f.armedGetFailure = f.failGetAfterPut
@@ -1597,6 +1639,11 @@ func (f *fakeUMS) serveDashboards(w http.ResponseWriter, r *http.Request, seg []
 		}
 		_ = json.NewEncoder(w).Encode(client.DashboardSaveResult{UID: uid, ID: f.grafanaIDs, URL: "/grafana/d/" + uid, Version: version})
 	case len(seg) == 2 && seg[0] == "uid":
+		if r.Method == http.MethodGet && f.failDashboardGets > 0 {
+			f.failDashboardGets--
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
 		d, ok := f.dashboards[seg[1]]
 		if !ok {
 			http.Error(w, "Dashboard not found", http.StatusNotFound)
