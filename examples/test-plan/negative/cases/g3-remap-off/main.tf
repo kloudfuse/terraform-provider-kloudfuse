@@ -1,0 +1,11 @@
+terraform {
+  required_providers {
+    kloudfuse = { source = "kloudfuse/kloudfuse" }
+  }
+}
+
+provider "kloudfuse" {}
+
+resource "kloudfuse_remap_config" "gated" {
+  rules = []
+}
