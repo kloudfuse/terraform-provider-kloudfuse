@@ -138,7 +138,7 @@ func (r *FavoriteFacetResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_favorite_facet", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_favorite_facet", req, resp)
 }
 
 func (r *FavoriteFacetResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

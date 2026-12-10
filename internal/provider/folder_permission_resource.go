@@ -186,7 +186,7 @@ func (r *FolderPermissionResource) ModifyPlan(ctx context.Context, req resource.
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_folder_permission", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_folder_permission", req, resp)
 }
 
 func (r *FolderPermissionResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

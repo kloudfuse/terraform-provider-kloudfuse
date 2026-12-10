@@ -107,7 +107,7 @@ func (r *FolderResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_folder", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_folder", req, resp)
 }
 
 func (r *FolderResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
