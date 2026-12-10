@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -14,23 +15,69 @@ import (
 
 // fakeUMS is an in-memory stand-in for the user-mgmt-service REST API under
 // /rbac. It mirrors the real handlers' status codes and plain-text errors
-// (pkg/handlers/policy_handler.go) closely enough to test full resource
-// lifecycles through the Terraform CLI.
+// (pkg/handlers/policy_handler.go, group_handler.go) closely enough to test
+// full resource lifecycles through the Terraform CLI.
+//
+// It also reproduces two UMS behaviours the provider works around: renaming
+// a team leaves its policy mappings under the old name, and deleting a team
+// leaves its mappings behind.
 type fakeUMS struct {
 	t   *testing.T
 	srv *httptest.Server
 
 	mu       sync.Mutex
 	policies map[string]client.Policy
+	teams    map[string]*fakeTeam
+	users    map[string]string // lower(email) -> email as stored
+	mappings map[mappingKey]bool
+
 	// writesWithoutHeader counts writes missing X-Kloudfuse-Managed-By.
 	writesWithoutHeader int
 	// failGets makes the next n policy GETs return 500 (not retried).
 	failGets int
+	// loseRenameResponses makes the next n team renames take effect but
+	// answer 503, as if the response was lost (the client retries the PUT).
+	loseRenameResponses int
+	// failUnassigns makes the next n mapping DELETEs return 500.
+	failUnassigns int
+	// failRenames makes the next n team renames fail with 500, unapplied.
+	failRenames int
+	// failTeamGetsAfterRenameError arms that many 500s on GET /groups/{name}
+	// when a rename fails or its response is lost, so confirming the outcome
+	// fails too.
+	failTeamGetsAfterRenameError int
+	// failTeamGets makes the next n GET /groups/{name} fail as UMS does when
+	// Grafana is unreachable: 404 "Group not found", with the team list
+	// (GET /groups) failing with 500 right after.
+	failTeamGets int
+	failTeamList int
+	// claimAfterFirstGet: the first GET for this team name answers 404 (and
+	// the team list, which the client checks next, agrees) and then the team
+	// is created, as if another apply claimed the name.
+	claimAfterFirstGet string
+	claimAfterList     string
+	// afterTeamPut runs once (under the lock) after the next successful
+	// PUT /groups/{name}, to change the server mid-apply as SSO sync or a UI
+	// user could.
+	afterTeamPut func(f *fakeUMS)
 }
+
+type fakeTeam struct {
+	email   string
+	members map[string]client.TeamMember // lower(email) -> member
+}
+
+type mappingKey struct{ policy, entityType, entityName string }
 
 func newFakeUMS(t *testing.T) *fakeUMS {
 	t.Helper()
-	f := &fakeUMS{t: t, policies: map[string]client.Policy{}}
+	f := &fakeUMS{
+		t:        t,
+		policies: map[string]client.Policy{},
+		teams:    map[string]*fakeTeam{},
+		users:    map[string]string{},
+		mappings: map[mappingKey]bool{},
+	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -50,9 +97,41 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 		f.writesWithoutHeader++
 	}
 
-	const prefix = "/rbac/policies"
+	// Split the escaped path into decoded segments, as a router using
+	// UseEncodedPath would. (Real UMS routes on the decoded path, which is
+	// why the provider rejects "/" in names.)
+	var seg []string
+	for _, s := range strings.Split(strings.Trim(r.URL.EscapedPath(), "/"), "/") {
+		d, err := url.PathUnescape(s)
+		if err != nil {
+			http.Error(w, "bad path", http.StatusBadRequest)
+			return
+		}
+		seg = append(seg, d)
+	}
+	if len(seg) < 2 || seg[0] != "rbac" {
+		f.unexpected(w, r)
+		return
+	}
+
+	switch seg[1] {
+	case "policies":
+		f.servePolicies(w, r, seg[2:])
+	case "groups":
+		f.serveTeams(w, r, seg[2:])
+	default:
+		f.unexpected(w, r)
+	}
+}
+
+func (f *fakeUMS) unexpected(w http.ResponseWriter, r *http.Request) {
+	f.t.Errorf("fakeUMS: unexpected request %s %s", r.Method, r.URL.String())
+	http.Error(w, "not found", http.StatusNotFound)
+}
+
+func (f *fakeUMS) servePolicies(w http.ResponseWriter, r *http.Request, seg []string) {
 	switch {
-	case r.URL.Path == prefix && r.Method == http.MethodPost:
+	case len(seg) == 0 && r.Method == http.MethodPost:
 		var p client.Policy
 		if err := json.NewDecoder(r.Body).Decode(&p); err != nil || p.Name == "" {
 			http.Error(w, "Invalid request payload", http.StatusBadRequest)
@@ -70,12 +149,8 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(p)
 
-	case strings.HasPrefix(r.URL.Path, prefix+"/"):
-		name, err := url.PathUnescape(strings.TrimPrefix(r.URL.EscapedPath(), prefix+"/"))
-		if err != nil || name == "" || strings.Contains(name, "/") {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
+	case len(seg) == 1:
+		name := seg[0]
 		p, ok := f.policies[name]
 		if !ok {
 			http.Error(w, "RbacPolicy '"+name+"' not found", http.StatusNotFound)
@@ -104,14 +179,216 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(in)
 		case http.MethodDelete:
 			delete(f.policies, name)
+			for k := range f.mappings { // cascade, like the real FK
+				if k.policy == name {
+					delete(f.mappings, k)
+				}
+			}
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 
+	case len(seg) == 2 && seg[1] == "mappings" && r.Method == http.MethodPost:
+		var m struct {
+			EntityType string `json:"entity_type"`
+			EntityName string `json:"entity_name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			http.Error(w, "Invalid request payload", http.StatusBadRequest)
+			return
+		}
+		if _, ok := f.policies[seg[0]]; !ok {
+			http.Error(w, "RbacPolicy '"+seg[0]+"' or entity does not exist", http.StatusNotFound)
+			return
+		}
+		f.mappings[mappingKey{seg[0], m.EntityType, m.EntityName}] = true // duplicates succeed
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"message":"RbacPolicy mapping created successfully"}`))
+
+	case len(seg) == 4 && seg[1] == "mappings" && r.Method == http.MethodDelete:
+		if f.failUnassigns > 0 {
+			f.failUnassigns--
+			http.Error(w, "Failed to delete policy mapping", http.StatusInternalServerError)
+			return
+		}
+		k := mappingKey{seg[0], seg[2], seg[3]}
+		if !f.mappings[k] {
+			http.Error(w, "mapping not found", http.StatusNotFound)
+			return
+		}
+		delete(f.mappings, k)
+		w.WriteHeader(http.StatusNoContent)
+
 	default:
-		f.t.Errorf("fakeUMS: unexpected request %s %s", r.Method, r.URL.String())
-		http.Error(w, "not found", http.StatusNotFound)
+		f.unexpected(w, r)
+	}
+}
+
+func (f *fakeUMS) serveTeams(w http.ResponseWriter, r *http.Request, seg []string) {
+	if len(seg) == 0 && r.Method == http.MethodGet {
+		if f.failTeamList > 0 {
+			f.failTeamList--
+			http.Error(w, "Failed to get groups", http.StatusInternalServerError)
+			return
+		}
+		out := struct {
+			Groups []client.Team `json:"groups"`
+			Total  int           `json:"total"`
+		}{Groups: []client.Team{}}
+		for n, t := range f.teams {
+			out.Groups = append(out.Groups, client.Team{Name: n, Email: t.email, MemberCount: len(t.members)})
+		}
+		sort.Slice(out.Groups, func(i, j int) bool { return out.Groups[i].Name < out.Groups[j].Name })
+		out.Total = len(out.Groups)
+		_ = json.NewEncoder(w).Encode(out)
+		if n := f.claimAfterList; n != "" {
+			f.claimAfterList = ""
+			f.teams[n] = &fakeTeam{members: map[string]client.TeamMember{}}
+		}
+		return
+	}
+	if len(seg) == 0 {
+		if r.Method != http.MethodPost {
+			f.unexpected(w, r)
+			return
+		}
+		var req client.TeamRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+			http.Error(w, "Group name is required", http.StatusBadRequest)
+			return
+		}
+		if _, ok := f.teams[req.Name]; ok {
+			http.Error(w, "Group already exists", http.StatusConflict)
+			return
+		}
+		f.teams[req.Name] = &fakeTeam{email: req.Email, members: map[string]client.TeamMember{}}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(client.Team{Name: req.Name, Email: req.Email})
+		return
+	}
+
+	name := seg[0]
+	// GET /groups/{name}/policies reads mappings and doesn't check the team.
+	if len(seg) == 2 && seg[1] == "policies" && r.Method == http.MethodGet {
+		var names []string
+		for k := range f.mappings {
+			if k.entityType == client.EntityTypeTeam && k.entityName == name {
+				names = append(names, k.policy)
+			}
+		}
+		sort.Strings(names)
+		out := struct {
+			Policies []client.Policy `json:"policies"`
+		}{Policies: []client.Policy{}}
+		for _, n := range names {
+			out.Policies = append(out.Policies, f.policies[n])
+		}
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+
+	if len(seg) == 1 && r.Method == http.MethodGet && name == f.claimAfterFirstGet {
+		f.claimAfterFirstGet = ""
+		f.claimAfterList = name
+		http.Error(w, "Group not found", http.StatusNotFound)
+		return
+	}
+	if len(seg) == 1 && r.Method == http.MethodGet && f.failTeamGets > 0 {
+		f.failTeamGets--
+		f.failTeamList++
+		http.Error(w, "Group not found", http.StatusNotFound)
+		return
+	}
+
+	team, ok := f.teams[name]
+	if !ok {
+		http.Error(w, "Group not found", http.StatusNotFound)
+		return
+	}
+
+	switch {
+	case len(seg) == 1 && r.Method == http.MethodGet:
+		_ = json.NewEncoder(w).Encode(client.Team{Name: name, Email: team.email, MemberCount: len(team.members)})
+
+	case len(seg) == 1 && r.Method == http.MethodPut:
+		var req client.TeamRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+			http.Error(w, "Group name is required in request body", http.StatusBadRequest)
+			return
+		}
+		if req.Name != name && f.failRenames > 0 {
+			f.failRenames--
+			f.failTeamGets = f.failTeamGetsAfterRenameError
+			http.Error(w, "Failed to update group", http.StatusInternalServerError)
+			return
+		}
+		if req.Name != name {
+			if _, taken := f.teams[req.Name]; taken {
+				http.Error(w, "Failed to update group", http.StatusInternalServerError)
+				return
+			}
+			delete(f.teams, name) // mappings stay under the old name (UMS behaviour)
+		}
+		team.email = req.Email
+		f.teams[req.Name] = team
+		if req.Name != name && f.loseRenameResponses > 0 {
+			f.loseRenameResponses--
+			f.failTeamGets = f.failTeamGetsAfterRenameError
+			http.Error(w, "upstream timeout", http.StatusServiceUnavailable)
+			return
+		}
+		if fn := f.afterTeamPut; fn != nil {
+			f.afterTeamPut = nil
+			fn(f)
+		}
+		_ = json.NewEncoder(w).Encode(client.Team{Name: req.Name, Email: team.email})
+
+	case len(seg) == 1 && r.Method == http.MethodDelete:
+		delete(f.teams, name) // mappings are left behind (UMS behaviour)
+		w.WriteHeader(http.StatusNoContent)
+
+	case len(seg) == 2 && seg[1] == "users" && r.Method == http.MethodGet:
+		out := struct {
+			Members []client.TeamMember `json:"members"`
+		}{Members: []client.TeamMember{}}
+		for _, m := range team.members {
+			out.Members = append(out.Members, m)
+		}
+		sort.Slice(out.Members, func(i, j int) bool { return out.Members[i].Email < out.Members[j].Email })
+		_ = json.NewEncoder(w).Encode(out)
+
+	case len(seg) == 3 && seg[1] == "users" && r.Method == http.MethodPut:
+		stored, ok := f.users[strings.ToLower(seg[2])]
+		if !ok {
+			http.Error(w, "User not found", http.StatusNotFound)
+			return
+		}
+		var body struct {
+			Role string `json:"role"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Role == "" {
+			body.Role = client.TeamRoleMember
+		}
+		if body.Role != client.TeamRoleMember && body.Role != client.TeamRoleAdmin {
+			http.Error(w, "Role must be either 'Member' or 'Admin'", http.StatusBadRequest)
+			return
+		}
+		team.members[strings.ToLower(stored)] = client.TeamMember{Email: stored, Login: stored, Role: body.Role}
+		_, _ = w.Write([]byte(`{"message":"ok"}`))
+
+	case len(seg) == 3 && seg[1] == "users" && r.Method == http.MethodDelete:
+		key := strings.ToLower(seg[2])
+		if _, ok := team.members[key]; !ok {
+			http.Error(w, "User not found", http.StatusNotFound)
+			return
+		}
+		delete(team.members, key)
+		_, _ = w.Write([]byte(`{"message":"ok"}`))
+
+	default:
+		f.unexpected(w, r)
 	}
 }
 
@@ -137,7 +414,8 @@ func validateFakePolicy(p client.Policy) string {
 	return ""
 }
 
-// policy returns a copy of the stored policy (for assertions).
+// --- helpers for tests (all take the lock) ---
+
 func (f *fakeUMS) policy(name string) (client.Policy, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -150,4 +428,70 @@ func (f *fakeUMS) setPolicy(p client.Policy) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.policies[p.Name] = p
+}
+
+func (f *fakeUMS) addUser(email string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.users[strings.ToLower(email)] = email
+}
+
+func (f *fakeUMS) hasTeam(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.teams[name]
+	return ok
+}
+
+// teamMembers returns the team's member emails, sorted.
+func (f *fakeUMS) teamMembers(name string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	if t, ok := f.teams[name]; ok {
+		for _, m := range t.members {
+			out = append(out, m.Email)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// addTeamMember changes membership behind Terraform's back.
+func (f *fakeUMS) addTeamMember(team, email, role string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.teams[team].members[strings.ToLower(email)] = client.TeamMember{Email: email, Login: email, Role: role}
+}
+
+// mappingsFor returns the policies mapped to a team name, sorted.
+func (f *fakeUMS) mappingsFor(team string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for k := range f.mappings {
+		if k.entityType == client.EntityTypeTeam && k.entityName == team {
+			out = append(out, k.policy)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (f *fakeUMS) addMapping(policy, team string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mappings[mappingKey{policy, client.EntityTypeTeam, team}] = true
+}
+
+func (f *fakeUMS) createTeam(name, email string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.teams[name] = &fakeTeam{email: email, members: map[string]client.TeamMember{}}
+}
+
+func (f *fakeUMS) set(fn func(f *fakeUMS)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
 }
