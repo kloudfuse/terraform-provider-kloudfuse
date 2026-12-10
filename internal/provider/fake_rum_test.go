@@ -44,7 +44,7 @@ func (f *fakeUMS) rum() *fakeRum {
 	if f.rumState == nil {
 		f.rumState = &fakeRum{
 			apps: []client.RumApplication{
-				{ID: "app-web-1", Name: "web", Type: "browser", ClientToken: "pubweb1"},
+				{ID: "app-web-1", Name: "web", Type: "web", ClientToken: "pubweb1"},
 				{ID: "app-ios-1", Name: "mobile", Type: "ios", ClientToken: "pubios1"},
 				{ID: "app-android-1", Name: "mobile", Type: "android", ClientToken: "pubandroid1"},
 			},
