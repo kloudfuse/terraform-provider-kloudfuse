@@ -85,6 +85,10 @@ const (
 	WarningTitleSuffix = " [Warning]"
 )
 
+// KfSourceTemplate is the "Kloudfuse Source" annotation's value (legacy's
+// getKfSourceAnnotation), which SLOs carry too, as Kloudfuse_Source.
+const KfSourceTemplate = kfSourceTemplate
+
 // KnownAlertVersions are the kfuseAlertVersion values this package reads.
 var KnownAlertVersions = []string{"2.0.1", "2.0.2", "2.0.3", KfuseAlertVersion}
 

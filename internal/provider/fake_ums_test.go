@@ -101,6 +101,8 @@ type fakeUMS struct {
 	apmState *fakeAPM
 	// rumState is the RUM side (fake_rum_test.go).
 	rumState *fakeRum
+	// sloFake is trace-query-service's SLOs (fake_slo_test.go).
+	sloFake *fakeSLO
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
@@ -1380,6 +1382,7 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_alert", "resource"},
 	{"kloudfuse_apm_service", "data_source"},
 	{"kloudfuse_rum_application", "data_source"},
+	{"kloudfuse_slo", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1727,6 +1730,7 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypePolicy: true, client.ManagedTypeFolder: true, client.ManagedTypeDashboard: true,
 	client.ManagedTypeFolderPermission: true, client.ManagedTypeContactPoint: true, client.ManagedTypeMuteTiming: true,
 	client.ManagedTypeMessageTemplate: true, client.ManagedTypeAlertRule: true, client.ManagedTypeAlertRuleGroup: true,
+	client.ManagedTypeSLO: true,
 }
 
 func (f *fakeUMS) serveMarker(w http.ResponseWriter, r *http.Request, typ, name string) {
