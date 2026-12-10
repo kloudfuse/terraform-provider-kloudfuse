@@ -335,7 +335,7 @@ func (r *SLOResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReq
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_slo", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_slo", req, resp)
 	if req.State.Raw.IsNull() {
 		return
 	}
