@@ -7,8 +7,8 @@ Status: early development. What it manages so far:
 - **Access:** `kloudfuse_policy`, `kloudfuse_team`, `kloudfuse_user`, `kloudfuse_service_account`, `kloudfuse_service_account_token`, `kloudfuse_query_priority`, `kloudfuse_query_class_defaults`.
 - **Dashboards:** `kloudfuse_folder`, `kloudfuse_folder_permission`, `kloudfuse_dashboard`.
 - **Notifications:** `kloudfuse_contact_point` (with its route in the notification policy tree), `kloudfuse_mute_timing`, `kloudfuse_message_template`.
-- **Alerts:** `kloudfuse_alert`, written exactly as the Kloudfuse alert editor writes it, for the metrics, logs, APM, events and traces streams.
-- **Data sources:** `kloudfuse_folder`, `kloudfuse_contact_point`, `kloudfuse_apm_service`, `kloudfuse_capabilities`.
+- **Alerts:** `kloudfuse_alert`, written exactly as the Kloudfuse alert editor writes it, for the metrics, logs, APM, events, traces and RUM streams.
+- **Data sources:** `kloudfuse_folder`, `kloudfuse_contact_point`, `kloudfuse_apm_service`, `kloudfuse_rum_application`, `kloudfuse_capabilities`.
 
 Objects the provider manages carry a "Managed by Terraform" lock that blocks edits from the UI and other API clients.
 

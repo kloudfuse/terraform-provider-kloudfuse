@@ -204,3 +204,46 @@ resource "kloudfuse_alert" "checkout_p99" {
   evaluate_every = "5m"
   contact_points = [kloudfuse_contact_point.oncall.name]
 }
+
+# A RUM alert: p75 largest contentful paint of the storefront's page views,
+# per page, for the 10 slowest pages. The application id comes from the
+# kloudfuse_rum_application data source.
+data "kloudfuse_rum_application" "web" {
+  name = "web-storefront"
+}
+
+resource "kloudfuse_alert" "slow_pages" {
+  title  = "Slow storefront pages"
+  folder = kloudfuse_folder.sre.uid
+
+  rum {
+    application = data.kloudfuse_rum_application.web.id
+    event_type  = "VIEW"
+    filter {
+      attribute = "geo.country"
+      operator  = "="
+      values    = ["US", "CA"]
+    }
+    filter {
+      attribute = "view.loading_time"
+      operator  = ">="
+      values    = ["100000000"] # 100 ms, in nanoseconds
+    }
+    aggregate = "p75"
+    measure   = "view.largest_contentful_paint"
+    group_by  = ["view.url_path"]
+    limit     = { direction = "top", count = 10 }
+  }
+
+  # The p75 is per step-sized bucket (20s for a 15m window); min fires only
+  # when every bucket in the window is over 2.5 seconds (nanoseconds).
+  condition {
+    reducer   = "min"
+    operator  = "gt"
+    threshold = 2500000000
+  }
+
+  window         = "15m"
+  evaluate_every = "5m"
+  contact_points = [kloudfuse_contact_point.oncall.name]
+}

@@ -122,7 +122,7 @@ func FromRules(main Rule, warning *Rule, o ReadOptions) (Spec, error) {
 	}
 	ruleType := ann["ruleType"]
 	if StreamFor(ruleType) == nil {
-		return Spec{}, fmt.Errorf("alert rule %q is a %q alert; this provider version manages metrics, logs, APM, events and traces alerts only", main.UID, ruleType)
+		return Spec{}, fmt.Errorf("alert rule %q is a %q alert; this provider version manages metrics, logs, APM, events, traces and RUM alerts only", main.UID, ruleType)
 	}
 	alertType := ann["alertType"]
 	if !contains([]string{TypeThreshold, TypeChange, TypeOutliers, TypeForecast, TypeAnomaly}, alertType) {
@@ -179,6 +179,16 @@ func FromRules(main Rule, warning *Rule, o ReadOptions) (Spec, error) {
 			return Spec{}, fmt.Errorf("alert rule %q can't be managed: %w", main.UID, err)
 		}
 		problems = append(problems, p...)
+	case "rum":
+		if err := CheckQueryDatasource(main, Rum{}, o.DatasourceUID); err != nil {
+			return Spec{}, err
+		}
+		if alertType != TypeThreshold {
+			return Spec{}, fmt.Errorf("alert rule %q is a RUM %s alert; RUM alerts offer threshold detection only", main.UID, alertType)
+		}
+		if err := readRum(&s, ann, expr); err != nil {
+			return Spec{}, fmt.Errorf("alert rule %q can't be managed: %w", main.UID, err)
+		}
 	case "traces":
 		if err := CheckQueryDatasource(main, Traces{}, o.DatasourceUID); err != nil {
 			return Spec{}, err

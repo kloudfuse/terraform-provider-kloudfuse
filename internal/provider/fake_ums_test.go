@@ -99,6 +99,8 @@ type fakeUMS struct {
 
 	// apmState is the APM side (fake_apm_test.go).
 	apmState *fakeAPM
+	// rumState is the RUM side (fake_rum_test.go).
+	rumState *fakeRum
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
@@ -240,6 +242,10 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(seg) == 3 && seg[0] == "v1" && seg[1] == "trace" && seg[2] == "query" && r.Method == http.MethodPost {
 		f.serveTraceQuery(w, r)
+		return
+	}
+	if len(seg) == 3 && seg[0] == "rum" && seg[1] == "graph" && seg[2] == "api" && r.Method == http.MethodPost {
+		f.serveRumQuery(w, r)
 		return
 	}
 	if len(seg) == 2 && seg[0] == "conf" && seg[1] == "config.json" && r.Method == http.MethodGet {
@@ -1373,6 +1379,7 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_message_template", "resource"},
 	{"kloudfuse_alert", "resource"},
 	{"kloudfuse_apm_service", "data_source"},
+	{"kloudfuse_rum_application", "data_source"},
 }
 
 // capabilitiesJSON builds a capabilities response.

@@ -25,6 +25,7 @@ type fixtureTF struct {
 	APM       *fixtureAPM       `json:"apm"`
 	Events    *fixtureEvents    `json:"events"`
 	Traces    *fixtureTraces    `json:"traces"`
+	Rum       *fixtureRum       `json:"rum"`
 	Query     string            `json:"query"`
 	Detection map[string]any    `json:"detection"`
 	Condition fixtureCondition  `json:"condition"`
@@ -85,6 +86,26 @@ type fixtureTraces struct {
 	RollUp string `json:"roll_up"`
 }
 
+type fixtureRum struct {
+	Application string `json:"application"`
+	EventType   string `json:"event_type"`
+	Filters     []struct {
+		Attribute string   `json:"attribute"`
+		Operator  string   `json:"operator"`
+		Values    []string `json:"values"`
+	} `json:"filters"`
+	Aggregate string   `json:"aggregate"`
+	Measure   string   `json:"measure"`
+	GroupBy   []string `json:"group_by"`
+	Limit     *struct {
+		Direction string `json:"direction"`
+		Count     int    `json:"count"`
+	} `json:"limit"`
+	RollUp string `json:"roll_up"`
+	// SeriesOperation isn't in the schema: a performance-chart alert, which import refuses.
+	SeriesOperation string `json:"series_operation"`
+}
+
 type fixtureCondition struct {
 	Reducer   string   `json:"reducer"`
 	Operator  string   `json:"operator"`
@@ -142,6 +163,22 @@ func (f fixture) spec(t *testing.T) Spec {
 			ev.Limit = EventsLimit{Direction: e.Limit.Direction, Count: e.Limit.Count}
 		}
 		s.Stream = ev
+	}
+	if rf := tf.Rum; rf != nil {
+		r := Rum{Application: rf.Application, EventType: rf.EventType, Aggregate: rf.Aggregate, Measure: rf.Measure, GroupBy: rf.GroupBy, RollUp: rf.RollUp}
+		if r.EventType == "VIEW" {
+			r.EventType = ""
+		}
+		if r.Aggregate == "count" {
+			r.Aggregate = ""
+		}
+		for _, f := range rf.Filters {
+			r.Filters = append(r.Filters, Filter{Attribute: f.Attribute, Operator: f.Operator, Values: f.Values})
+		}
+		if rf.Limit != nil {
+			r.Limit = &EventsLimit{Direction: rf.Limit.Direction, Count: rf.Limit.Count}
+		}
+		s.Stream = r
 	}
 	if tr := tf.Traces; tr != nil {
 		t := Traces{SpanFilter: tr.SpanFilter, Aggregate: tr.Aggregate, Measure: tr.Measure, GroupBy: tr.GroupBy, ErrorsOnly: tr.ErrorsOnly, RollUp: tr.RollUp}
@@ -204,6 +241,9 @@ func (f fixture) NativeHistogram() bool { return f.TF.APM != nil && f.TF.APM.Nat
 func (f fixture) datasource() Datasource {
 	if f.TF.Stream == "logs" {
 		return Datasource{UID: "kfuseql-ds", Type: "loki", MinStepSecs: f.MinStepSecs}
+	}
+	if f.TF.Stream == "rum" {
+		return Datasource{UID: "kfuse-rum-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs}
 	}
 	if f.TF.Stream == "traces" {
 		return Datasource{UID: "kfuse-trace-ds", Type: "prometheus", MinStepSecs: f.MinStepSecs}
@@ -306,9 +346,18 @@ func diffJSON(path string, a, b any) []string {
 func TestParity_FirebirdFixtures(t *testing.T) {
 	for _, f := range loadFixtures(t) {
 		t.Run(f.Name, func(t *testing.T) {
+			if f.TF.Rum != nil && f.TF.Rum.SeriesOperation != "" {
+				return // not writable: TestImport_RoundTripsFirebirdFixtures checks the refusal
+			}
 			s := f.spec(t)
-			if errs := s.Validate(); len(errs) > 0 {
-				t.Fatalf("spec invalid: %v", errs)
+			errs := s.Validate()
+			// = and != on one RUM facet: firebird runs both as !=, which the
+			// provider refuses at plan time; the rule it writes still matches.
+			// distinctcount without a measure: the editor writes a plain count, which
+			// the provider refuses rather than accept with other semantics.
+			refused := f.Name == "rum_eq_neq_same_facet" || f.Name == "rum_distinctcount_no_measure"
+			if refused != (len(errs) > 0) {
+				t.Fatalf("spec errors: %v (want refused: %v)", errs, refused)
 			}
 			main, warning, err := BuildRules(s, f.datasource())
 			if err != nil {

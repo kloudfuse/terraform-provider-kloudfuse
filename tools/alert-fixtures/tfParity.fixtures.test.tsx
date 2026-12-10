@@ -22,6 +22,7 @@ import { layoutFieldNames } from '@/components/Form/useFormState'
 import { buildChangeExpr, changeExprRejection } from '@/domains/metrics/detectionExpr'
 import { eventsAdapter } from '@/components/QueryBuilder/adapters/eventsAdapter'
 import { tracesAdapter } from '@/components/QueryBuilder/adapters/tracesAdapter'
+import { rumAdapter } from '@/components/QueryBuilder/adapters/rumAdapter'
 
 const OUT = process.env.TF_ALERT_FIXTURES_OUT ?? ''
 
@@ -42,7 +43,9 @@ vi.mock('@/domains/alerts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/domains/alerts')>()),
   fetchDatasourceStepSecs: async () => state.minStep,
   // As a cluster names them; KfuseQLDatasource is a loki-type datasource.
-  resolveAlertDatasource: async (type: string) => (type === 'tempo' || type === 'traces'
+  resolveAlertDatasource: async (type: string) => (type === 'rum'
+    ? { name: 'KfuseRumAlertsDatasource', type: 'prometheus', uid: 'kfuse-rum-ds' }
+    : type === 'tempo' || type === 'traces'
     ? { name: 'KfuseTraceAlertsDatasource', type: 'prometheus', uid: 'kfuse-trace-ds' }
     : type === 'event' || type === 'events'
     ? { name: 'KfuseEventsAlertsDatasource', type: 'prometheus', uid: 'kfuse-events-ds' }
@@ -100,7 +103,20 @@ type TfCase = {
     title: string
     folder: string
     // The stream block: metrics unless said.
-    stream?: 'apm' | 'events' | 'logs' | 'metrics' | 'traces'
+    stream?: 'apm' | 'events' | 'logs' | 'metrics' | 'rum' | 'traces'
+    // The rum block. series_operation is not in the provider's schema: it
+    // stands for an alert started from a RUM performance chart, which import refuses.
+    rum?: {
+      application?: string
+      event_type?: string
+      filters?: Array<{ attribute?: string; operator: string; values?: string[] }>
+      aggregate?: string
+      measure?: string
+      group_by?: string[]
+      limit?: { direction: string; count: number }
+      roll_up?: string
+      series_operation?: string
+    }
     // The traces block, as the provider's schema has it.
     traces?: {
       span_filter?: string
@@ -190,6 +206,7 @@ const formValues = (c: TfCase): Record<string, unknown> => {
   if (t.stream === 'logs') v.queryLangType = 'kfuseql'
   if (t.events) v.query = { formulas: [], targets: [{ expr: eventsQuery(t.events), refId: 'A' }] }
   if (t.traces) v.query = { formulas: [], targets: [{ expr: tracesQuery(t.traces), refId: 'A' }] }
+  if (t.rum) v.query = { formulas: [], targets: [{ expr: rumQuery(t.rum), refId: 'A' }] }
   if (t.apm) {
     v.apmService = t.apm.service.hash
     v.apmKpi = t.apm.kpi
@@ -219,10 +236,13 @@ const chipsOf = (filters: Array<{ attribute?: string; operator: string; values?:
   const values = f.values?.length ? f.values : ['']
   return values.map((value) => ({ key, op, value }))
 })
-// The provider joins the values of one =~ filter into one alternation chip
-// for traces and RUM, whose query services AND separate regex chips.
-const joinRegex = <F extends { operator: string; values?: string[] }>(filters: F[]): F[] => filters.map((f) =>
-  f.operator === '=~' && (f.values?.length ?? 0) > 1 ? { ...f, values: [f.values!.map((v) => `(${v})`).join('|')] } : f)
+// The provider joins the values of one =~ filter into one chip for traces
+// and RUM, whose queries AND separate regex chips: an alternation, (a)|(b),
+// for traces; "a OR b" for RUM, whose query builder ORs a regex chip's
+// " OR " parts.
+const alternation = (values: string[]) => values.map((v) => `(${v})`).join('|')
+const joinRegex = <F extends { operator: string; values?: string[] }>(filters: F[], join: (values: string[]) => string = alternation): F[] => filters.map((f) =>
+  f.operator === '=~' && (f.values?.length ?? 0) > 1 ? { ...f, values: [join(f.values!)] } : f)
 // The events builder's own serializer, from what its controls would hold.
 const eventsQuery = (e: NonNullable<TfCase['tf']['events']>): string => eventsAdapter.buildQuery({
   filters: chipsOf(e.filters ?? []),
@@ -279,6 +299,22 @@ const tracesQuery = (tr: NonNullable<TfCase['tf']['traces']>): string => {
     text: '',
   } as never)
 }
+// The RUM builder's own serializer, from what its toolbar and controls would hold.
+const RUM_OPERATION: Record<string, string> = { p50: 'percentile50', p75: 'percentile75', p90: 'percentile90', p95: 'percentile95', p99: 'percentile99' }
+const rumQuery = (r: NonNullable<TfCase['tf']['rum']>): string => rumAdapter.buildQuery({
+  context: { applicationFilter: r.application ?? '', eventType: r.event_type ?? 'VIEW', ...(r.series_operation ? { seriesOperation: r.series_operation } : {}) },
+  filters: chipsOf(joinRegex(r.filters ?? [], (values) => values.join(' OR '))),
+  functions: {
+    Aggregate: RUM_OPERATION[r.aggregate ?? 'count'] ?? r.aggregate,
+    ...(r.measure ? { 'Aggregate.applyOn': r.measure } : {}),
+    ...(r.limit ? { Limit: `${r.limit.direction}:${r.limit.count}` } : {}),
+    Rollup: r.roll_up ?? 'auto',
+  },
+  groupBy: r.group_by ?? [],
+  mode: 'builder',
+  operations: [],
+  text: '',
+} as never)
 const PROD = { name: 'checkout', labels: { cluster: 'east', namespace: 'prod' }, hash: 'h-checkout-prod' }
 const DEV = { name: 'checkout', labels: { cluster: 'east', namespace: 'dev' }, hash: 'h-checkout-dev' }
 const LQ = 'level="error" | timeslice 1m | count by (_timeslice)'
@@ -417,6 +453,43 @@ const CASES: TfCase[] = [
   { name: 'traces_rollup_30s', tf: { ...base, stream: 'traces', query: '', traces: { roll_up: '30s', limit: { direction: 'top', count: 5 } }, condition: { threshold: 1 }, window: '15m' } },
   { name: 'traces_errors_only', tf: { ...base, stream: 'traces', query: '', traces: { errors_only: true, filters: [{ attribute: 'service_name', operator: '=', values: ['checkout'] }, { attribute: 'error.type', operator: '!~', values: ['Timeout.*'] }] }, condition: { threshold: 5 } } },
   { name: 'traces_warning', tf: { ...base, stream: 'traces', query: '', traces: { filters: [{ attribute: 'service_name', operator: '=', values: ['checkout'] }], group_by: ['span_name'] }, condition: { threshold: 20, recovery_threshold: 10 }, warning: { threshold: 10, contact_points: ['warn-cp'] }, summary: 'Spans on {{ $labels.span_name }}' } },
+  // RUM cases: every event type, aggregate, operator, group-by with limit, roll-up, escaping, warning tier.
+  ...['SESSION', 'VIEW', 'ACTION', 'ERROR', 'RESOURCE', 'LONGTASK', 'VITAL'].map((eventType, i): TfCase => ({
+    name: `rum_event_${eventType.toLowerCase()}`,
+    tf: { ...base, stream: 'rum', query: '', rum: { application: 'app-web-1', event_type: eventType }, condition: { threshold: 10 + i }, window: ['5m', '15m', '1h'][i % 3] },
+  })),
+  ...['count', 'distinctcount', 'avg', 'sum', 'min', 'max', 'p50', 'p75', 'p90', 'p95', 'p99'].map((aggregate, i): TfCase => ({
+    name: `rum_${aggregate}`,
+    tf: { ...base, stream: 'rum', query: '', rum: { application: 'app-web-1', aggregate, ...(aggregate === 'count' ? {} : { measure: aggregate === 'distinctcount' ? 'session.id' : 'view.loading_time' }) }, condition: { threshold: 1000 + i } },
+  })),
+  { name: 'rum_distinctcount_no_measure', tf: { ...base, stream: 'rum', query: '', rum: { aggregate: 'distinctcount' }, condition: { threshold: 1 } } },
+  { name: 'rum_filters_all_ops', tf: { ...base, stream: 'rum', query: '', rum: { application: 'app-web-1', event_type: 'VIEW', filters: [
+    { attribute: 'browser.name', operator: '=', values: ['Chrome', 'Firefox'] },
+    { attribute: 'geo.country', operator: '!=', values: ['US', 'CA'] },
+    { attribute: 'view.url_path', operator: '=~', values: ['/checkout.*'] },
+    { attribute: 'view.name', operator: '=~', values: ['a OR b'] },
+    { attribute: 'os.name', operator: '!~', values: ['iOS.*'] },
+    { attribute: 'view.loading_time', operator: '>=', values: ['1500.50'] },
+    { attribute: 'view.loading_time', operator: '<=', values: ['1e4'] },
+    { attribute: 'view.error.count', operator: '>=', values: ['1'] },
+  ] }, condition: { threshold: 3 } } },
+  { name: 'rum_filters_regex_or', tf: { ...base, stream: 'rum', query: '', rum: { application: 'app-web-1', filters: [
+    { attribute: 'view.url_path', operator: '=~', values: ['/checkout.*', '/cart.*'] },
+    { attribute: 'view.name', operator: '=~', values: ['home'] },
+    { attribute: 'view.name', operator: '=~', values: ['.*page'] },
+  ] }, condition: { threshold: 1 } } },
+  { name: 'rum_eq_neq_same_facet', tf: { ...base, stream: 'rum', query: '', rum: { filters: [
+    { attribute: 'browser.name', operator: '=', values: ['Chrome'] },
+    { attribute: 'browser.name', operator: '!=', values: ['Safari'] },
+  ] }, condition: { threshold: 3 } } },
+  { name: 'rum_escaping', tf: { ...base, stream: 'rum', query: '', rum: { filters: [
+    { attribute: 'view.name', operator: '=', values: ['say "hi" \\ <b>&\n\ttab', 'b', '10', '2'] },
+  ] }, condition: { threshold: 1 } } },
+  { name: 'rum_group_limit', tf: { ...base, stream: 'rum', query: '', rum: { application: 'app-web-1', aggregate: 'p75', measure: 'view.largest_contentful_paint', group_by: ['view.url_path', 'browser.name'], limit: { direction: 'bottom', count: 25 }, roll_up: '5m' }, condition: { reducer: 'max', threshold: 2500, recovery_threshold: 2000 }, window: '1h', evaluate_every: '5m' } },
+  { name: 'rum_group_count', tf: { ...base, stream: 'rum', query: '', rum: { event_type: 'ERROR', group_by: ['error.source'], limit: { direction: 'top', count: 5 }, roll_up: '30s' }, condition: { threshold: 50 }, window: '15m' } },
+  { name: 'rum_warning', tf: { ...base, stream: 'rum', query: '', rum: { application: 'app-web-1', event_type: 'ERROR', group_by: ['service'] }, condition: { threshold: 20, recovery_threshold: 10 }, warning: { threshold: 10, contact_points: ['warn-cp'] }, summary: 'Errors on {{ $labels.service }}' } },
+  { name: 'rum_minstep', minStepSecs: 60, tf: { ...base, stream: 'rum', query: '', rum: {}, condition: { operator: 'lt', threshold: 1 }, window: '1m', is_paused: true } },
+  { name: 'rum_series_operation', tf: { ...base, stream: 'rum', query: '', rum: { application: 'app-web-1', event_type: 'ERROR', series_operation: 'errorSeries' }, condition: { threshold: 5 } } },
   { name: 'traces_minstep', minStepSecs: 60, tf: { ...base, stream: 'traces', query: '', traces: {}, condition: { operator: 'lt', threshold: 1 }, window: '1m', is_paused: true } },
   { name: 'logs_threshold', tf: { ...base, stream: 'logs', query: LQ, condition: { threshold: 10 } } },
   { name: 'logs_threshold_auto_1h', tf: { ...base, stream: 'logs', query: 'level="error" | timeslice auto | count by (_timeslice)', condition: { threshold: 10 }, window: '1h', evaluate_every: '5m' } },
@@ -501,7 +574,7 @@ const open = async (c: TfCase) => {
   state.overrides = formValues(c)
   const streamType = c.tf.stream ?? 'metrics'
   state.native = c.tf.apm?.native_histogram ?? false
-  const expr = c.tf.events ? eventsQuery(c.tf.events) : c.tf.traces ? tracesQuery(c.tf.traces) : c.tf.query
+  const expr = c.tf.events ? eventsQuery(c.tf.events) : c.tf.traces ? tracesQuery(c.tf.traces) : c.tf.rum ? rumQuery(c.tf.rum) : c.tf.query
   const draft = { alertDraft: { alertType: 'threshold', streamType, ...(streamType === 'logs' ? { queryLangType: 'kfuseql' } : {}), targets: [{ expr, refId: 'A' }] } }
   await act(async () => {
     // An APM alert opens from the URL, as the landing page's APM card does.
