@@ -7,9 +7,11 @@ creates a **draft** GitHub release; a person checks it and publishes it.
 ## Before the first release
 
 - The release job runs in the `release` environment and gets the signing key.
-  GitHub creates that environment unprotected on first use, so a repository
-  admin should add required reviewers to it, or a tag ruleset for `v*`, so
-  that a tag pushed on an arbitrary commit can't produce a signed release.
+  The environment requires a reviewer's approval (currently `harold-kfuse` or
+  `ashishkf`; Settings > Environments > `release`), so a tag pushed on an
+  arbitrary commit can't produce a signed release without someone approving
+  the run. Keep it that way; if the environment is ever recreated, add the
+  reviewers back before the next tag.
 - The signing secrets `GPG_PRIVATE_KEY` (ASCII-armored) and `PASSPHRASE`
   must be **secrets of the `release` environment**, not repository secrets.
   Repository secrets are readable by any workflow, including one a tagged
@@ -50,7 +52,8 @@ creates a **draft** GitHub release; a person checks it and publishes it.
    gh run list --workflow Release --limit 1
    gh run watch <run-id> --exit-status
    ```
-   If the `release` environment requires reviewers, approve the run first.
+   The run waits for a `release` environment reviewer to approve it
+   (the run page shows "Review deployments"), then builds and signs.
 4. **Check the draft** (`gh release view vX.Y.Z`). It must be titled `vX.Y.Z`
    with no "UNSIGNED" in the title, and carry:
    - `terraform-provider-kloudfuse_X.Y.Z_<os>_<arch>.zip`, one per platform
