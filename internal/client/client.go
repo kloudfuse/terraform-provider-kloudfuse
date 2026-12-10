@@ -204,6 +204,17 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 // Retries happen on network errors and on 429/502/503/504. Non-idempotent
 // methods (POST) are retried only on 429, where the server has not acted.
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body, out any) error {
+	return c.do(ctx, method, path, query, body, out, c.maxRetries)
+}
+
+// DoOnce is Do without automatic retries. Use it for writes whose target is
+// resolved by the server at request time, where a retry after a lost
+// response could act on something else.
+func (c *Client) DoOnce(ctx context.Context, method, path string, query url.Values, body, out any) error {
+	return c.do(ctx, method, path, query, body, out, 0)
+}
+
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out any, maxRetries int) error {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -225,7 +236,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 			if errors.As(err, &redirErr) {
 				return fmt.Errorf("%s %s: %w", method, path, redirErr)
 			}
-			if ctx.Err() != nil || !idempotent || attempt >= c.maxRetries {
+			if ctx.Err() != nil || !idempotent || attempt >= maxRetries {
 				return fmt.Errorf("%s %s: %w", method, path, err)
 			}
 			if werr := c.sleep(ctx, c.backoff(attempt)); werr != nil {
@@ -240,7 +251,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query url.Values, 
 
 		retryAfter := resp.Header.Get("Retry-After")
 		apiErr := readError(resp, method, path)
-		if attempt < c.maxRetries && retryable(resp.StatusCode, idempotent) {
+		if attempt < maxRetries && retryable(resp.StatusCode, idempotent) {
 			d, ok := c.retryDelay(ctx, attempt, retryAfter, time.Now())
 			if !ok {
 				return fmt.Errorf("%w (server asked to retry after %s, longer than the provider waits)", apiErr, strings.TrimSpace(retryAfter))

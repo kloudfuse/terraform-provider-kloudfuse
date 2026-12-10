@@ -57,6 +57,9 @@ provider "kloudfuse" {
 `
 }
 
+// testAccURL is the install URL acceptance tests run against.
+func testAccURL() string { return os.Getenv(envURL) }
+
 func TestNormalizeToken(t *testing.T) {
 	for in, want := range map[string]string{
 		"abc":        "abc",

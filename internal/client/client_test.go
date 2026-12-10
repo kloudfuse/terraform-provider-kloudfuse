@@ -199,6 +199,20 @@ func TestPathSegmentsEscapedOnce(t *testing.T) {
 	}
 }
 
+func TestDoOnceNeverRetries(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	err := newTestClient(t, srv, 3).DoOnce(context.Background(), http.MethodDelete, "/x", nil, nil, nil)
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("err=%v calls=%d, want one attempt", err, calls.Load())
+	}
+}
+
 func TestRedirectNotFollowed(t *testing.T) {
 	var targetCalls atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
