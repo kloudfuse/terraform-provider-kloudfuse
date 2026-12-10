@@ -10,9 +10,12 @@ FEATURES:
 * **New resource:** `kloudfuse_service_account_token`. The key is kept in state (sensitive); any change creates a new token.
 * **New resource:** `kloudfuse_query_priority`: priority and timeout rows on a user, team or service account.
 * **New resource:** `kloudfuse_query_class_defaults`: the cluster-wide defaults.
-* **"Managed by Terraform" lock:** policies, teams, service accounts and users are locked after every create and update, and report it in a computed `managed` attribute. An imported object, or one an admin detached in the UI, plans as `managed = false -> true`, and the apply locks it again. Destroying a `kloudfuse_user` (which keeps the user) removes the lock.
+* **"Managed by Terraform" lock:** policies, teams, service accounts, users, folders, folder permissions and dashboards are locked after every create and update, and report it in a computed `managed` attribute. An imported object, or one an admin detached in the UI, plans as `managed = false -> true`, and the apply locks it again. Destroying a `kloudfuse_user` (which keeps the user) removes the lock.
 * **New resource:** `kloudfuse_user`: name, role and policies. Can be declared before the user's first sign-in (policies apply at sign-in; name and role on the next apply). Local (htpasswd) users are named by their username.
 * **New guide:** "Users, teams, roles and policies".
 * **New data source:** `kloudfuse_capabilities`.
+* **New resource:** `kloudfuse_folder` (nested folders, move, rename).
+* **New resource:** `kloudfuse_dashboard`: any Grafana dashboard JSON as is, including Kloudfuse panels; Grafana's own changes on save never show as drift.
+* **New resource:** `kloudfuse_folder_permission`: grants by team name, user email or role.
 * Every run checks that the install supports the provider (capabilities query and edit lock) and stops otherwise; each resource is checked for availability before it's planned (destroy always allowed).
 * Writes send `X-Kloudfuse-Managed-By: terraform` so user-mgmt-service can mark objects as Terraform-managed.

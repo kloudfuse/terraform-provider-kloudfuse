@@ -213,6 +213,85 @@ resource "kloudfuse_team" "t" {
 	})
 }
 
+// Folders, dashboards and folder permissions are locked on create; a
+// detached dashboard plans as an update and is locked again.
+func TestManaged_GrafanaTypes(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "f" {
+  uid   = "lockf"
+  title = "Lock"
+}
+
+resource "kloudfuse_dashboard" "d" {
+  folder      = kloudfuse_folder.f.uid
+  config_json = jsonencode({ uid = "lockd", title = "Lock", panels = [] })
+}
+
+resource "kloudfuse_folder_permission" "p" {
+  folder_uid  = kloudfuse_folder.f.uid
+  permissions = [{ role = "Viewer", permission = "View" }]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectMarked(ums, client.ManagedTypeFolder, "lockf"),
+					expectMarked(ums, client.ManagedTypeDashboard, "lockd"),
+					expectMarked(ums, client.ManagedTypeFolderPermission, "lockf"),
+					resource.TestCheckResourceAttr("kloudfuse_dashboard.d", "managed", "true"),
+					resource.TestCheckResourceAttr("kloudfuse_folder.f", "managed", "true"),
+					resource.TestCheckResourceAttr("kloudfuse_folder_permission.p", "managed", "true"),
+				),
+			},
+			{
+				PreConfig: func() { ums.detachMarker(client.ManagedTypeDashboard, "lockd") },
+				Config:    cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kloudfuse_dashboard.d", plancheck.ResourceActionUpdate),
+					plancheck.ExpectResourceAction("kloudfuse_folder.f", plancheck.ResourceActionNoop),
+				}},
+				Check: expectMarked(ums, client.ManagedTypeDashboard, "lockd"),
+			},
+		},
+	})
+}
+
+// A dashboard whose lock fails on create isn't tainted either: the retry is
+// an in-place update that only locks it.
+func TestManaged_DashboardLockFailureRetried(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.failMarks = 1
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_dashboard" "d" {
+  config_json = jsonencode({ uid = "lockd", title = "Lock", panels = [] })
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:             cfg,
+				ExpectNonEmptyPlan: true,
+				Check:              resource.TestCheckResourceAttr("kloudfuse_dashboard.d", "managed", "false"),
+			},
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kloudfuse_dashboard.d", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					expectMarked(ums, client.ManagedTypeDashboard, "lockd"),
+					resource.TestCheckResourceAttr("kloudfuse_dashboard.d", "version", "1"),
+				),
+			},
+		},
+	})
+}
+
 // A team whose create-time lock failed can be renamed; the apply locks the
 // new name.
 func TestManaged_RenameAfterLockFailure(t *testing.T) {
