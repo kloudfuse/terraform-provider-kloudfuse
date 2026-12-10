@@ -59,7 +59,7 @@ resource "kloudfuse_contact_point" "oncall" {
 
 - `id` (String) Same as `name`.
 - `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
-- `routed` (Boolean) Whether the contact point's route is in the notification policy tree as configured. Reads `false` when the route was removed or changed outside Terraform (for example by a UI save of another contact point racing this one); the next apply restores it.
+- `routed` (Boolean) Whether the contact point's route is in the notification policy tree as configured. Reads `false` when the route was removed or changed outside Terraform (for example by a UI save of another contact point racing this one); the next apply restores it. Contact points in one Terraform run update the tree one at a time, but separate runs (two workspaces or configurations applying at once) aren't serialized: one can overwrite the other's route change, which then shows here.
 
 <a id="nestedblock--integration"></a>
 ### Nested Schema for `integration`

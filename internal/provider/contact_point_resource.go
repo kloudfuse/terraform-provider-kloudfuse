@@ -178,7 +178,10 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 			"routed": schema.BoolAttribute{
 				MarkdownDescription: "Whether the contact point's route is in the notification policy tree as " +
 					"configured. Reads `false` when the route was removed or changed outside Terraform (for " +
-					"example by a UI save of another contact point racing this one); the next apply restores it.",
+					"example by a UI save of another contact point racing this one); the next apply restores it. " +
+					"Contact points in one Terraform run update the tree one at a time, but separate runs (two " +
+					"workspaces or configurations applying at once) aren't serialized: one can overwrite the " +
+					"other's route change, which then shows here.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.Bool{planManagedTrue{}},
 			},
