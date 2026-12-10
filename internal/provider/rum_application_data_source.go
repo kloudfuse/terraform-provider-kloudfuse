@@ -51,7 +51,7 @@ func (d *RumApplicationDataSource) Schema(ctx context.Context, req datasource.Sc
 			},
 			"type": schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "The application's type, e.g. `browser`, `android` or `ios`.",
+				MarkdownDescription: "The application's type, as the Kloudfuse UI shows it: `web`, `flutter`, `ios`, `android` or `react-native`. Applications created on older releases may carry other values.",
 			},
 		},
 	}
