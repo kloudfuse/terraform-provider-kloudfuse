@@ -145,7 +145,7 @@ func (r *SavedQueryResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	requirePlanAvailable(ctx, r.client, "kloudfuse_saved_query", req, &resp.Diagnostics)
+	requirePlanAvailable(ctx, r.client, "kloudfuse_saved_query", req, resp)
 }
 
 func (r *SavedQueryResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
