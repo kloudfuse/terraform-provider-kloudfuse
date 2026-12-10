@@ -20,6 +20,10 @@ type fakeFavoriteFacets struct {
 	// folderMappingOff answers folderUid null, as an install without
 	// folder mapping does.
 	folderMappingOff bool
+	// hiddenFolders leaves facets in these folders out of
+	// getFavoriteFacets, as folder RBAC does for a token that can't see
+	// them.
+	hiddenFolders map[string]bool
 	// lastEdit is the editInfo of the last edit.
 	lastEdit map[string]any
 	// writes counts the mutations that changed something.
@@ -52,6 +56,9 @@ func init() {
 		out := []client.FavoriteFacet{}
 		for _, ff := range s.facets {
 			if group != nil && ff.Group != *group {
+				continue
+			}
+			if ff.FolderUID != nil && s.hiddenFolders[*ff.FolderUID] {
 				continue
 			}
 			c := *ff
