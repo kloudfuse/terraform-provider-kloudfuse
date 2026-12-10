@@ -48,7 +48,7 @@ resource "kloudfuse_team" "sre" {
 ### Optional
 
 - `email` (String) Team email address.
-- `members` (Set of String) Emails of the team's members. When set, Terraform adds and removes members to match (`[]` removes everyone). When left out, members are not managed. Users must already exist in Kloudfuse. Members are added with the Member role; members someone made team Admin keep that role.
+- `members` (Set of String) Emails of the team's members (a local user's username, for users without an email). When set, Terraform adds and removes members to match (`[]` removes everyone). When left out, members are not managed. Users must already exist in Kloudfuse. Members are added with the Member role; members someone made team Admin keep that role.
 - `policies` (Set of String) Names of the policies assigned to the team. When set, Terraform assigns and unassigns policies to match (`[]` removes all). When left out, assignments are not managed.
 
 ### Read-Only

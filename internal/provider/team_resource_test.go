@@ -741,6 +741,26 @@ func TestTeamResource_DestroyAfterUnconfirmedRename(t *testing.T) {
 	})
 }
 
+func TestTeamResource_DotSegmentMember(t *testing.T) {
+	for _, m := range []string{".", ".."} {
+		t.Run(m, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: providerConfig("https://kfuse.example.com") + `
+resource "kloudfuse_team" "test" {
+  name    = "t"
+  members = ["` + m + `"]
+}
+`,
+					PlanOnly:    true,
+					ExpectError: regexp.MustCompile(`none of`),
+				}},
+			})
+		})
+	}
+}
+
 // Members and policies left out of config are planned from state. If the
 // server changes them between plan and apply (SSO sync adds a member), the
 // apply keeps the planned value instead of failing with "inconsistent result

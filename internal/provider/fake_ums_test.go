@@ -31,9 +31,19 @@ type fakeUMS struct {
 	policies map[string]client.Policy
 	teams    map[string]*fakeTeam
 	users    map[string]string // lower(email) -> email as stored
-	mappings map[mappingKey]bool
-	sas      []*fakeSA
-	nextID   int64
+	// userInfo holds name and role for users who have signed in.
+	userInfo map[string]*client.User
+	// serverAdmins are Grafana server admins: GET /users/{email} reports
+	// them as Admin whatever their org role, as UMS GetUserRole does.
+	serverAdmins map[string]bool
+	// failUserGets makes the next n GET /users/{email} fail as UMS does when
+	// Grafana is unreachable: 404 "User not found", with the user list
+	// failing with 500 right after.
+	failUserGets int
+	failUserList int
+	mappings     map[mappingKey]bool
+	sas          []*fakeSA
+	nextID       int64
 	// qp holds per-entity query priority rows: entityType|name -> class -> stream.
 	qp            map[string]client.QuerySlots
 	classDefaults client.QuerySlots
@@ -106,12 +116,14 @@ type fakeToken struct {
 func newFakeUMS(t *testing.T) *fakeUMS {
 	t.Helper()
 	f := &fakeUMS{
-		t:        t,
-		policies: map[string]client.Policy{},
-		teams:    map[string]*fakeTeam{},
-		users:    map[string]string{},
-		mappings: map[mappingKey]bool{},
-		qp:       map[string]client.QuerySlots{},
+		t:            t,
+		policies:     map[string]client.Policy{},
+		teams:        map[string]*fakeTeam{},
+		users:        map[string]string{},
+		userInfo:     map[string]*client.User{},
+		serverAdmins: map[string]bool{},
+		mappings:     map[mappingKey]bool{},
+		qp:           map[string]client.QuerySlots{},
 		// The shipped defaults (UMS migration 000011), with no updated_by
 		// since a migration, not an API caller, wrote them.
 		classDefaults: client.QuerySlots{
@@ -189,7 +201,7 @@ func (f *fakeUMS) serve(w http.ResponseWriter, r *http.Request) {
 			f.serveQueryPriority(w, r, client.EntityTypeUser, seg[2])
 			return
 		}
-		f.unexpected(w, r)
+		f.serveUsers(w, r, seg[2:])
 	case "admin":
 		if len(seg) == 3 && seg[2] == "class-defaults" {
 			f.serveClassDefaults(w, r)
@@ -507,10 +519,146 @@ func (f *fakeUMS) setPolicy(p client.Policy) {
 	f.policies[p.Name] = p
 }
 
+// addUser makes a user exist, as if they signed in (role Viewer).
 func (f *fakeUMS) addUser(email string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.users[strings.ToLower(email)] = email
+	f.userInfo[strings.ToLower(email)] = &client.User{
+		Email: strings.ToLower(email), Name: email, Role: client.RoleViewer,
+		Login: strings.Split(strings.ToLower(email), "@")[0], AuthType: "sso",
+	}
+}
+
+// userState returns a signed-in user's record, or nil.
+func (f *fakeUMS) userState(email string) *client.User {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if u, ok := f.userInfo[strings.ToLower(email)]; ok {
+		c := *u
+		return &c
+	}
+	return nil
+}
+
+func (f *fakeUMS) setUserRole(email, role string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.userInfo[strings.ToLower(email)].Role = role
+}
+
+// userMappings returns the policies mapped to a user email, sorted.
+func (f *fakeUMS) userMappings(email string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for k := range f.mappings {
+		if k.entityType == client.EntityTypeUser && k.entityName == strings.ToLower(email) {
+			out = append(out, k.policy)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// serveUsers mimics /users/{email}: GET 404 until the user has signed in,
+// PUT 500 for an unknown user (as UMS does), DELETE 403 for the built-in
+// admin; /users/{email}/policies reads mappings by email.
+func (f *fakeUMS) serveUsers(w http.ResponseWriter, r *http.Request, seg []string) {
+	if len(seg) == 0 && r.Method == http.MethodGet {
+		if f.failUserList > 0 {
+			f.failUserList--
+			http.Error(w, "Failed to get users", http.StatusInternalServerError)
+			return
+		}
+		out := struct {
+			Users []client.User `json:"users"`
+			Total int           `json:"total"`
+		}{Users: []client.User{}}
+		for _, u := range f.userInfo {
+			out.Users = append(out.Users, *u) // the org role, even for server admins
+		}
+		sort.Slice(out.Users, func(i, j int) bool { return out.Users[i].Email < out.Users[j].Email })
+		out.Total = len(out.Users)
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+	if len(seg) == 0 {
+		f.unexpected(w, r)
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(seg[0]))
+	if len(seg) == 2 && seg[1] == "policies" && r.Method == http.MethodGet {
+		var names []string
+		for k := range f.mappings {
+			if k.entityType == client.EntityTypeUser && k.entityName == email {
+				names = append(names, k.policy)
+			}
+		}
+		sort.Strings(names)
+		out := struct {
+			Policies []client.Policy `json:"policies"`
+		}{Policies: []client.Policy{}}
+		for _, n := range names {
+			out.Policies = append(out.Policies, f.policies[n])
+		}
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+	if len(seg) != 1 {
+		f.unexpected(w, r)
+		return
+	}
+	u, ok := f.userInfo[email]
+	switch r.Method {
+	case http.MethodGet:
+		if f.failUserGets > 0 {
+			f.failUserGets--
+			f.failUserList++
+			http.Error(w, "User not found", http.StatusNotFound)
+			return
+		}
+		if !ok {
+			http.Error(w, "User not found", http.StatusNotFound)
+			return
+		}
+		out := *u
+		if f.serverAdmins[email] {
+			out.Role = client.RoleAdmin
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case http.MethodPut:
+		if !ok {
+			http.Error(w, "Failed to update user", http.StatusInternalServerError)
+			return
+		}
+		var req client.UserUpdate
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request payload", http.StatusBadRequest)
+			return
+		}
+		if req.Name != "" {
+			u.Name = req.Name
+		}
+		if req.Role != "" {
+			u.Role = req.Role
+		}
+		_ = json.NewEncoder(w).Encode(u)
+	case http.MethodDelete:
+		if email == "admin@localhost" {
+			http.Error(w, "Cannot delete admin user", http.StatusForbidden)
+			return
+		}
+		if !ok {
+			http.Error(w, "Failed to delete user", http.StatusInternalServerError)
+			return
+		}
+		delete(f.userInfo, email) // policy mappings stay (UMS behaviour)
+		delete(f.users, email)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		f.unexpected(w, r)
+	}
 }
 
 func (f *fakeUMS) hasTeam(name string) bool {
@@ -1088,4 +1236,11 @@ func (f *fakeUMS) setQPRow(entityType, name, class, stream string, slot client.Q
 		f.qp[key][class] = map[string]client.QuerySlot{}
 	}
 	f.qp[key][class][stream] = slot
+}
+
+// addUserMapping assigns a policy to a user email behind Terraform's back.
+func (f *fakeUMS) addUserMapping(policy, email string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mappings[mappingKey{policy, client.EntityTypeUser, strings.ToLower(email)}] = true
 }
