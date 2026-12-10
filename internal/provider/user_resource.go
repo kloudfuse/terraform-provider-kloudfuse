@@ -45,6 +45,10 @@ var userEmailRE = regexp.MustCompile(`^[^\sA-Z@/]+(@[^\sA-Z@/]+)?$`)
 // normalize /rbac/users/.. to a different route.
 func notDotSegment() validator.String { return stringvalidator.NoneOf(".", "..") }
 
+// isDotSegment reports whether s is "." or "..", for import IDs, which
+// schema validators don't see.
+func isDotSegment(s string) bool { return s == "." || s == ".." }
+
 func validUserID(s string) bool { return userEmailRE.MatchString(s) && s != "." && s != ".." }
 
 // NewUserResource returns the kloudfuse_user resource.

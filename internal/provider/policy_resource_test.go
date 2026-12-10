@@ -137,6 +137,11 @@ func TestPolicyResource_Validation(t *testing.T) {
 		"regex in stream":   {`streams = ["logs.*"]`, `must contain only letters`},
 		"empty stream":      {`streams = [""]`, `must contain only letters`},
 		"slash in name":     {`name = "a/b"` + "\n" + `streams = ["logs"]`, `must not contain "/"`},
+		"reserved name":     {`name = "new"` + "\n" + `streams = ["logs"]`, `value must be none of`},
+		"dot name":          {`name = "."` + "\n" + `streams = ["logs"]`, `value must be none of`},
+		"dot-dot name":      {`name = ".."` + "\n" + `streams = ["logs"]`, `value must be none of`},
+		"padded name":       {`name = " ops"` + "\n" + `streams = ["logs"]`, `must not start or end with whitespace`},
+		"nbsp-padded name":  {"name = \"\u00a0ops\"\n" + `streams = ["logs"]`, `must not start or end with whitespace`},
 		"kf_stream as data": {`streams = ["logs"]` + "\n" + `filters = [{ key = "kf_stream", op = "=", value = "x" }]`, `kf_stream`},
 		"bad op":            {`streams = ["logs"]` + "\n" + `filters = [{ key = "a", op = "==", value = "x" }]`, `value must be one of`},
 	}

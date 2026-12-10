@@ -58,10 +58,12 @@ func getPendingRename(ctx context.Context, get func(context.Context, string) ([]
 	return &p
 }
 
-// teamNameRE is user-mgmt-service's group name rule (validGroupNameRegex)
-// without "/": UMS routes on the decoded path, so a name containing "/" can
-// be created but never read, updated or deleted.
-var teamNameRE = regexp.MustCompile(`^[a-zA-Z0-9 _\-().\\:@&#,]+$`)
+// teamNameRE is the team name rule the Kloudfuse UI enforces (firebird
+// validateTeamName): user-mgmt-service's validGroupNameRegex without "/" and
+// "\". UMS routes on the decoded path, so a name containing "/" can be created
+// but never read, updated or deleted (bugzilla#1855), and the classic UI can't
+// open a team whose name has either (kloudfuse/ui#6501).
+var teamNameRE = regexp.MustCompile(`^[a-zA-Z0-9 _\-().:@&#,]+$`)
 
 // NewTeamResource returns the kloudfuse_team resource.
 func NewTeamResource() resource.Resource {
@@ -103,7 +105,7 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Unique team name: letters, digits, spaces and `_ - ( ) . \\ : @ & # ,`, at most 128 characters. " +
+				MarkdownDescription: "Unique team name: letters, digits, spaces and `_ - ( ) . : @ & # ,`, at most 128 characters, and not `.` or `..`. " +
 					"Renaming updates the team in place and moves its policy assignments to the new name. It fails while the team " +
 					"has query priority rows, except those of a `kloudfuse_query_priority` whose `entity_name` already references " +
 					"this attribute: Terraform destroys it (removing the rows) before the rename and creates it again after. That " +
@@ -117,11 +119,13 @@ func (r *TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 128),
 					stringvalidator.RegexMatches(teamNameRE,
-						`may contain only letters, digits, spaces and _ - ( ) . \ : @ & # , (not "/")`),
+						`may contain only letters, digits, spaces and _ - ( ) . : @ & # , (not "/" or "\")`),
 					// UMS trims names, so " ops" would be stored as "ops" (permanent
 					// drift) and "   " rejected only at apply.
-					stringvalidator.RegexMatches(regexp.MustCompile(`^\S(.*\S)?$`),
-						"must not start or end with whitespace"),
+					trimmedName{},
+					// "." and ".." pass the character rule but are path
+					// segments a proxy can normalize away.
+					notDotSegment(),
 				},
 			},
 			"email": schema.StringAttribute{
@@ -599,6 +603,10 @@ func (r *TeamResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 }
 
 func (r *TeamResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if req.ID == "" || isDotSegment(req.ID) {
+		resp.Diagnostics.AddError("Invalid import ID", fmt.Sprintf("Expected a name other than \".\" or \"..\", got %q.", req.ID))
+		return
+	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }
