@@ -1,0 +1,396 @@
+// Package client is the HTTP client the provider uses to talk to a Kloudfuse
+// install. Every request goes to the install's base URL; services are reached
+// by path (for example /grafana/api/... is proxied by user-mgmt-service).
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultTimeout    = 60 * time.Second
+	defaultMaxRetries = 3
+	defaultMinBackoff = 500 * time.Millisecond
+	defaultMaxBackoff = 8 * time.Second
+	maxErrorBodyBytes = 4096
+	// maxResponseBytes bounds a 2xx body. The largest responses are
+	// dashboard JSON and object lists, far below this.
+	maxResponseBytes = 64 << 20
+	// defaultMaxRetryAfter is the longest Retry-After the client waits for.
+	// A server asking for longer gets its error returned instead.
+	defaultMaxRetryAfter = 60 * time.Second
+)
+
+// Config configures a Client.
+type Config struct {
+	// URL is the base URL of the Kloudfuse install, e.g. https://kfuse.example.com.
+	URL string
+	// Token is sent as "Authorization: Bearer <token>".
+	Token string
+	// InsecureSkipVerify disables TLS certificate verification.
+	InsecureSkipVerify bool
+	// UserAgent is sent on every request.
+	UserAgent string
+	// MaxRetries is the number of retries after the first attempt. Zero means
+	// the default; a negative value disables retries.
+	MaxRetries int
+	// HTTPClient overrides the underlying client (used by tests).
+	HTTPClient *http.Client
+
+	minBackoff    time.Duration
+	maxBackoff    time.Duration
+	maxRetryAfter time.Duration
+}
+
+// Client talks to one Kloudfuse install.
+type Client struct {
+	baseURL    *url.URL
+	token      string
+	userAgent  string
+	maxRetries int
+	minBackoff time.Duration
+	maxBackoff time.Duration
+	// maxRetryAfter caps how long a Retry-After header is honoured.
+	maxRetryAfter time.Duration
+	http          *http.Client
+}
+
+// New validates cfg and returns a Client.
+func New(cfg Config) (*Client, error) {
+	if strings.TrimSpace(cfg.URL) == "" {
+		return nil, errors.New("url is required")
+	}
+	u, err := url.Parse(strings.TrimRight(cfg.URL, "/"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid url %q: %w", cfg.URL, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("invalid url %q: scheme must be http or https", cfg.URL)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("invalid url %q: missing host", cfg.URL)
+	}
+
+	hc := cfg.HTTPClient
+	if hc == nil {
+		base, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return nil, errors.New("http.DefaultTransport is not an *http.Transport")
+		}
+		transport := base.Clone()
+		if cfg.InsecureSkipVerify {
+			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // opt-in by the user
+		}
+		hc = &http.Client{Timeout: defaultTimeout, Transport: transport}
+	} else {
+		copied := *hc
+		hc = &copied
+	}
+	// Never follow redirects: Go turns a redirected POST into a bodiless GET
+	// and would resend the bearer token to the redirect target (for example
+	// from http:// to https://). Report the target instead.
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return &RedirectError{From: via[len(via)-1].URL.String(), To: req.URL.String()}
+	}
+
+	retries := cfg.MaxRetries
+	switch {
+	case retries == 0:
+		retries = defaultMaxRetries
+	case retries < 0:
+		retries = 0
+	}
+	minB, maxB := cfg.minBackoff, cfg.maxBackoff
+	if minB == 0 {
+		minB = defaultMinBackoff
+	}
+	if maxB == 0 {
+		maxB = defaultMaxBackoff
+	}
+	maxRA := cfg.maxRetryAfter
+	if maxRA == 0 {
+		maxRA = defaultMaxRetryAfter
+	}
+
+	return &Client{
+		baseURL:       u,
+		token:         cfg.Token,
+		userAgent:     cfg.UserAgent,
+		maxRetries:    retries,
+		minBackoff:    minB,
+		maxBackoff:    maxB,
+		maxRetryAfter: maxRA,
+		http:          hc,
+	}, nil
+}
+
+// RedirectError is returned when the server answers with a redirect. The
+// client does not follow redirects; set url to the final address instead.
+type RedirectError struct {
+	From string
+	To   string
+}
+
+func (e *RedirectError) Error() string {
+	return fmt.Sprintf("server redirected %s to %s; redirects are not followed, set the provider url to the redirect target's base URL (for example https:// instead of http://)", e.From, e.To)
+}
+
+// APIError is returned for any non-2xx response.
+type APIError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	msg := strings.TrimSpace(e.Body)
+	if msg == "" {
+		msg = http.StatusText(e.StatusCode)
+	}
+	return fmt.Sprintf("%s %s: %d: %s", e.Method, e.Path, e.StatusCode, msg)
+}
+
+// IsNotFound reports whether err is a 404 from the API.
+func IsNotFound(err error) bool { return hasStatus(err, http.StatusNotFound) }
+
+// IsConflict reports whether err is a 409 from the API.
+func IsConflict(err error) bool { return hasStatus(err, http.StatusConflict) }
+
+func hasStatus(err error, code int) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == code
+}
+
+// Get sends a GET and decodes the JSON response into out (if non-nil).
+func (c *Client) Get(ctx context.Context, path string, query url.Values, out any) error {
+	return c.Do(ctx, http.MethodGet, path, query, nil, out)
+}
+
+// Post sends body as JSON and decodes the response into out (if non-nil).
+func (c *Client) Post(ctx context.Context, path string, body, out any) error {
+	return c.Do(ctx, http.MethodPost, path, nil, body, out)
+}
+
+// Put sends body as JSON and decodes the response into out (if non-nil).
+func (c *Client) Put(ctx context.Context, path string, body, out any) error {
+	return c.Do(ctx, http.MethodPut, path, nil, body, out)
+}
+
+// Delete sends a DELETE.
+func (c *Client) Delete(ctx context.Context, path string) error {
+	return c.Do(ctx, http.MethodDelete, path, nil, nil, nil)
+}
+
+// Do sends a request with retries and decodes a JSON response into out.
+//
+// Retries happen on network errors and on 429/502/503/504. Non-idempotent
+// methods (POST) are retried only on 429, where the server has not acted.
+func (c *Client) Do(ctx context.Context, method, path string, query url.Values, body, out any) error {
+	var payload []byte
+	if body != nil {
+		var err error
+		if payload, err = json.Marshal(body); err != nil {
+			return fmt.Errorf("encoding request body: %w", err)
+		}
+	}
+
+	target := c.resolve(path, query)
+	idempotent := method != http.MethodPost && method != http.MethodPatch
+
+	for attempt := 0; ; attempt++ {
+		resp, err := c.send(ctx, method, target, payload)
+		if err != nil {
+			var redirErr *RedirectError
+			if errors.As(err, &redirErr) {
+				return fmt.Errorf("%s %s: %w", method, path, redirErr)
+			}
+			if ctx.Err() != nil || !idempotent || attempt >= c.maxRetries {
+				return fmt.Errorf("%s %s: %w", method, path, err)
+			}
+			if werr := c.sleep(ctx, c.backoff(attempt)); werr != nil {
+				return werr
+			}
+			continue
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return decode(resp, out)
+		}
+
+		retryAfter := resp.Header.Get("Retry-After")
+		apiErr := readError(resp, method, path)
+		if attempt < c.maxRetries && retryable(resp.StatusCode, idempotent) {
+			d, ok := c.retryDelay(ctx, attempt, retryAfter, time.Now())
+			if !ok {
+				return fmt.Errorf("%w (server asked to retry after %s, longer than the provider waits)", apiErr, strings.TrimSpace(retryAfter))
+			}
+			if werr := c.sleep(ctx, d); werr != nil {
+				return werr
+			}
+			continue
+		}
+		return apiErr
+	}
+}
+
+func (c *Client) resolve(path string, query url.Values) string {
+	u := *c.baseURL
+	u.Path = c.baseURL.Path + "/" + strings.TrimLeft(path, "/")
+	if len(query) > 0 {
+		u.RawQuery = query.Encode()
+	}
+	return u.String()
+}
+
+func (c *Client) send(ctx context.Context, method, target string, payload []byte) (*http.Response, error) {
+	var reader io.Reader
+	if payload != nil {
+		reader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if c.userAgent != "" {
+		req.Header.Set("User-Agent", c.userAgent)
+	}
+	return c.http.Do(req)
+}
+
+func retryable(status int, idempotent bool) bool {
+	switch status {
+	case http.StatusTooManyRequests:
+		return true
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return idempotent
+	}
+	return false
+}
+
+func (c *Client) backoff(attempt int) time.Duration {
+	d := c.minBackoff << attempt
+	if d > c.maxBackoff || d <= 0 {
+		d = c.maxBackoff
+	}
+	return d
+}
+
+// retryDelay returns how long to wait before the next attempt. A Retry-After
+// header (delay-seconds or HTTP-date) is honoured up to maxRetryAfter; without
+// one the exponential backoff applies. ok is false when the server asks for
+// longer than maxRetryAfter or longer than ctx's deadline allows, in which
+// case retrying early would only fail again.
+func (c *Client) retryDelay(ctx context.Context, attempt int, retryAfter string, now time.Time) (d time.Duration, ok bool) {
+	ra, has := parseRetryAfter(retryAfter, now)
+	if !has {
+		return c.backoff(attempt), true
+	}
+	if ra > c.maxRetryAfter {
+		return 0, false
+	}
+	if deadline, set := ctx.Deadline(); set && now.Add(ra).After(deadline) {
+		return 0, false
+	}
+	return ra, true
+}
+
+func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		if secs > int64(24*time.Hour/time.Second) {
+			secs = int64(24 * time.Hour / time.Second)
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func (c *Client) sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func decode(resp *http.Response, out any) error {
+	defer resp.Body.Close()
+	if out == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("reading response: %w", err)
+	}
+	if len(data) > maxResponseBytes {
+		return fmt.Errorf("response body exceeds %d bytes", maxResponseBytes)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("decoding response: %w", err)
+	}
+	return nil
+}
+
+func readError(resp *http.Response, method, path string) *APIError {
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return &APIError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: errorMessage(data)}
+}
+
+// errorMessage extracts {"message": "..."} or {"error": "..."} when present,
+// which covers Grafana and the UMS error shapes; otherwise the raw body.
+func errorMessage(data []byte) string {
+	var shaped struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal(data, &shaped) == nil {
+		if shaped.Message != "" {
+			return shaped.Message
+		}
+		if shaped.Error != "" {
+			return shaped.Error
+		}
+	}
+	return string(data)
+}

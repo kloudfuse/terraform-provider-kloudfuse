@@ -1,16 +1,13 @@
-## Related Issue
+## What and why
 
-Fixes # <!-- INSERT ISSUE NUMBER -->
+<!-- What this changes and why. Link the issue or the plan section. -->
 
-## Description
+## Testing
 
-In plain English, describe your approach to addressing the issue linked above. For example, if you made a particular design decision, let us know why you chose this path instead of another solution.
+- [ ] `make test` passes
+- [ ] `make generate` run (docs and examples up to date)
+- [ ] Acceptance tests run against a test install, if this touches API calls
 
-<!-- heimdall_github_prtemplate:grc-pci_dss-2024-01-05 -->
-## Rollback Plan
+## API or backend dependencies
 
-- [ ] If a change needs to be reverted, we will roll out an update to the code within 7 days.
-
-## Changes to Security Controls
-
-Are there any changes to security controls (access controls, encryption, logging) in this pull request? If so, explain.
+<!-- Kloudfuse services/endpoints this relies on, and the minimum Kloudfuse version if it needs a new one. -->
