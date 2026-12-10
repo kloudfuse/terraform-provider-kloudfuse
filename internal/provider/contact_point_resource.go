@@ -196,11 +196,11 @@ func (r *ContactPointResource) Schema(ctx context.Context, req resource.SchemaRe
 							MarkdownDescription: "Grafana's uid for the integration. Optional: set it to tie the block " +
 								"to one existing integration (useful for two integrations of the same type whose " +
 								"secrets aren't in the configuration), or to choose a new integration's uid. When " +
-								"it isn't set, blocks are matched to the existing integrations by type, preferring " +
-								"one whose settings match, not by position; see the resource description. When a " +
-								"block's settings don't single out one integration of its type (say, one of two " +
-								"Slack integrations removed and the other's settings changed), the plan fails and " +
-								"asks for `uid` rather than guess.",
+								"it isn't set, a block is matched, never by position, to an integration of its type " +
+								"whose settings are exactly the block's, or else to the only integration of its type " +
+								"left when it is the only block of that type left (an edit of it). Otherwise (say, " +
+								"one of two Slack integrations removed and the other's settings changed) the plan " +
+								"fails, lists the integrations it could be, and asks for `uid` rather than guess.",
 							Optional:      true,
 							Computed:      true,
 							PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -300,17 +300,16 @@ var integrationUIDRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
 //     whose settings are exactly the block's, and whose secure_settings (as
 //     configured earlier) match the block's: the integration's settings
 //     stay as they are, so no secret goes with other settings;
-//  3. any other block takes the integration of its type that shares the
-//     most settings values with it (see sharedSettings), when that
-//     integration is the block's only best one and the block is the
-//     integration's only best one;
-//  4. the one block of a type left takes the one integration of that type
+//  3. the one block of a type left takes the one integration of that type
 //     left (an edit of it).
 //
 // Anything else is a guess: a block left with more than one integration of
 // its type to choose from (say, one of two Slack integrations removed and
 // the other's settings edited), or one integration left for more than one
-// block. Pairing the wrong one would write the block's settings onto an
+// block. Settings values the block shares with an integration don't settle
+// it: an edit can point the block at another integration's channel, or
+// share a value (a username) with the removed one and none with its own.
+// Pairing the wrong one would write the block's settings onto an
 // integration whose stored secrets then go with them, while the plan shows
 // only a settings change. So the plan fails and asks for `uid` instead.
 // Blocks of a type with no integration left are created; integrations left
@@ -365,41 +364,6 @@ func pairIntegrations(config, state []IntegrationModel) ([]types.String, diag.Di
 			}
 		}
 	}
-	for progress := true; progress; {
-		progress = false
-		for i, c := range config {
-			if done[i] {
-				continue
-			}
-			best, bestScore, tie := -1, 0, false
-			for j := range state {
-				if !candidate(c, j) {
-					continue
-				}
-				switch score := sharedSettings(c, state[j]); {
-				case score > bestScore:
-					best, bestScore, tie = j, score, false
-				case score == bestScore && score > 0:
-					tie = true
-				}
-			}
-			if best < 0 || tie {
-				continue
-			}
-			unique := true
-			for k, other := range config {
-				if k != i && !done[k] && candidate(other, best) && sharedSettings(other, state[best]) >= bestScore {
-					unique = false
-					break
-				}
-			}
-			if unique {
-				used[best], done[i] = true, true
-				out[i] = state[best].UID
-				progress = true
-			}
-		}
-	}
 	// What's left, by type.
 	blocksOf, leftOf := map[string][]int{}, map[string][]int{}
 	var typeOrder []string
@@ -445,29 +409,6 @@ func pairIntegrations(config, state []IntegrationModel) ([]types.String, diag.Di
 		}
 	}
 	return out, diags
-}
-
-// sharedSettings counts the settings keys the block sets to the value the
-// integration has as last read, plus one when the block sets
-// secure_settings and they are the ones state recorded for it.
-func sharedSettings(c, st IntegrationModel) int {
-	n := 0
-	if !c.Settings.IsUnknown() && !c.Settings.IsNull() {
-		var want, have map[string]any
-		if json.Unmarshal([]byte(c.Settings.ValueString()), &want) == nil &&
-			json.Unmarshal([]byte(st.Settings.ValueString()), &have) == nil {
-			for k, v := range want {
-				if hv, ok := have[k]; ok && reflect.DeepEqual(normalizeJSON(v), normalizeJSON(hv)) {
-					n++
-				}
-			}
-		}
-	}
-	if !c.SecureSettings.IsNull() && !c.SecureSettings.IsUnknown() && len(c.SecureSettings.Elements()) > 0 &&
-		c.SecureSettings.Equal(st.SecureSettings) {
-		n++
-	}
-	return n
 }
 
 // sameSettings: the block's settings are the integration's settings as last
