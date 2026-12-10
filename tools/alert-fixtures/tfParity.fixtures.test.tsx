@@ -403,6 +403,11 @@ const CASES: TfCase[] = [
     { attribute: 'env', operator: '!=', values: ['dev'] },
     { attribute: 'env', operator: '!=', values: ['test'] },
   ] }, condition: { threshold: 1 } } },
+  // Two =~ filters stay two chips, which trace-query-service ANDs.
+  { name: 'traces_filters_two_regex', tf: { ...base, stream: 'traces', query: '', traces: { filters: [
+    { attribute: 'span_name', operator: '=~', values: ['GET .*'] },
+    { attribute: 'service_name', operator: '=~', values: ['check.*'] },
+  ] }, condition: { threshold: 1 } } },
   { name: 'traces_include_minus_exclude', tf: { ...base, stream: 'traces', query: '', traces: { filters: [
     { attribute: 'env', operator: '=', values: ['prod', 'staging'] },
     { attribute: 'env', operator: '!=', values: ['staging'] },
