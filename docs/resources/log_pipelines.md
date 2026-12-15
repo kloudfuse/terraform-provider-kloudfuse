@@ -5,6 +5,7 @@ subcategory: ""
 description: |-
   Every log parser pipeline, in run order: one per install. A log goes through the enabled pipelines from top to bottom, and through each pipeline's rules in their order; each rule sees what the rules above it did. The pipelines change live logs only for logs a parser selector sends to them, on installs where the ingester's inline parser runs.
   Creating it is refused while pipelines already exist (import them: terraform import kloudfuse_log_pipelines.this default), and destroying it deletes every pipeline. Pipelines are matched to the server's by name, compared without case, so renaming one deletes it and creates a new one, which loses its version history.
+  The API checks every write against the live pipelines, so an apply disables pipelines from the bottom up, deletes, creates and updates, moves them into order, then enables them from the top down. When the list changes, enabled pipelines whose conditions read a tag (__kf_tags) are disabled for the apply too: logs pass them by for those seconds.
 ---
 
 # kloudfuse_log_pipelines (Resource)
@@ -12,6 +13,8 @@ description: |-
 Every log parser pipeline, in run order: one per install. A log goes through the enabled pipelines from top to bottom, and through each pipeline's rules in their order; each rule sees what the rules above it did. The pipelines change live logs only for logs a parser selector sends to them, on installs where the ingester's inline parser runs.
 
 Creating it is refused while pipelines already exist (import them: `terraform import kloudfuse_log_pipelines.this default`), and destroying it deletes every pipeline. Pipelines are matched to the server's by name, compared without case, so renaming one deletes it and creates a new one, which loses its version history.
+
+The API checks every write against the live pipelines, so an apply disables pipelines from the bottom up, deletes, creates and updates, moves them into order, then enables them from the top down. When the list changes, enabled pipelines whose conditions read a tag (`__kf_tags`) are disabled for the apply too: logs pass them by for those seconds.
 
 ## Example Usage
 

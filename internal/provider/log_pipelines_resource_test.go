@@ -140,6 +140,98 @@ func TestLogPipelines_Reorder(t *testing.T) {
 	})
 }
 
+// TestLogPipelines_TagReadersThroughChanges: a pipeline reading a tag stays
+// valid while its writer is renamed (deleted and created again), and an
+// existing pipeline can start reading a tag a new pipeline adds. Tag readers
+// are disabled while the list changes, then enabled again from the top down.
+func TestLogPipelines_TagReadersThroughChanges(t *testing.T) {
+	ums := newFakeUMS(t)
+	renamed := strings.Replace(pipeWeb, `name       = "web"`, `name       = "web2"`, 1)
+	newWriter := `
+    {
+      name  = "tagger"
+      rules = [{ add_tag = { tag = "t2" } }]
+    }`
+	healthReadingT2 := strings.Replace(pipeHealth, `conditions = [{ matcher = "@path", op = "==", value = "/healthz" }]`,
+		`conditions = [{ matcher = "__kf_tags", op = "in", value = "t2" }]`, 1)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: pipelinesConfig(ums.URL(), pipeWeb+","+pipeWebErrors+","+pipeHealth), Check: checkPipelines(ums, "web:true:v1\nweb-errors:true:v1\ndrop-health:true:v1")},
+			{Config: pipelinesConfig(ums.URL(), renamed+","+pipeWebErrors+","+pipeHealth), Check: checkPipelines(ums, "web2:true:v1\nweb-errors:true:v1\ndrop-health:true:v1")},
+			{Config: pipelinesConfig(ums.URL(), newWriter+","+renamed+","+pipeWebErrors+","+healthReadingT2), Check: checkPipelines(ums, "tagger:true:v1\nweb2:true:v1\nweb-errors:true:v1\ndrop-health:true:v2")},
+		},
+	})
+}
+
+// TestLogPipelines_PartialCreate: a create that fails partway keeps what it
+// wrote in state (tainted) and locked, so the next apply replaces it.
+func TestLogPipelines_PartialCreate(t *testing.T) {
+	ums := newFakeUMS(t)
+	bad := `
+    {
+      name  = "bad"
+      rules = [{ add_tag = { tag = "x" } }]
+    }`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// The first create passes, the second fails.
+				PreConfig: func() {
+					ums.withConfig(func() {
+						ums.passConfigOps = map[string]int{"createParserPipeline": 1}
+						ums.failConfigOps = map[string]int{"createParserPipeline": 1}
+					})
+				},
+				Config:      pipelinesConfig(ums.URL(), pipeHealth+","+bad),
+				ExpectError: regexp.MustCompile(`Failed to create pipeline "bad"`),
+			},
+			{
+				Config: pipelinesConfig(ums.URL(), pipeHealth+","+bad),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkPipelines(ums, "drop-health:true:v1\nbad:true:v1"),
+					resource.TestCheckResourceAttr(pipelinesAddr, "managed", "true"),
+				),
+			},
+		},
+	})
+}
+
+// TestLogPipelines_ReadOnlyKeptRefusedFirst: a kept pipeline the API can only
+// show read-only is refused before anything is written.
+func TestLogPipelines_ReadOnlyKeptRefusedFirst(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: pipelinesConfig(ums.URL(), pipeWeb+","+pipeHealth)},
+			{
+				PreConfig: func() {
+					ums.withConfig(func() {
+						for _, p := range ums.pipelinesState().list {
+							if p.Name == "drop-health" {
+								p.Editable, p.Rules = false, nil
+							}
+						}
+						ums.pipelinesState().ops = nil
+					})
+				},
+				Config:      pipelinesConfig(ums.URL(), pipeHealth),
+				ExpectError: regexp.MustCompile(`Pipeline "drop-health" has rules`),
+				Check: func(*terraform.State) (err error) {
+					ums.withConfig(func() {
+						if ops := ums.pipelinesState().ops; len(ops) != 0 {
+							err = fmt.Errorf("writes before the refusal: %v", ops)
+						}
+					})
+					return err
+				},
+			},
+		},
+	})
+}
+
 func TestLogPipelines_RefusesExisting(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.withConfig(func() {

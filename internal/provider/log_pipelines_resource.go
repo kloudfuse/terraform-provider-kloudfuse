@@ -426,7 +426,10 @@ func (r *LogPipelinesResource) Schema(ctx context.Context, req resource.SchemaRe
 			"inline parser runs.\n\nCreating it is refused while pipelines already exist (import them: " +
 			"`terraform import kloudfuse_log_pipelines.this default`), and destroying it deletes every pipeline. " +
 			"Pipelines are matched to the server's by name, compared without case, so renaming one deletes it and creates " +
-			"a new one, which loses its version history.",
+			"a new one, which loses its version history.\n\nThe API checks every write against the live pipelines, so an apply " +
+			"disables pipelines from the bottom up, deletes, creates and updates, moves them into order, then enables them " +
+			"from the top down. When the list changes, enabled pipelines whose conditions read a tag (`__kf_tags`) are " +
+			"disabled for the apply too: logs pass them by for those seconds.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true, MarkdownDescription: "Always `" + logPipelinesID + "`, and the import ID.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
@@ -651,9 +654,12 @@ func pipelineFromAPI(p client.ParserPipeline, prior types.Object) (types.Object,
 			priorRules = l.Elements()
 		}
 	}
+	if !p.Editable {
+		return types.Object{}, errNotEditable
+	}
 	rules := make([]attr.Value, 0, len(p.Rules))
 	for i, rule := range p.Rules {
-		if !p.Editable || rule.Type == nil {
+		if rule.Type == nil {
 			return types.Object{}, errNotEditable
 		}
 		var priorRule map[string]attr.Value
@@ -717,14 +723,25 @@ func pipelinesValue(have []client.ParserPipeline, prior types.List, diags *diag.
 		}
 		v, err := pipelineFromAPI(p, pr)
 		if err != nil {
-			diags.AddError("Pipeline can't be managed by Terraform",
-				fmt.Sprintf("Pipeline %q has rules in a form the pipelines API can only show read-only (rule conditions, "+
-					"tags on other rules, or tuning arguments). Recreate it with editable rules, or delete it, then try again.", p.Name))
+			diags.AddError("Pipeline can't be managed by Terraform", notEditableDetail(p.Name))
 			return types.ListNull(pipelineObjType)
 		}
 		elems = append(elems, v)
 	}
 	return types.ListValueMust(pipelineObjType, elems)
+}
+
+// notEditableDetail explains a pipeline the typed form can't show.
+func notEditableDetail(name string) string {
+	return fmt.Sprintf("Pipeline %q has rules in a form the pipelines API can only show read-only (rule conditions, "+
+		"tags on other rules, or tuning arguments). Recreate it with editable rules, or delete it, then try again. While "+
+		"Terraform manages the pipelines the UI refuses that change: remove the resource from state "+
+		"(terraform state rm) and have an admin detach the \"Managed by Terraform\" lock first.", name)
+}
+
+// readsTags reports whether conditions read __kf_tags.
+func readsTags(conds []client.ParserCondition) bool {
+	return slices.ContainsFunc(conds, func(c client.ParserCondition) bool { return c.Matcher == "__kf_tags" })
 }
 
 // # Writes
@@ -742,7 +759,10 @@ func sameContent(p client.ParserPipeline, w wantPipeline, prior types.Object) bo
 // against the live set, so writes go in an order that keeps it valid: disable
 // from the bottom up, delete, create (disabled) and update, move into order,
 // then enable from the top down -- a pipeline that writes a tag is enabled
-// before one below it that reads the tag.
+// before one below it that reads the tag. When the list changes at all, the
+// enabled pipelines that read a tag (now or after the change) are disabled
+// first too, since a change above them can leave them without their tag until
+// the writer is back; they are enabled again with the rest.
 func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, priors types.List, diags *diag.Diagnostics) {
 	have, err := r.client.ListParserPipelines(ctx)
 	if err != nil {
@@ -760,10 +780,52 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 	fail := func(what string, err error) {
 		diags.AddError("Failed to "+what, pipelineWriteError(err, names, wantByName))
 	}
-	// 1. Disable, bottom up: pipelines to delete or to disable.
+	// 0. Plan the writes before making any: a kept pipeline must be editable, and whether the list
+	// changes at all decides which pipelines step 1 disables.
+	prior := priorByName(priors)
+	priorOf := func(name string) types.Object {
+		if pr, ok := prior[strings.ToLower(name)]; ok {
+			return pr
+		}
+		return types.ObjectNull(pipelineAttrTypes)
+	}
+	byName := map[string]client.ParserPipeline{}
+	update := map[string]bool{}
+	var keptOrder []string
+	changes := len(have) == 0 && len(want) > 0
+	for _, p := range have {
+		wi, keep := wantByName[strings.ToLower(p.Name)]
+		if !keep {
+			changes = true
+			continue
+		}
+		if !p.Editable {
+			diags.AddError("Pipeline can't be managed by Terraform", notEditableDetail(p.Name))
+			return
+		}
+		byName[strings.ToLower(p.Name)] = p
+		keptOrder = append(keptOrder, strings.ToLower(p.Name))
+		if !sameContent(p, want[wi], priorOf(p.Name)) {
+			update[p.ID], changes = true, true
+		}
+	}
+	var wantKept []string
+	for _, w := range want {
+		if _, ok := byName[strings.ToLower(w.in.Name)]; ok {
+			wantKept = append(wantKept, strings.ToLower(w.in.Name))
+		} else {
+			changes = true // a create
+		}
+	}
+	if !slices.Equal(keptOrder, wantKept) {
+		changes = true
+	}
+	// 1. Disable, bottom up: pipelines to delete or to disable, and, when the list changes, the
+	// pipelines that read a tag.
 	for _, p := range slices.Backward(have) {
 		wi, keep := wantByName[strings.ToLower(p.Name)]
-		if p.Enabled && (!keep || !want[wi].enabled) {
+		off := !keep || !want[wi].enabled || (changes && (readsTags(p.Conditions) || readsTags(want[wi].in.Conditions)))
+		if p.Enabled && off {
 			if err := r.client.SetParserPipelineEnabled(ctx, p.ID, false); err != nil {
 				fail(fmt.Sprintf("disable pipeline %q", p.Name), err)
 				return
@@ -771,10 +833,8 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 		}
 	}
 	// 2. Delete what the configuration no longer has.
-	byName := map[string]client.ParserPipeline{}
 	for _, p := range have {
 		if _, keep := wantByName[strings.ToLower(p.Name)]; keep {
-			byName[strings.ToLower(p.Name)] = p
 			continue
 		}
 		if err := r.client.DeleteParserPipeline(ctx, p.ID, p.Version); err != nil {
@@ -783,14 +843,9 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 		}
 	}
 	// 3. Create and update, in the configured order.
-	prior := priorByName(priors)
 	ids := make([]string, len(want))
 	for i, w := range want {
 		p, exists := byName[strings.ToLower(w.in.Name)]
-		pr, ok := prior[strings.ToLower(w.in.Name)]
-		if !ok {
-			pr = types.ObjectNull(pipelineAttrTypes)
-		}
 		switch {
 		case !exists:
 			created, err := r.client.CreateParserPipeline(ctx, w.in)
@@ -799,12 +854,7 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 				return
 			}
 			ids[i], names[created.ID] = created.ID, created.Name
-		case !p.Editable:
-			diags.AddError("Pipeline can't be managed by Terraform",
-				fmt.Sprintf("Pipeline %q has rules the pipelines API can only show read-only, so it can't be updated. "+
-					"Rename the pipeline in the configuration (a new one is created and %q deleted), or delete %q first.", p.Name, p.Name, p.Name))
-			return
-		case !sameContent(p, w, pr):
+		case update[p.ID]:
 			if _, err := r.client.UpdateParserPipeline(ctx, p.ID, w.in, p.Version); err != nil {
 				fail(fmt.Sprintf("update pipeline %q", p.Name), err)
 				return
@@ -908,9 +958,29 @@ func (r *LogPipelinesResource) Create(ctx context.Context, req resource.CreateRe
 	}
 	r.apply(ctx, plan.want(), plan.Pipelines, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
+		r.keepPartialCreate(ctx, plan, resp)
 		return
 	}
 	plan.ID = types.StringValue(logPipelinesID)
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeLogPipelines, client.LogPipelinesMarkerName, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// keepPartialCreate saves, after a create that failed partway, the pipelines it
+// did write, and locks them: Terraform marks the resource tainted, so the next
+// apply deletes them and creates the configuration again, instead of refusing
+// to create over pipelines it made itself.
+func (r *LogPipelinesResource) keepPartialCreate(ctx context.Context, plan LogPipelinesResourceModel, resp *resource.CreateResponse) {
+	have, err := r.client.ListParserPipelines(ctx)
+	if err != nil || len(have) == 0 {
+		return
+	}
+	var diags diag.Diagnostics
+	plan.ID = types.StringValue(logPipelinesID)
+	plan.Pipelines = pipelinesValue(have, plan.Pipelines, &diags)
+	if diags.HasError() {
+		return
+	}
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeLogPipelines, client.LogPipelinesMarkerName, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
