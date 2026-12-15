@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
@@ -415,7 +416,14 @@ func (f *fakeUMS) addFolder(uid, title string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.grafanaIDs++
-	f.folders[uid] = &client.Folder{UID: uid, ID: f.grafanaIDs, Title: title, URL: "/grafana/dashboards/f/" + uid, Version: 1}
+	f.folders[uid] = &client.Folder{UID: uid, ID: f.grafanaIDs, Title: title, URL: fakeFolderURL(uid, title), Version: 1}
+}
+
+// fakeFolderURL builds a folder's page path the way Grafana does, ending in a
+// slug of the title, so a rename changes it.
+func fakeFolderURL(uid, title string) string {
+	slug := strings.Trim(regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(strings.ToLower(title), "-"), "-")
+	return "/grafana/dashboards/f/" + uid + "/" + slug
 }
 
 // addForeignRule stores a rule Terraform doesn't manage, in folder f1.

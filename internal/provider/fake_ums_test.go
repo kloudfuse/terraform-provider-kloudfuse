@@ -1533,7 +1533,7 @@ func (f *fakeUMS) serveFolders(w http.ResponseWriter, r *http.Request, seg []str
 		}
 		f.grafanaIDs++
 		fl := &client.Folder{UID: req.UID, ID: f.grafanaIDs, Title: req.Title, ParentUID: req.ParentUID,
-			URL: "/grafana/dashboards/f/" + req.UID, Version: 1}
+			URL: fakeFolderURL(req.UID, req.Title), Version: 1}
 		f.folders[req.UID] = fl
 		// Grafana grants Editor/Viewer on a new top-level folder; a nested
 		// folder gets no role grants and inherits its parent's.
@@ -1571,6 +1571,7 @@ func (f *fakeUMS) serveFolders(w http.ResponseWriter, r *http.Request, seg []str
 			return
 		}
 		fl.Title = title
+		fl.URL = fakeFolderURL(uid, title)
 		fl.Version++
 		_ = json.NewEncoder(w).Encode(fl)
 	case len(seg) == 1 && r.Method == http.MethodDelete:

@@ -1,3 +1,9 @@
+## 0.1.1 (Unreleased)
+
+BUG FIXES:
+
+* `kloudfuse_folder`: renaming a folder no longer fails with "Provider produced inconsistent result after apply" on `url`. The url ends in a slug of the title, so a rename now plans it as known after apply.
+
 ## 0.1.0 (December 10, 2026)
 
 First release. Requires a Kloudfuse release that includes the "Managed by Terraform" support in user-mgmt-service and the owning services; every run checks this and stops on an install without it.

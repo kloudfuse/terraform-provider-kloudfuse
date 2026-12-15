@@ -42,7 +42,7 @@ resource "kloudfuse_folder" "sre" {
 - `grafana_id` (Number) Grafana's numeric id for the folder.
 - `id` (String) Same as `uid`.
 - `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
-- `url` (String) Path of the folder page.
+- `url` (String) Path of the folder page. It ends in a slug of the title, so it changes when the folder is renamed.
 
 ## Import
 

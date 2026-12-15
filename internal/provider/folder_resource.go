@@ -90,9 +90,9 @@ func (r *FolderResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				Default:  stringdefault.StaticString(""),
 			},
 			"url": schema.StringAttribute{
-				MarkdownDescription: "Path of the folder page.",
+				MarkdownDescription: "Path of the folder page. It ends in a slug of the title, so it changes when the folder is renamed.",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				PlanModifiers:       []planmodifier.String{folderURLUnlessRenamed{}},
 			},
 			"grafana_id": schema.Int64Attribute{
 				MarkdownDescription: "Grafana's numeric id for the folder.",
@@ -101,6 +101,32 @@ func (r *FolderResource) Schema(ctx context.Context, req resource.SchemaRequest,
 			},
 		},
 	}
+}
+
+// folderURLUnlessRenamed keeps the known url in the plan while the title stays
+// the same. Grafana's folder url ends in a slug of the title, so a rename
+// leaves it unknown until the apply reads the new one.
+type folderURLUnlessRenamed struct{}
+
+func (folderURLUnlessRenamed) Description(context.Context) string {
+	return "Keeps the prior url unless the title changes."
+}
+
+func (m folderURLUnlessRenamed) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (folderURLUnlessRenamed) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.StateValue.IsNull() || !req.PlanValue.IsUnknown() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	var planTitle, stateTitle types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("title"), &planTitle)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("title"), &stateTitle)...)
+	if resp.Diagnostics.HasError() || !planTitle.Equal(stateTitle) {
+		return
+	}
+	resp.PlanValue = req.StateValue
 }
 
 func (r *FolderResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
