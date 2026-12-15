@@ -144,18 +144,20 @@ func (m *LogParserSettingsResourceModel) input() []client.ParserSettingInput {
 	for _, e := range m.Settings.Elements() {
 		a := e.(types.Object).Attributes()
 		in := client.ParserSettingInput{Conditions: conditionsToAPI(a["conditions"].(types.List))}
-		if t := a["truncate"].(types.Object); !t.IsNull() {
+		// None or both set: Arguments stays nil, and writeSettings refuses it.
+		switch t, l := a["truncate"].(types.Object), a["limit_facets"].(types.Object); {
+		case t.IsNull() == l.IsNull():
+		case !t.IsNull():
 			args := map[string]any{}
 			if v := t.Attributes()["max_bytes"].(types.Int64); !v.IsNull() {
 				args["maxBytes"] = v.ValueInt64()
 			}
 			in.Arguments = map[string]any{"truncate": args}
-		} else if l := a["limit_facets"].(types.Object); !l.IsNull() {
+		default:
 			la := l.Attributes()
 			in.Arguments = map[string]any{"limitFacets": map[string]any{
 				"max": la["max"].(types.Int64).ValueInt64(), "scope": la["scope"].(types.String).ValueString()}}
 		}
-		// Nil when neither kind is set (validation skips one unknown at plan time): writeSettings refuses it.
 		out = append(out, in)
 	}
 	return out

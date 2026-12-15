@@ -156,8 +156,9 @@ func (c *Client) UpdateParserPipeline(ctx context.Context, id string, in ParserP
 	return &out, nil
 }
 
-// MoveParserPipeline puts a pipeline right after another ("" for the top), and
-// returns the whole list in its new order.
+// MoveParserPipeline puts a pipeline right after another, and returns the whole
+// list in its new order. after "" is the top: the API's own spelling (an
+// after of "" is the top, a before of "" the bottom).
 func (c *Client) MoveParserPipeline(ctx context.Context, id, after string) ([]ParserPipeline, error) {
 	var out []ParserPipeline
 	err := c.ConfigGraphQL(ctx, `mutation($id: ID!, $after: ID) { moveParserPipeline(id: $id, after: $after) { `+parserPipelineFields+` } }`,
@@ -168,10 +169,14 @@ func (c *Client) MoveParserPipeline(ctx context.Context, id, after string) ([]Pa
 	return out, nil
 }
 
-// SetParserPipelineEnabled enables or disables a pipeline.
-func (c *Client) SetParserPipelineEnabled(ctx context.Context, id string, enabled bool) error {
-	return c.ConfigGraphQL(ctx, `mutation($id: ID!, $enabled: Boolean!) { setParserPipelineEnabled(id: $id, enabled: $enabled) { id } }`,
-		map[string]any{"id": id, "enabled": enabled}, "setParserPipelineEnabled", nil)
+// SetParserPipelineEnabled enables or disables a pipeline, and returns its version.
+func (c *Client) SetParserPipelineEnabled(ctx context.Context, id string, enabled bool) (int, error) {
+	var out struct {
+		Version int `json:"version"`
+	}
+	err := c.ConfigGraphQL(ctx, `mutation($id: ID!, $enabled: Boolean!) { setParserPipelineEnabled(id: $id, enabled: $enabled) { version } }`,
+		map[string]any{"id": id, "enabled": enabled}, "setParserPipelineEnabled", &out)
+	return out.Version, err
 }
 
 // DeleteParserPipeline deletes a pipeline and its versions.

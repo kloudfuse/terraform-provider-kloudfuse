@@ -325,10 +325,20 @@ func (f argField) fromAPI(v any, prior attr.Value) attr.Value {
 		return types.ListValueMust(types.StringType, elems)
 	case argObjects:
 		et := types.ObjectType{AttrTypes: fieldAttrTypes(f.objFields)}
+		var priors []attr.Value
+		if l, ok := prior.(types.List); ok && !l.IsNull() && !l.IsUnknown() {
+			priors = l.Elements()
+		}
 		var elems []attr.Value
-		for _, e := range asSlice(v) {
+		for i, e := range asSlice(v) {
 			m, _ := e.(map[string]any)
-			elems = append(elems, fieldsFromAPI(f.objFields, m, nil))
+			var pa map[string]attr.Value
+			if i < len(priors) {
+				if o, ok := priors[i].(types.Object); ok && !o.IsNull() && !o.IsUnknown() {
+					pa = o.Attributes()
+				}
+			}
+			elems = append(elems, fieldsFromAPI(f.objFields, m, pa))
 		}
 		return types.ListValueMust(et, elems)
 	}
@@ -632,10 +642,15 @@ func pipelineToAPI(p types.Object) wantPipeline {
 		ra := rv.(types.Object).Attributes()
 		rule := client.ParserPipelineRuleInput{Enabled: ra["enabled"].(types.Bool).ValueBool(),
 			Description: ra["description"].(types.String).ValueString()}
+		set := 0
 		for _, t := range ruleTypes {
 			if o, ok := ra[t.tf].(types.Object); ok && !o.IsNull() {
 				rule.Arguments = map[string]any{t.input: fieldsToAPI(t.fields, o.Attributes())}
+				set++
 			}
+		}
+		if set != 1 {
+			rule.Arguments = nil // refused before any write (apply)
 		}
 		in.Rules = append(in.Rules, rule)
 	}
@@ -644,6 +659,11 @@ func pipelineToAPI(p types.Object) wantPipeline {
 
 // errNotEditable is a pipeline the typed form can't show.
 var errNotEditable = errors.New("not editable")
+
+// unknownRuleTypeError is a rule type from a newer Kloudfuse release than this provider knows.
+type unknownRuleTypeError struct{ typ string }
+
+func (e unknownRuleTypeError) Error() string { return "unknown rule type " + e.typ }
 
 // pipelineFromAPI is a server pipeline as a pipelines element. prior is the
 // configured or stored element with the same name (null when none).
@@ -683,7 +703,7 @@ func pipelineFromAPI(p client.ParserPipeline, prior types.Object) (types.Object,
 			vals[t.tf] = fieldsFromAPI(t.fields, rule.Arguments, pa)
 		}
 		if !found {
-			return types.Object{}, errNotEditable
+			return types.Object{}, unknownRuleTypeError{*rule.Type}
 		}
 		rules = append(rules, types.ObjectValueMust(ruleAttrTypes, vals))
 	}
@@ -722,7 +742,13 @@ func pipelinesValue(have []client.ParserPipeline, prior types.List, diags *diag.
 			pr = types.ObjectNull(pipelineAttrTypes)
 		}
 		v, err := pipelineFromAPI(p, pr)
-		if err != nil {
+		var unknown unknownRuleTypeError
+		switch {
+		case errors.As(err, &unknown):
+			diags.AddError("Unknown rule type", fmt.Sprintf("Pipeline %q has a %s rule, which this provider version "+
+				"doesn't know. Upgrade the Kloudfuse provider.", p.Name, unknown.typ))
+			return types.ListNull(pipelineObjType)
+		case err != nil:
 			diags.AddError("Pipeline can't be managed by Terraform", notEditableDetail(p.Name))
 			return types.ListNull(pipelineObjType)
 		}
@@ -787,7 +813,7 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 		for j, rule := range w.in.Rules {
 			if rule.Arguments == nil {
 				diags.AddError("A rule sets exactly one rule type",
-					fmt.Sprintf("Pipeline %q, rules[%d] sets no rule type. Set one of: %s.", w.in.Name, j, ruleTypeNames()))
+					fmt.Sprintf("Pipeline %q, rules[%d] sets none or several. Set one of: %s.", w.in.Name, j, ruleTypeNames()))
 				return
 			}
 		}
@@ -836,9 +862,21 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 		wi, keep := wantByName[strings.ToLower(p.Name)]
 		off := !keep || !want[wi].enabled || (changes && (readsTags(p.Conditions) || readsTags(want[wi].in.Conditions)))
 		if p.Enabled && off {
-			if err := r.client.SetParserPipelineEnabled(ctx, p.ID, false); err != nil {
+			v, err := r.client.SetParserPipelineEnabled(ctx, p.ID, false)
+			if err != nil {
 				fail(fmt.Sprintf("disable pipeline %q", p.Name), err)
 				return
+			}
+			// Enabling doesn't version a pipeline today; carry the version it returns anyway.
+			p.Version = v
+			if q, ok := byName[strings.ToLower(p.Name)]; ok {
+				q.Version = v
+				byName[strings.ToLower(p.Name)] = q
+			}
+			for i := range have {
+				if have[i].ID == p.ID {
+					have[i].Version = v
+				}
 			}
 		}
 	}
@@ -900,7 +938,7 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 	}
 	for i, id := range ids {
 		if want[i].enabled && !enabled[id] {
-			if err := r.client.SetParserPipelineEnabled(ctx, id, true); err != nil {
+			if _, err := r.client.SetParserPipelineEnabled(ctx, id, true); err != nil {
 				fail(fmt.Sprintf("enable pipeline %q", names[id]), err)
 				return
 			}
@@ -996,6 +1034,10 @@ func (r *LogPipelinesResource) keepPartialCreate(ctx context.Context, plan LogPi
 	plan.ID = types.StringValue(logPipelinesID)
 	plan.Pipelines = pipelinesValue(have, plan.Pipelines, &diags)
 	if diags.HasError() {
+		resp.Diagnostics.Append(diags...)
+		resp.Diagnostics.AddError("Pipelines were created",
+			fmt.Sprintf("The create failed partway, and the pipelines it wrote can't be kept in state. Delete them in "+
+				"the Log Pipelines screen (or import them: terraform import <address> %s), then apply again.", logPipelinesID))
 		return
 	}
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeLogPipelines, client.LogPipelinesMarkerName, &resp.Diagnostics)

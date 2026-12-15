@@ -437,7 +437,7 @@ func TestLogPipelines_EveryRuleType(t *testing.T) {
         { transform = { op = "RENAME", match = ["@/svc_(.*)/"], to = "@service_$1", keep_source = false } },
         { transform = { op = "REMOVE", except = ["@status"] } },
         { add_tag = { tag = "t" }, enabled = false, description = "off" },
-        { set_source = { chain = [{ kind = "LABEL", value = "app" }, { kind = "AGENT_SOURCE" }], default_source = "fallback" } },
+        { set_source = { chain = [{ kind = "LABEL", value = "app" }, { kind = "AGENT_SOURCE" }, { kind = "LITERAL", value = "" }], default_source = "fallback" } },
         { set_log_level = { level_sources = ["MESSAGE"], words = [{ token = "oops", level = "ERROR" }], lookahead_bytes = 80 } },
         { set_timestamp = { chain = [], formats = ["yyyy-MM-dd HH:mm:ss"], timestamp_sources = ["MESSAGE", "INGEST"], max_past_ms = 0 } },
         { drop_log_line = {} },
