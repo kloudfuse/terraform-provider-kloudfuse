@@ -92,6 +92,37 @@ resource "kloudfuse_folder" "test" {
 	})
 }
 
+// Changing a configured uid replaces the folder, and the replacement's url has
+// the new uid in it: the plan must not carry the old url over.
+func TestFolderResource_UIDChangeReplacesURL(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(uid string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "test" {
+  uid   = "` + uid + `"
+  title = "SRE"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("sre-a"),
+				Check:  resource.TestCheckResourceAttr(folderAddr, "url", "/grafana/dashboards/f/sre-a/sre"),
+			},
+			{
+				Config: cfg("sre-b"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(folderAddr, plancheck.ResourceActionDestroyBeforeCreate),
+					plancheck.ExpectUnknownValue(folderAddr, tfjsonpath.New("url")),
+				}},
+				Check: resource.TestCheckResourceAttr(folderAddr, "url", "/grafana/dashboards/f/sre-b/sre"),
+			},
+		},
+	})
+}
+
 func TestFolderResource_GeneratedUID(t *testing.T) {
 	ums := newFakeUMS(t)
 	resource.UnitTest(t, resource.TestCase{
