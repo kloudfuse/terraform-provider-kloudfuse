@@ -104,8 +104,9 @@ func (r *FolderResource) Schema(ctx context.Context, req resource.SchemaRequest,
 }
 
 // folderURLUnlessRenamed keeps the known url in the plan while the title stays
-// the same. Grafana's folder url ends in a slug of the title, so a rename
-// leaves it unknown until the apply reads the new one.
+// the same. Grafana builds it as /dashboards/f/<uid>/<slug of title>
+// (dashboards.GetFolderURL), so a rename leaves it unknown until the apply
+// reads the new one. It has no parent in it, so a move keeps it.
 type folderURLUnlessRenamed struct{}
 
 func (folderURLUnlessRenamed) Description(context.Context) string {

@@ -92,8 +92,10 @@ resource "kloudfuse_folder" "test" {
 	})
 }
 
-// Changing a configured uid replaces the folder, and the replacement's url has
-// the new uid in it: the plan must not carry the old url over.
+// Changing a configured uid replaces the folder. Terraform plans the
+// replacement as a create with no prior state, so the url is unknown without
+// any help from its plan modifier; this checks that end to end, not the
+// modifier.
 func TestFolderResource_UIDChangeReplacesURL(t *testing.T) {
 	ums := newFakeUMS(t)
 	cfg := func(uid string) string {
