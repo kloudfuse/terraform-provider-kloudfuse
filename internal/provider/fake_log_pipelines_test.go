@@ -75,7 +75,8 @@ func (p *fakePipeline) output() map[string]any {
 		if chain, ok := args["chain"].([]any); ok {
 			out := make([]any, len(chain))
 			for i, st := range chain {
-				m := maps.Clone(st.(map[string]any))
+				step, _ := st.(map[string]any)
+				m := maps.Clone(step)
 				if m["value"] == nil {
 					m["value"] = ""
 				}

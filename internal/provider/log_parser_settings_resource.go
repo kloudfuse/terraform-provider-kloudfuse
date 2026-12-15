@@ -142,21 +142,21 @@ func (r *LogParserSettingsResource) Configure(ctx context.Context, req resource.
 func (m *LogParserSettingsResourceModel) input() []client.ParserSettingInput {
 	out := []client.ParserSettingInput{}
 	for _, e := range m.Settings.Elements() {
-		a := e.(types.Object).Attributes()
-		in := client.ParserSettingInput{Conditions: conditionsToAPI(a["conditions"].(types.List))}
+		a := tfObject(e).Attributes()
+		in := client.ParserSettingInput{Conditions: conditionsToAPI(tfList(a["conditions"]))}
 		// None or both set: Arguments stays nil, and writeSettings refuses it.
-		switch t, l := a["truncate"].(types.Object), a["limit_facets"].(types.Object); {
+		switch t, l := tfObject(a["truncate"]), tfObject(a["limit_facets"]); {
 		case t.IsNull() == l.IsNull():
 		case !t.IsNull():
 			args := map[string]any{}
-			if v := t.Attributes()["max_bytes"].(types.Int64); !v.IsNull() {
+			if v := tfInt64(t.Attributes()["max_bytes"]); !v.IsNull() {
 				args["maxBytes"] = v.ValueInt64()
 			}
 			in.Arguments = map[string]any{"truncate": args}
 		default:
 			la := l.Attributes()
 			in.Arguments = map[string]any{"limitFacets": map[string]any{
-				"max": la["max"].(types.Int64).ValueInt64(), "scope": la["scope"].(types.String).ValueString()}}
+				"max": tfInt64(la["max"]).ValueInt64(), "scope": tfString(la["scope"]).ValueString()}}
 		}
 		out = append(out, in)
 	}

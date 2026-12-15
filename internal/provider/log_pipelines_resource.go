@@ -260,23 +260,23 @@ func (f argField) toAPI(v attr.Value) (any, bool) {
 	}
 	switch f.kind {
 	case argBool:
-		return v.(types.Bool).ValueBool(), true
+		return tfBool(v).ValueBool(), true
 	case argInt:
-		return v.(types.Int64).ValueInt64(), true
+		return tfInt64(v).ValueInt64(), true
 	case argStrings:
 		out := []string{}
-		for _, e := range v.(types.List).Elements() {
-			out = append(out, e.(types.String).ValueString())
+		for _, e := range tfList(v).Elements() {
+			out = append(out, tfString(e).ValueString())
 		}
 		return out, true
 	case argObjects:
 		out := []map[string]any{}
-		for _, e := range v.(types.List).Elements() {
-			out = append(out, fieldsToAPI(f.objFields, e.(types.Object).Attributes()))
+		for _, e := range tfList(v).Elements() {
+			out = append(out, fieldsToAPI(f.objFields, tfObject(e).Attributes()))
 		}
 		return out, true
 	}
-	return v.(types.String).ValueString(), true
+	return tfString(v).ValueString(), true
 }
 
 func fieldsToAPI(fields []argField, attrs map[string]attr.Value) map[string]any {
@@ -288,6 +288,14 @@ func fieldsToAPI(fields []argField, attrs map[string]attr.Value) map[string]any 
 	}
 	return out
 }
+
+// Checked conversions of attribute values. The schema fixes each value's type, and a value of another
+// type reads as its type's zero value, which is null.
+func tfString(v attr.Value) types.String { s, _ := v.(types.String); return s }
+func tfBool(v attr.Value) types.Bool     { b, _ := v.(types.Bool); return b }
+func tfInt64(v attr.Value) types.Int64   { n, _ := v.(types.Int64); return n }
+func tfList(v attr.Value) types.List     { l, _ := v.(types.List); return l }
+func tfObject(v attr.Value) types.Object { o, _ := v.(types.Object); return o }
 
 // isZero reports whether an API value is its type's zero ("", false, 0 elements).
 func isZero(v any) bool {
@@ -353,7 +361,8 @@ func (f argField) null() attr.Value {
 	case argInt:
 		return types.Int64Null()
 	case argStrings, argObjects:
-		return types.ListNull(f.attrType().(types.ListType).ElemType)
+		lt, _ := f.attrType().(types.ListType)
+		return types.ListNull(lt.ElemType)
 	}
 	return types.StringNull()
 }
@@ -521,7 +530,7 @@ func validateRule(rule types.Object, at path.Path, diags *diag.Diagnostics) {
 		return
 	}
 	if set[0] == "transform" {
-		validateTransform(rule.Attributes()["transform"].(types.Object), at.AtName("transform"), diags)
+		validateTransform(tfObject(rule.Attributes()["transform"]), at.AtName("transform"), diags)
 	}
 }
 
@@ -613,9 +622,9 @@ type wantPipeline struct {
 func conditionsToAPI(l types.List) []client.ParserCondition {
 	out := []client.ParserCondition{}
 	for _, e := range l.Elements() {
-		a := e.(types.Object).Attributes()
-		out = append(out, client.ParserCondition{Matcher: a["matcher"].(types.String).ValueString(),
-			Op: a["op"].(types.String).ValueString(), Value: a["value"].(types.String).ValueString()})
+		a := tfObject(e).Attributes()
+		out = append(out, client.ParserCondition{Matcher: tfString(a["matcher"]).ValueString(),
+			Op: tfString(a["op"]).ValueString(), Value: tfString(a["value"]).ValueString()})
 	}
 	return out
 }
@@ -633,15 +642,15 @@ func conditionsFromAPI(cs []client.ParserCondition) types.List {
 func pipelineToAPI(p types.Object) wantPipeline {
 	a := p.Attributes()
 	in := client.ParserPipelineInput{
-		Name:        a["name"].(types.String).ValueString(),
-		Description: a["description"].(types.String).ValueString(),
-		Conditions:  conditionsToAPI(a["conditions"].(types.List)),
+		Name:        tfString(a["name"]).ValueString(),
+		Description: tfString(a["description"]).ValueString(),
+		Conditions:  conditionsToAPI(tfList(a["conditions"])),
 		Rules:       []client.ParserPipelineRuleInput{},
 	}
-	for _, rv := range a["rules"].(types.List).Elements() {
-		ra := rv.(types.Object).Attributes()
-		rule := client.ParserPipelineRuleInput{Enabled: ra["enabled"].(types.Bool).ValueBool(),
-			Description: ra["description"].(types.String).ValueString()}
+	for _, rv := range tfList(a["rules"]).Elements() {
+		ra := tfObject(rv).Attributes()
+		rule := client.ParserPipelineRuleInput{Enabled: tfBool(ra["enabled"]).ValueBool(),
+			Description: tfString(ra["description"]).ValueString()}
 		set := 0
 		for _, t := range ruleTypes {
 			if o, ok := ra[t.tf].(types.Object); ok && !o.IsNull() {
@@ -654,7 +663,7 @@ func pipelineToAPI(p types.Object) wantPipeline {
 		}
 		in.Rules = append(in.Rules, rule)
 	}
-	return wantPipeline{in: in, enabled: a["enabled"].(types.Bool).ValueBool()}
+	return wantPipeline{in: in, enabled: tfBool(a["enabled"]).ValueBool()}
 }
 
 // errNotEditable is a pipeline the typed form can't show.
@@ -974,7 +983,7 @@ func pipelineWriteError(err error, names map[string]string, wantByName map[strin
 func (m *LogPipelinesResourceModel) want() []wantPipeline {
 	out := []wantPipeline{}
 	for _, e := range m.Pipelines.Elements() {
-		out = append(out, pipelineToAPI(e.(types.Object)))
+		out = append(out, pipelineToAPI(tfObject(e)))
 	}
 	return out
 }
