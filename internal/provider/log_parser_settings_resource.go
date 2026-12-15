@@ -7,6 +7,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -154,6 +155,7 @@ func (m *LogParserSettingsResourceModel) input() []client.ParserSettingInput {
 			in.Arguments = map[string]any{"limitFacets": map[string]any{
 				"max": la["max"].(types.Int64).ValueInt64(), "scope": la["scope"].(types.String).ValueString()}}
 		}
+		// Nil when neither kind is set (validation skips one unknown at plan time): writeSettings refuses it.
 		out = append(out, in)
 	}
 	return out
@@ -205,8 +207,7 @@ func (r *LogParserSettingsResource) Create(ctx context.Context, req resource.Cre
 				"resource would replace them. Import them instead: terraform import <address> %s", len(have), logParserSettingsID))
 		return
 	}
-	if _, err := r.client.SetParserSettings(ctx, plan.input()); err != nil {
-		resp.Diagnostics.AddError("Failed to write the log parser settings", err.Error())
+	if !r.writeSettings(ctx, plan.input(), &resp.Diagnostics) {
 		return
 	}
 	plan.ID = types.StringValue(logParserSettingsID)
@@ -237,13 +238,28 @@ func (r *LogParserSettingsResource) Update(ctx context.Context, req resource.Upd
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if _, err := r.client.SetParserSettings(ctx, plan.input()); err != nil {
-		resp.Diagnostics.AddError("Failed to write the log parser settings", err.Error())
+	if !r.writeSettings(ctx, plan.input(), &resp.Diagnostics) {
 		return
 	}
 	plan.ID = types.StringValue(logParserSettingsID)
 	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeLogParserSettings, client.LogParserSettingsMarkerName, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// writeSettings writes the settings, refusing one that sets no kind.
+func (r *LogParserSettingsResource) writeSettings(ctx context.Context, in []client.ParserSettingInput, diags *diag.Diagnostics) bool {
+	for i, s := range in {
+		if s.Arguments == nil {
+			diags.AddAttributeError(path.Root("settings").AtListIndex(i), "Set truncate or limit_facets",
+				"Each setting sets exactly one of truncate and limit_facets.")
+			return false
+		}
+	}
+	if _, err := r.client.SetParserSettings(ctx, in); err != nil {
+		diags.AddError("Failed to write the log parser settings", err.Error())
+		return false
+	}
+	return true
 }
 
 // Delete removes every setting and the lock.

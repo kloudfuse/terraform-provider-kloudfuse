@@ -205,7 +205,7 @@ Required:
 
 Optional:
 
-- `value` (String) The facet or label name (bare, without `@` or `#`), or the literal value.
+- `value` (String) The facet or label name (bare, without `@` or `#`), or the literal value. Not set for AGENT_SOURCE.
 
 
 <a id="nestedatt--pipelines--rules--set_log_level--words"></a>
@@ -235,7 +235,7 @@ Required:
 
 Optional:
 
-- `value` (String) The facet or label name (bare, without `@` or `#`), or the literal value.
+- `value` (String) The facet or label name (bare, without `@` or `#`), or the literal value. Not set for AGENT_SOURCE.
 
 
 
@@ -259,7 +259,7 @@ Required:
 
 Optional:
 
-- `value` (String) The facet or label name (bare, without `@` or `#`), or the literal value.
+- `value` (String) The facet or label name (bare, without `@` or `#`), or the literal value. Not set for AGENT_SOURCE.
 
 
 

@@ -103,7 +103,7 @@ var (
 			desc: "Where to read the value from, in order; the first step that resolves wins. Resolved at the rule's position.",
 			objFields: []argField{
 				{tf: "kind", api: "kind", required: true, oneOf: kinds, desc: "What the step reads: " + strings.Join(kinds, ", ") + "."},
-				{tf: "value", api: "value", desc: "The facet or label name (bare, without `@` or `#`), or the literal value."},
+				{tf: "value", api: "value", serverDefault: true, desc: "The facet or label name (bare, without `@` or `#`), or the literal value. Not set for AGENT_SOURCE."},
 			}}
 	}
 )
@@ -780,8 +780,18 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 	fail := func(what string, err error) {
 		diags.AddError("Failed to "+what, pipelineWriteError(err, names, wantByName))
 	}
-	// 0. Plan the writes before making any: a kept pipeline must be editable, and whether the list
-	// changes at all decides which pipelines step 1 disables.
+	// 0. Plan the writes before making any: every rule has a type (validation skips one unknown at plan
+	// time), a kept pipeline must be editable, and whether the list changes at all decides which
+	// pipelines step 1 disables.
+	for _, w := range want {
+		for j, rule := range w.in.Rules {
+			if rule.Arguments == nil {
+				diags.AddError("A rule sets exactly one rule type",
+					fmt.Sprintf("Pipeline %q, rules[%d] sets no rule type. Set one of: %s.", w.in.Name, j, ruleTypeNames()))
+				return
+			}
+		}
+	}
 	prior := priorByName(priors)
 	priorOf := func(name string) types.Object {
 		if pr, ok := prior[strings.ToLower(name)]; ok {
@@ -972,7 +982,14 @@ func (r *LogPipelinesResource) Create(ctx context.Context, req resource.CreateRe
 // to create over pipelines it made itself.
 func (r *LogPipelinesResource) keepPartialCreate(ctx context.Context, plan LogPipelinesResourceModel, resp *resource.CreateResponse) {
 	have, err := r.client.ListParserPipelines(ctx)
-	if err != nil || len(have) == 0 {
+	if err != nil {
+		resp.Diagnostics.AddError("Pipelines may have been created",
+			fmt.Sprintf("The create failed partway and the pipelines it wrote couldn't be read back (%s), so they "+
+				"aren't in state. Once Kloudfuse answers, import them (terraform import <address> %s) or delete them "+
+				"in the Log Pipelines screen, then apply again.", err, logPipelinesID))
+		return
+	}
+	if len(have) == 0 {
 		return
 	}
 	var diags diag.Diagnostics

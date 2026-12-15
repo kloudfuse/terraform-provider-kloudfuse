@@ -126,15 +126,20 @@ func (resp *graphQLResponse) result(err error, field string, out any) error {
 		return err
 	}
 	if len(resp.Errors) > 0 {
-		e := resp.Errors[0]
-		return &ConfigGraphQLError{Message: e.Message, Code: e.Extensions.Code, ErrorType: e.Extensions.ErrorType,
-			PipelineID: e.Extensions.PipelineID, RuleIndex: e.Extensions.RuleIndex}
+		return resp.firstError()
 	}
 	raw, ok := resp.Data[field]
 	if !ok || out == nil {
 		return nil
 	}
 	return json.Unmarshal(raw, out)
+}
+
+// firstError is the response's first GraphQL error.
+func (resp *graphQLResponse) firstError() *ConfigGraphQLError {
+	e := resp.Errors[0]
+	return &ConfigGraphQLError{Message: e.Message, Code: e.Extensions.Code, ErrorType: e.Extensions.ErrorType,
+		PipelineID: e.Extensions.PipelineID, RuleIndex: e.Extensions.RuleIndex}
 }
 
 // configGraphQLErrorFromBody returns the first GraphQL error in a non-2xx
@@ -144,18 +149,10 @@ func configGraphQLErrorFromBody(err error) *ConfigGraphQLError {
 	if !errors.As(err, &apiErr) {
 		return nil
 	}
-	var env struct {
-		Errors []struct {
-			Message    string `json:"message"`
-			Extensions struct {
-				Code      string `json:"code"`
-				ErrorType string `json:"errorType"`
-			} `json:"extensions"`
-		} `json:"errors"`
-	}
+	var env graphQLResponse
 	// A body that isn't a GraphQL envelope isn't one: the caller keeps the HTTP error.
 	if err := json.Unmarshal([]byte(apiErr.RawBody), &env); err == nil && len(env.Errors) > 0 {
-		return &ConfigGraphQLError{Message: env.Errors[0].Message, Code: env.Errors[0].Extensions.Code, ErrorType: env.Errors[0].Extensions.ErrorType}
+		return env.firstError()
 	}
 	return nil
 }

@@ -71,6 +71,18 @@ func (p *fakePipeline) output() map[string]any {
 		args := map[string]any{"__typename": out.typename}
 		maps.Copy(args, out.defaults)
 		maps.Copy(args, r.Args)
+		// A chain step's value is non-null in the API's output: "" when unset (AGENT_SOURCE).
+		if chain, ok := args["chain"].([]any); ok {
+			out := make([]any, len(chain))
+			for i, st := range chain {
+				m := maps.Clone(st.(map[string]any))
+				if m["value"] == nil {
+					m["value"] = ""
+				}
+				out[i] = m
+			}
+			args["chain"] = out
+		}
 		typ := any(out.typ)
 		if !p.Editable {
 			typ = nil
