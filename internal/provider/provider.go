@@ -189,6 +189,7 @@ func (p *KloudfuseProvider) Resources(ctx context.Context) []func() resource.Res
 		NewMetricShapingRuleResource,
 		NewRateControlPolicyResource,
 		NewRemapConfigResource,
+		NewLogPipelinesResource, NewLogParserSettingsResource,
 		NewIngestKeyResource,
 		NewScheduledSearchResource, NewScheduledViewResource,
 		NewFavoriteFacetResource,

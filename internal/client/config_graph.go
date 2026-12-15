@@ -8,8 +8,8 @@ import (
 )
 
 // config-mgmt-service's GraphQL API (/config/graph/api): derived metrics,
-// metric shaping rules, rate control, the remap config and ingest (auth)
-// keys. Requests send their inputs as GraphQL variables.
+// metric shaping rules, rate control, the remap config, ingest (auth) keys,
+// and the log pipelines and admin parser settings (log_pipelines.go). Requests send their inputs as GraphQL variables.
 
 // Marker types (user-mgmt-service managed_objects 000018) of the objects
 // config-mgmt-service locks.
@@ -43,6 +43,12 @@ type ConfigGraphQLError struct {
 	// ErrorType is extensions.errorType, which services rendering errors
 	// with kfuse-golib's kferr set (NOT_FOUND, CONFLICT, BAD_REQUEST, ...).
 	ErrorType string
+	// PipelineID and RuleIndex are extensions.pipelineId and
+	// extensions.ruleIndex of a log pipeline error (PIPELINE_COMPILE_FAILED
+	// and others): the pipeline and its rule the error is about (-1 for the
+	// whole pipeline). RuleIndex is nil when the server sent none.
+	PipelineID string
+	RuleIndex  *int
 }
 
 func (e *ConfigGraphQLError) Error() string { return e.Message }
@@ -99,8 +105,10 @@ type graphQLResponse struct {
 	Errors []struct {
 		Message    string `json:"message"`
 		Extensions struct {
-			Code      string `json:"code"`
-			ErrorType string `json:"errorType"`
+			Code       string `json:"code"`
+			ErrorType  string `json:"errorType"`
+			PipelineID string `json:"pipelineId"`
+			RuleIndex  *int   `json:"ruleIndex"`
 		} `json:"extensions"`
 	} `json:"errors"`
 }
@@ -118,7 +126,9 @@ func (resp *graphQLResponse) result(err error, field string, out any) error {
 		return err
 	}
 	if len(resp.Errors) > 0 {
-		return &ConfigGraphQLError{Message: resp.Errors[0].Message, Code: resp.Errors[0].Extensions.Code, ErrorType: resp.Errors[0].Extensions.ErrorType}
+		e := resp.Errors[0]
+		return &ConfigGraphQLError{Message: e.Message, Code: e.Extensions.Code, ErrorType: e.Extensions.ErrorType,
+			PipelineID: e.Extensions.PipelineID, RuleIndex: e.Extensions.RuleIndex}
 	}
 	raw, ok := resp.Data[field]
 	if !ok || out == nil {

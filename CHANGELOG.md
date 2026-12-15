@@ -1,3 +1,10 @@
+## Unreleased
+
+FEATURES:
+
+* **New resource:** `kloudfuse_log_pipelines`: every log parser pipeline, in run order, with typed rule arguments (GROK, DISSECT, LOGFMT, AUTO_EXTRACT, TRANSFORM, ADD_TAG, DROP_LOG_LINE, SET_SOURCE, SET_LOG_LEVEL, SET_TIMESTAMP) checked at plan time. Writes go in an order the live set accepts: disable from the bottom up, delete, create and update, move, then enable from the top down. Needs user-mgmt-service's `log_pipelines` marker type and config-mgmt-service's lock on pipeline writes.
+* **New resource:** `kloudfuse_log_parser_settings`: the admin parser settings, TRUNCATE and LIMIT_FACETS.
+
 ## 0.1.0 (December 10, 2026)
 
 First release. Requires a Kloudfuse release that includes the "Managed by Terraform" support in user-mgmt-service and the owning services; every run checks this and stops on an install without it.
