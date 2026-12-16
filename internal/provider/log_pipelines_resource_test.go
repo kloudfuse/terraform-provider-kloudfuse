@@ -41,7 +41,7 @@ const (
       name       = "web-errors"
       conditions = [{ matcher = "__kf_tags", op = "in", value = "web" }]
       rules = [
-        { set_log_level = { chain = [{ kind = "FACET", value = "level" }], default_level = "ERROR" } },
+        { set_log_level = { chain = [{ kind = "FACET", value = "level" }, { kind = "LITERAL", value = "ERROR" }] } },
       ]
     }`
 	pipeHealth = `
@@ -340,7 +340,9 @@ func TestLogPipelines_Validation(t *testing.T) {
 		{"rename two", `{ name = "a", rules = [{ transform = { op = "RENAME", match = ["@a", "@b"], to = "@c" } }] }`, `moves one name or pattern`},
 		{"set without target", `{ name = "a", rules = [{ transform = { op = "SET", value = "x" } }] }`, `SET needs a target`},
 		{"duplicate names", `{ name = "a", rules = [] }, { name = "A", rules = [] }`, `compared without case`},
-		{"bad enum", `{ name = "a", rules = [{ set_log_level = { default_level = "LOUD" } }] }`, `must\s+be\s+one\s+of`},
+		{"bad enum", `{ name = "a", rules = [{ set_log_level = { chain = [{ kind = "LOUD", value = "x" }] } }] }`, `must\s+be\s+one\s+of`},
+		// The core-field steps take only a chain: their tuning is kloudfuse_log_parser_settings'.
+		{"step without chain", `{ name = "a", rules = [{ set_timestamp = {} }] }`, `chain`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{
@@ -410,9 +412,36 @@ func TestLogParserSettings_Lifecycle(t *testing.T) {
 	})
 }
 
+// TestLogParserSettings_EveryKind round-trips every kind, explicit zeros and
+// empty lists included: the plan after the apply must be empty.
+func TestLogParserSettings_EveryKind(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := settingsConfig(ums.URL(), `
+    { truncate = { max_bytes = 0 } },
+    { auto_extract = { enabled = true, kv = false, separators = ["="], value_terminators = [] } },
+    { log_level = { level_sources = [{ kind = "AGENT" }, { kind = "FACET", name = "severity" }], words = [{ token = "oops", level = "ERROR" }], default_level = "WARN", lookahead_bytes = 80 } },
+    { conditions = [{ matcher = "#source", op = "==", value = "nginx" }], log_level = { words = [] } },
+    { timestamp = { formats = ["yyyy-MM-dd HH:mm:ss"], timestamp_sources = ["MESSAGE", "INGEST"], max_past_ms = 0, max_cached_formats = 4 } },
+    { conditions = [{ matcher = "#source", op = "==", value = "app" }], timestamp = { formats = [] } },
+    { source = { default_source = "fallback" } },
+    { limit_facets = { max = 40 } }`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(settingsAddr, "settings.#", "8"),
+				resource.TestCheckResourceAttr(settingsAddr, "settings.2.log_level.level_sources.1.name", "severity"),
+				resource.TestCheckResourceAttr(settingsAddr, "settings.6.source.default_source", "fallback"),
+			)},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
 func TestLogParserSettings_Validation(t *testing.T) {
 	ums := newFakeUMS(t)
-	for _, s := range []string{`{ conditions = [] }`, `{ truncate = { max_bytes = 1 }, limit_facets = { max = 1 } }`} {
+	for _, s := range []string{`{ conditions = [] }`, `{ truncate = { max_bytes = 1 }, limit_facets = { max = 1 } }`,
+		`{ log_level = {}, source = { default_source = "x" } }`} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 			Steps:                    []resource.TestStep{{Config: settingsConfig(ums.URL(), s), PlanOnly: true, ExpectError: regexp.MustCompile(`exactly one of truncate`)}},
@@ -437,9 +466,9 @@ func TestLogPipelines_EveryRuleType(t *testing.T) {
         { transform = { op = "RENAME", match = ["@/svc_(.*)/"], to = "@service_$1", keep_source = false } },
         { transform = { op = "REMOVE", except = ["@status"] } },
         { add_tag = { tag = "t" }, enabled = false, description = "off" },
-        { set_source = { chain = [{ kind = "LABEL", value = "app" }, { kind = "AGENT_SOURCE" }, { kind = "LITERAL", value = "" }], default_source = "fallback" } },
-        { set_log_level = { level_sources = ["MESSAGE"], words = [{ token = "oops", level = "ERROR" }], lookahead_bytes = 80 } },
-        { set_timestamp = { chain = [], formats = ["yyyy-MM-dd HH:mm:ss"], timestamp_sources = ["MESSAGE", "INGEST"], max_past_ms = 0 } },
+        { set_source = { chain = [{ kind = "LABEL", value = "app" }, { kind = "AGENT_SOURCE" }, { kind = "LITERAL", value = "" }] } },
+        { set_log_level = { chain = [{ kind = "FACET", value = "level" }] } },
+        { set_timestamp = { chain = [] } },
         { drop_log_line = {} },
       ]
     }`)

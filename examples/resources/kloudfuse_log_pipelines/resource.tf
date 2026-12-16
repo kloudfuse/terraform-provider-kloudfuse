@@ -23,7 +23,7 @@ resource "kloudfuse_log_pipelines" "this" {
       name       = "web-errors"
       conditions = [{ matcher = "__kf_tags", op = "in", value = "web" }]
       rules = [
-        { set_log_level = { chain = [{ kind = "FACET", value = "level" }], default_level = "ERROR" } },
+        { set_log_level = { chain = [{ kind = "FACET", value = "level" }, { kind = "LITERAL", value = "ERROR" }] } },
       ]
     },
     {

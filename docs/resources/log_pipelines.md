@@ -44,7 +44,7 @@ resource "kloudfuse_log_pipelines" "this" {
       name       = "web-errors"
       conditions = [{ matcher = "__kf_tags", op = "in", value = "web" }]
       rules = [
-        { set_log_level = { chain = [{ kind = "FACET", value = "level" }], default_level = "ERROR" } },
+        { set_log_level = { chain = [{ kind = "FACET", value = "level" }, { kind = "LITERAL", value = "ERROR" }] } },
       ]
     },
     {
@@ -95,9 +95,9 @@ Optional:
 - `enabled` (Boolean) Whether the rule runs. Defaults to `true`. A disabled rule keeps its place.
 - `grok` (Attributes) `GROK`: Match grok patterns against the log line, or a facet, and add their captures as facets. (see [below for nested schema](#nestedatt--pipelines--rules--grok))
 - `logfmt` (Attributes) `LOGFMT`: Read logfmt key=value pairs from the log line, or a facet, as facets. (see [below for nested schema](#nestedatt--pipelines--rules--logfmt))
-- `set_log_level` (Attributes) `SET_LOG_LEVEL`: Set the level from `chain` at the rule's position; the other arguments configure detection, used after all pipelines when no rule set the level. (see [below for nested schema](#nestedatt--pipelines--rules--set_log_level))
-- `set_source` (Attributes) `SET_SOURCE`: Set the source, which is the final `source` label. (see [below for nested schema](#nestedatt--pipelines--rules--set_source))
-- `set_timestamp` (Attributes) `SET_TIMESTAMP`: Set the timestamp from `chain` at the rule's position; the other arguments configure detection, used after all pipelines when no rule set the timestamp. (see [below for nested schema](#nestedatt--pipelines--rules--set_timestamp))
+- `set_log_level` (Attributes) `SET_LOG_LEVEL`: Write the level at the rule's position: the first step of `chain` that is a level. A later write overrides it. Detecting the level of a log no step gives one is the `log_level` setting of `kloudfuse_log_parser_settings`. (see [below for nested schema](#nestedatt--pipelines--rules--set_log_level))
+- `set_source` (Attributes) `SET_SOURCE`: Write the source, which is the final `source` label, at the rule's position. A later SET_SOURCE overrides it. A log no step gives a source takes the `source` setting of `kloudfuse_log_parser_settings`. (see [below for nested schema](#nestedatt--pipelines--rules--set_source))
+- `set_timestamp` (Attributes) `SET_TIMESTAMP`: Read `chain`'s values at the rule's position, for the `timestamp` setting of `kloudfuse_log_parser_settings` to parse after every pipeline: of these and DISSECT's `%{timestamp}` captures, the latest that parses within its window wins. The formats, the window and the detection of a log they don't decide are that setting's. (see [below for nested schema](#nestedatt--pipelines--rules--set_timestamp))
 - `transform` (Attributes) `TRANSFORM`: Edit labels and facets: one op, SET, RENAME or REMOVE. Names carry their domain: `#label`, `@facet`; a pattern is `#/re/` or `@/re/`, matched against whole names. (see [below for nested schema](#nestedatt--pipelines--rules--transform))
 
 <a id="nestedatt--pipelines--rules--add_tag"></a>
@@ -188,13 +188,9 @@ Optional:
 <a id="nestedatt--pipelines--rules--set_log_level"></a>
 ### Nested Schema for `pipelines.rules.set_log_level`
 
-Optional:
+Required:
 
 - `chain` (Attributes List) Where to read the value from, in order; the first step that resolves wins. Resolved at the rule's position. (see [below for nested schema](#nestedatt--pipelines--rules--set_log_level--chain))
-- `default_level` (String) Used when nothing sets or detects the level (INFO when unset).
-- `level_sources` (List of String) Where detection looks, in order.
-- `lookahead_bytes` (Number) How far into the line detection looks.
-- `words` (Attributes List) Words in the log line that mean a level. (see [below for nested schema](#nestedatt--pipelines--rules--set_log_level--words))
 
 <a id="nestedatt--pipelines--rules--set_log_level--chain"></a>
 ### Nested Schema for `pipelines.rules.set_log_level.chain`
@@ -208,23 +204,13 @@ Optional:
 - `value` (String) The facet or label name (bare, without `@` or `#`), or the literal value. Not set for AGENT_SOURCE.
 
 
-<a id="nestedatt--pipelines--rules--set_log_level--words"></a>
-### Nested Schema for `pipelines.rules.set_log_level.words`
-
-Required:
-
-- `level` (String) The level it means.
-- `token` (String) The word.
-
-
 
 <a id="nestedatt--pipelines--rules--set_source"></a>
 ### Nested Schema for `pipelines.rules.set_source`
 
-Optional:
+Required:
 
 - `chain` (Attributes List) Where to read the value from, in order; the first step that resolves wins. Resolved at the rule's position. (see [below for nested schema](#nestedatt--pipelines--rules--set_source--chain))
-- `default_source` (String) Used after all pipelines when the source is empty or `unknown`.
 
 <a id="nestedatt--pipelines--rules--set_source--chain"></a>
 ### Nested Schema for `pipelines.rules.set_source.chain`
@@ -242,13 +228,9 @@ Optional:
 <a id="nestedatt--pipelines--rules--set_timestamp"></a>
 ### Nested Schema for `pipelines.rules.set_timestamp`
 
-Optional:
+Required:
 
 - `chain` (Attributes List) Where to read the value from, in order; the first step that resolves wins. Resolved at the rule's position. (see [below for nested schema](#nestedatt--pipelines--rules--set_timestamp--chain))
-- `formats` (List of String) Joda-Time formats, or `epoch`, `epochMillis`, `ISO8601`.
-- `max_future_ms` (Number) How far ahead a timestamp may be (default one hour; 0 disables the bound).
-- `max_past_ms` (Number) How old a timestamp may be (default one hour; 0 disables the bound).
-- `timestamp_sources` (List of String) Where detection looks, in order. INGEST always resolves, so put it last.
 
 <a id="nestedatt--pipelines--rules--set_timestamp--chain"></a>
 ### Nested Schema for `pipelines.rules.set_timestamp.chain`

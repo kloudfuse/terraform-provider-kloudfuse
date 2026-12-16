@@ -3,7 +3,7 @@
 FEATURES:
 
 * **New resource:** `kloudfuse_log_pipelines`: every log parser pipeline, in run order, with typed rule arguments (GROK, DISSECT, LOGFMT, AUTO_EXTRACT, TRANSFORM, ADD_TAG, DROP_LOG_LINE, SET_SOURCE, SET_LOG_LEVEL, SET_TIMESTAMP) checked at plan time. Writes go in an order the live set accepts: disable from the bottom up, delete, create and update, move, then enable from the top down. Needs user-mgmt-service's `log_pipelines` marker type and config-mgmt-service's lock on pipeline writes.
-* **New resource:** `kloudfuse_log_parser_settings`: the admin parser settings, TRUNCATE and LIMIT_FACETS.
+* **New resource:** `kloudfuse_log_parser_settings`: the admin parser settings, as ordered rows of TRUNCATE, LIMIT_FACETS, AUTO_EXTRACT, LOG_LEVEL, TIMESTAMP and SOURCE. SET_SOURCE, SET_LOG_LEVEL and SET_TIMESTAMP rules take only a `chain`: detection and its tuning are these settings' (logs-parser-go ADR-0014). Needs a config-mgmt-service with the core-field settings (config-mgmt-service#183).
 
 BUG FIXES:
 

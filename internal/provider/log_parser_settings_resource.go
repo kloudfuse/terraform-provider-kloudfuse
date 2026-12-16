@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -33,8 +34,10 @@ const logParserSettingsID = client.LogParserSettingsMarkerName
 
 func NewLogParserSettingsResource() resource.Resource { return &LogParserSettingsResource{} }
 
-// LogParserSettingsResource manages the admin parser settings: TRUNCATE and
-// LIMIT_FACETS, each with its own conditions, outside the pipeline list.
+// LogParserSettingsResource manages the admin parser settings, outside the
+// pipeline list: rows of TRUNCATE, LIMIT_FACETS, AUTO_EXTRACT and the
+// core-field settings (LOG_LEVEL, TIMESTAMP, SOURCE), each with its own
+// conditions.
 type LogParserSettingsResource struct {
 	client *client.Client
 }
@@ -46,14 +49,87 @@ type LogParserSettingsResourceModel struct {
 	Managed  types.Bool   `tfsdk:"managed"`
 }
 
+// settingKind is a kind of setting row whose arguments are a table of fields,
+// as a rule type's are: its attribute, its one-of input key and its __typename.
+// truncate and limit_facets are written out below instead, for their
+// validators and default.
+type settingKind struct {
+	tf, input, typename, desc string
+	fields                    []argField
+}
+
+var settingKinds = []settingKind{
+	{tf: "auto_extract", input: "autoExtract", typename: "AutoExtractArguments", fields: ruleFields("auto_extract"),
+		desc: "Configure the automatic extraction of the log line (JSON, logfmt, key=value), before every pipeline."},
+	{tf: "log_level", input: "logLevel", typename: "LogLevelSettingArguments",
+		desc: "Detect the level of a log no pipeline step gave one, after every pipeline. A field left unset comes from the Default row, then the built-in default.",
+		fields: []argField{
+			{tf: "level_sources", api: "levelSources", kind: argObjects, desc: "Where to look, in order (AGENT, LABEL, FACET, MESSAGE when unset).",
+				objFields: []argField{
+					{tf: "kind", api: "kind", required: true, oneOf: []string{"AGENT", "LABEL", "FACET", "MESSAGE"},
+						desc: "AGENT (the level the agent reported), LABEL, FACET or MESSAGE."},
+					{tf: "name", api: "name", serverDefault: true,
+						desc: "LABEL or FACET: the one field to read (bare name). Unset reads any level-keyed one."},
+				}},
+			{tf: "words", api: "words", kind: argObjects, serverDefault: true, desc: "Extra words in the log line that mean a level.",
+				objFields: []argField{
+					{tf: "token", api: "token", required: true, desc: "The word."},
+					{tf: "level", api: "level", required: true, oneOf: levels, desc: "The level it means."},
+				}},
+			{tf: "default_level", api: "defaultLevel", oneOf: levels, desc: "The level when nothing in `level_sources` yields one (INFO when unset)."},
+			{tf: "lookahead_bytes", api: "lookaheadBytes", kind: argInt, desc: "How far into the log line to look for a level word (50 when unset)."},
+		}},
+	{tf: "timestamp", input: "timestamp", typename: "TimestampSettingArguments",
+		desc: "Parse the values SET_TIMESTAMP steps read, and detect the timestamp of a log they don't decide, after every pipeline. " +
+			"A field left unset comes from the Default row, then the built-in default.",
+		fields: []argField{
+			{tf: "timestamp_sources", api: "timestampSources", kind: argStrings, oneOf: []string{"AGENT", "LABEL", "FACET", "MESSAGE", "INGEST"},
+				desc: "Where to detect, in order, for a log no write decided (AGENT, LABEL, FACET, MESSAGE, INGEST when unset). INGEST always resolves, so put it last."},
+			{tf: "formats", api: "formats", kind: argStrings, serverDefault: true, desc: "Joda-Time formats, or `epoch`, `epochMillis`, `ISO8601`. They beat the built-in formats."},
+			{tf: "max_past_ms", api: "maxPastMs", kind: argInt, desc: "How old a timestamp may be (one hour when unset; 0 disables the bound)."},
+			{tf: "max_future_ms", api: "maxFutureMs", kind: argInt, desc: "How far ahead a timestamp may be (one hour when unset; 0 disables the bound)."},
+			{tf: "max_cached_formats", api: "maxCachedFormats", kind: argInt, desc: "Default row only. How many formats a source may learn before its full scan stops (2 when unset; 0 for no cache)."},
+			{tf: "max_detection_events", api: "maxDetectionEvents", kind: argInt, desc: "Default row only. How many logs of a source may reach the full scan (100000 when unset; 0 for no limit)."},
+			{tf: "max_unproductive_scans", api: "maxUnproductiveScans", kind: argInt, desc: "Default row only. How many scans that find nothing a source may run before its full scan stops (256 when unset; 0 for no limit)."},
+		}},
+	{tf: "source", input: "source", typename: "SourceSettingArguments",
+		desc:   "The source of a log whose source is still empty or `unknown` after every pipeline.",
+		fields: []argField{{tf: "default_source", api: "defaultSource", required: true, desc: "The source."}}},
+}
+
+// ruleFields is the rule type tf's fields.
+func ruleFields(tf string) []argField {
+	for _, t := range ruleTypes {
+		if t.tf == tf {
+			return t.fields
+		}
+	}
+	return nil
+}
+
+// settingKindNames is every kind's attribute, for messages.
+var settingKindNames = func() string {
+	names := []string{"truncate", "limit_facets"}
+	for _, k := range settingKinds {
+		names = append(names, k.tf)
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+}()
+
 var (
 	truncateAttrTypes    = map[string]attr.Type{"max_bytes": types.Int64Type}
 	limitFacetsAttrTypes = map[string]attr.Type{"max": types.Int64Type, "scope": types.StringType}
-	settingAttrTypes     = map[string]attr.Type{
-		"conditions":   types.ListType{ElemType: conditionType},
-		"truncate":     types.ObjectType{AttrTypes: truncateAttrTypes},
-		"limit_facets": types.ObjectType{AttrTypes: limitFacetsAttrTypes},
-	}
+	settingAttrTypes     = func() map[string]attr.Type {
+		out := map[string]attr.Type{
+			"conditions":   types.ListType{ElemType: conditionType},
+			"truncate":     types.ObjectType{AttrTypes: truncateAttrTypes},
+			"limit_facets": types.ObjectType{AttrTypes: limitFacetsAttrTypes},
+		}
+		for _, k := range settingKinds {
+			out[k.tf] = types.ObjectType{AttrTypes: fieldAttrTypes(k.fields)}
+		}
+		return out
+	}()
 	settingObjType = types.ObjectType{AttrTypes: settingAttrTypes}
 )
 
@@ -62,35 +138,46 @@ func (r *LogParserSettingsResource) Metadata(ctx context.Context, req resource.M
 }
 
 func (r *LogParserSettingsResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
+	setting := map[string]schema.Attribute{
+		"conditions": conditionsSchema("The conditions, ANDed, that select the logs the setting applies to. `[]` (the default) matches every log."),
+		"truncate": schema.SingleNestedAttribute{Optional: true, MarkdownDescription: "Cut the log line, before every pipeline.",
+			Attributes: map[string]schema.Attribute{
+				"max_bytes": schema.Int64Attribute{Optional: true, MarkdownDescription: "The most bytes a line keeps; 0 disables truncation.",
+					Validators: []validator.Int64{int64validator.AtLeast(0)}},
+			}},
+		"limit_facets": schema.SingleNestedAttribute{Optional: true, MarkdownDescription: "Keep at most `max` facets, after every pipeline.",
+			Attributes: map[string]schema.Attribute{
+				"max": schema.Int64Attribute{Required: true, MarkdownDescription: "The most facets.",
+					Validators: []validator.Int64{int64validator.AtLeast(0)}},
+				"scope": schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("EXTRACTION"),
+					MarkdownDescription: "`EXTRACTION` (the default) caps the facets a log keeps; `FINGERPRINT` caps those in its fingerprint.",
+					Validators:          []validator.String{stringvalidator.OneOf("EXTRACTION", "FINGERPRINT")}},
+			}},
+	}
+	for _, k := range settingKinds {
+		attrs := map[string]schema.Attribute{}
+		for _, f := range k.fields {
+			attrs[f.tf] = f.schemaAttr()
+		}
+		setting[k.tf] = schema.SingleNestedAttribute{Optional: true, MarkdownDescription: k.desc, Attributes: attrs}
+	}
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "The admin log parser settings: one per install. TRUNCATE applies before every log pipeline, " +
-			"LIMIT_FACETS after them; of the settings of a kind that match a log, the last one wins, and they win over a " +
-			"pipeline's. A TRUNCATE's conditions read the log as it arrived (its labels and the agent's facets); a " +
-			"LIMIT_FACETS's read it after every pipeline.\n\nCreating it is refused while settings already exist (import " +
-			"them: `terraform import kloudfuse_log_parser_settings.this default`), and destroying it removes every setting.",
+		MarkdownDescription: "The admin log parser settings: one per install, outside the pipeline list. Each kind of setting " +
+			"is an ordered list of rows: its Default row is its first when that has no conditions. Of a kind's rows that match " +
+			"a log, the last one wins as a whole, a field it leaves unset coming from the Default row, and settings win over a " +
+			"pipeline's. TRUNCATE and AUTO_EXTRACT apply before every pipeline, and their conditions read the log as it arrived " +
+			"(its labels and the agent's facets). LIMIT_FACETS, LOG_LEVEL, TIMESTAMP and SOURCE apply after every pipeline, to " +
+			"the log as the pipelines left it; the last three decide what no pipeline step wrote.\n\nCreating it is refused " +
+			"while settings already exist (import them: `terraform import kloudfuse_log_parser_settings.this default`), and " +
+			"destroying it removes every setting.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true, MarkdownDescription: "Always `" + logParserSettingsID + "`, and the import ID.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"managed": managedAttribute(),
 			"settings": schema.ListNestedAttribute{
 				Required:            true,
-				MarkdownDescription: "The settings, in priority order: the last matching one of each kind wins. Each sets exactly one of `truncate` and `limit_facets`.",
-				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-					"conditions": conditionsSchema("The conditions, ANDed, that select the logs the setting applies to. `[]` (the default) matches every log."),
-					"truncate": schema.SingleNestedAttribute{Optional: true, MarkdownDescription: "Cut the log line, before every pipeline.",
-						Attributes: map[string]schema.Attribute{
-							"max_bytes": schema.Int64Attribute{Optional: true, MarkdownDescription: "The most bytes a line keeps; 0 disables truncation.",
-								Validators: []validator.Int64{int64validator.AtLeast(0)}},
-						}},
-					"limit_facets": schema.SingleNestedAttribute{Optional: true, MarkdownDescription: "Keep at most `max` facets, after every pipeline.",
-						Attributes: map[string]schema.Attribute{
-							"max": schema.Int64Attribute{Required: true, MarkdownDescription: "The most facets.",
-								Validators: []validator.Int64{int64validator.AtLeast(0)}},
-							"scope": schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("EXTRACTION"),
-								MarkdownDescription: "`EXTRACTION` (the default) caps the facets a log keeps; `FINGERPRINT` caps those in its fingerprint.",
-								Validators:          []validator.String{stringvalidator.OneOf("EXTRACTION", "FINGERPRINT")}},
-						}},
-				}},
+				MarkdownDescription: "The settings, in order: of a kind's rows that match a log, the last one wins. Each sets exactly one of " + settingKindNames + ".",
+				NestedObject:        schema.NestedAttributeObject{Attributes: setting},
 			},
 		},
 	}
@@ -108,13 +195,18 @@ func (r *LogParserSettingsResource) ValidateConfig(ctx context.Context, req reso
 		if !ok || o.IsUnknown() {
 			continue
 		}
-		t, l := o.Attributes()["truncate"], o.Attributes()["limit_facets"]
-		if t.IsUnknown() || l.IsUnknown() {
-			continue
+		set, unknown := 0, false
+		for _, k := range settingKindAttrs() {
+			switch v := o.Attributes()[k]; {
+			case v.IsUnknown():
+				unknown = true
+			case !v.IsNull():
+				set++
+			}
 		}
-		if t.IsNull() == l.IsNull() {
-			resp.Diagnostics.AddAttributeError(path.Root("settings").AtListIndex(i), "Set truncate or limit_facets",
-				"Each setting sets exactly one of truncate and limit_facets.")
+		if !unknown && set != 1 {
+			resp.Diagnostics.AddAttributeError(path.Root("settings").AtListIndex(i), "Set one kind",
+				"Each setting sets exactly one of "+settingKindNames+".")
 		}
 	}
 }
@@ -139,37 +231,64 @@ func (r *LogParserSettingsResource) Configure(ctx context.Context, req resource.
 	r.client = c
 }
 
+// settingKindAttrs is every kind's attribute name.
+func settingKindAttrs() []string {
+	out := []string{"truncate", "limit_facets"}
+	for _, k := range settingKinds {
+		out = append(out, k.tf)
+	}
+	return out
+}
+
 func (m *LogParserSettingsResourceModel) input() []client.ParserSettingInput {
 	out := []client.ParserSettingInput{}
 	for _, e := range m.Settings.Elements() {
 		a := tfObject(e).Attributes()
 		in := client.ParserSettingInput{Conditions: conditionsToAPI(tfList(a["conditions"]))}
-		// None or both set: Arguments stays nil, and writeSettings refuses it.
-		switch t, l := tfObject(a["truncate"]), tfObject(a["limit_facets"]); {
-		case t.IsNull() == l.IsNull():
-		case !t.IsNull():
-			args := map[string]any{}
+		// None or several set: Arguments stays nil, and writeSettings refuses it.
+		args := map[string]any{}
+		if t := tfObject(a["truncate"]); !t.IsNull() {
+			trunc := map[string]any{}
 			if v := tfInt64(t.Attributes()["max_bytes"]); !v.IsNull() {
-				args["maxBytes"] = v.ValueInt64()
+				trunc["maxBytes"] = v.ValueInt64()
 			}
-			in.Arguments = map[string]any{"truncate": args}
-		default:
+			args["truncate"] = trunc
+		}
+		if l := tfObject(a["limit_facets"]); !l.IsNull() {
 			la := l.Attributes()
-			in.Arguments = map[string]any{"limitFacets": map[string]any{
-				"max": tfInt64(la["max"]).ValueInt64(), "scope": tfString(la["scope"]).ValueString()}}
+			args["limitFacets"] = map[string]any{"max": tfInt64(la["max"]).ValueInt64(), "scope": tfString(la["scope"]).ValueString()}
+		}
+		for _, k := range settingKinds {
+			if o := tfObject(a[k.tf]); !o.IsNull() {
+				args[k.input] = fieldsToAPI(k.fields, o.Attributes())
+			}
+		}
+		if len(args) == 1 {
+			in.Arguments = args
 		}
 		out = append(out, in)
 	}
 	return out
 }
 
-func settingsValue(have []client.ParserSetting) types.List {
+// settingsValue is the stored settings as the settings attribute. prior is the
+// state it replaces, which keeps an explicit zero of a field the API returns
+// as zero when unset. raw counts the stored rows the typed form can't show
+// (RawArguments): they read as setting no kind.
+func settingsValue(have []client.ParserSetting, prior types.List) (list types.List, raw int) {
+	var priors []attr.Value
+	if !prior.IsNull() && !prior.IsUnknown() {
+		priors = prior.Elements()
+	}
 	elems := make([]attr.Value, 0, len(have))
-	for _, s := range have {
+	for i, s := range have {
 		vals := map[string]attr.Value{
 			"conditions":   conditionsFromAPI(s.Conditions),
 			"truncate":     types.ObjectNull(truncateAttrTypes),
 			"limit_facets": types.ObjectNull(limitFacetsAttrTypes),
+		}
+		for _, k := range settingKinds {
+			vals[k.tf] = types.ObjectNull(fieldAttrTypes(k.fields))
 		}
 		num := func(k string) attr.Value {
 			if n, ok := s.Arguments[k].(float64); ok {
@@ -183,10 +302,27 @@ func settingsValue(have []client.ParserSetting) types.List {
 		case "LimitFacetsArguments":
 			scope, _ := s.Arguments["scope"].(string)
 			vals["limit_facets"] = types.ObjectValueMust(limitFacetsAttrTypes, map[string]attr.Value{"max": num("max"), "scope": types.StringValue(scope)})
+		default:
+			known := false
+			for _, k := range settingKinds {
+				if s.Arguments["__typename"] != k.typename {
+					continue
+				}
+				var pa map[string]attr.Value
+				if i < len(priors) {
+					if po, ok := tfObject(priors[i]).Attributes()[k.tf].(types.Object); ok && !po.IsNull() && !po.IsUnknown() {
+						pa = po.Attributes()
+					}
+				}
+				vals[k.tf], known = fieldsFromAPI(k.fields, s.Arguments, pa), true
+			}
+			if !known {
+				raw++
+			}
 		}
 		elems = append(elems, types.ObjectValueMust(settingAttrTypes, vals))
 	}
-	return types.ListValueMust(settingObjType, elems)
+	return types.ListValueMust(settingObjType, elems), raw
 }
 
 func (r *LogParserSettingsResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -229,7 +365,13 @@ func (r *LogParserSettingsResource) Read(ctx context.Context, req resource.ReadR
 		return
 	}
 	state.ID = types.StringValue(logParserSettingsID)
-	state.Settings = settingsValue(have)
+	var raw int
+	state.Settings, raw = settingsValue(have, state.Settings)
+	if raw > 0 {
+		resp.Diagnostics.AddWarning("Log parser settings Terraform can't show",
+			fmt.Sprintf("%d stored log parser setting(s) are in a form Terraform can't show, so they read as setting no kind. "+
+				"The next apply replaces them with this configuration's settings.", raw))
+	}
 	state.Managed = readLocked(ctx, r.client, client.ManagedTypeLogParserSettings, client.LogParserSettingsMarkerName, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -252,8 +394,8 @@ func (r *LogParserSettingsResource) Update(ctx context.Context, req resource.Upd
 func (r *LogParserSettingsResource) writeSettings(ctx context.Context, in []client.ParserSettingInput, diags *diag.Diagnostics) bool {
 	for i, s := range in {
 		if s.Arguments == nil {
-			diags.AddAttributeError(path.Root("settings").AtListIndex(i), "Set truncate or limit_facets",
-				"Each setting sets exactly one of truncate and limit_facets.")
+			diags.AddAttributeError(path.Root("settings").AtListIndex(i), "Set one kind",
+				"Each setting sets exactly one of "+settingKindNames+".")
 			return false
 		}
 	}

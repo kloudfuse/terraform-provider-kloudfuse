@@ -3,22 +3,23 @@
 page_title: "kloudfuse_log_parser_settings Resource - kloudfuse"
 subcategory: ""
 description: |-
-  The admin log parser settings: one per install. TRUNCATE applies before every log pipeline, LIMIT_FACETS after them; of the settings of a kind that match a log, the last one wins, and they win over a pipeline's. A TRUNCATE's conditions read the log as it arrived (its labels and the agent's facets); a LIMIT_FACETS's read it after every pipeline.
+  The admin log parser settings: one per install, outside the pipeline list. Each kind of setting is an ordered list of rows: its Default row is its first when that has no conditions. Of a kind's rows that match a log, the last one wins as a whole, a field it leaves unset coming from the Default row, and settings win over a pipeline's. TRUNCATE and AUTO_EXTRACT apply before every pipeline, and their conditions read the log as it arrived (its labels and the agent's facets). LIMIT_FACETS, LOG_LEVEL, TIMESTAMP and SOURCE apply after every pipeline, to the log as the pipelines left it; the last three decide what no pipeline step wrote.
   Creating it is refused while settings already exist (import them: terraform import kloudfuse_log_parser_settings.this default), and destroying it removes every setting.
 ---
 
 # kloudfuse_log_parser_settings (Resource)
 
-The admin log parser settings: one per install. TRUNCATE applies before every log pipeline, LIMIT_FACETS after them; of the settings of a kind that match a log, the last one wins, and they win over a pipeline's. A TRUNCATE's conditions read the log as it arrived (its labels and the agent's facets); a LIMIT_FACETS's read it after every pipeline.
+The admin log parser settings: one per install, outside the pipeline list. Each kind of setting is an ordered list of rows: its Default row is its first when that has no conditions. Of a kind's rows that match a log, the last one wins as a whole, a field it leaves unset coming from the Default row, and settings win over a pipeline's. TRUNCATE and AUTO_EXTRACT apply before every pipeline, and their conditions read the log as it arrived (its labels and the agent's facets). LIMIT_FACETS, LOG_LEVEL, TIMESTAMP and SOURCE apply after every pipeline, to the log as the pipelines left it; the last three decide what no pipeline step wrote.
 
 Creating it is refused while settings already exist (import them: `terraform import kloudfuse_log_parser_settings.this default`), and destroying it removes every setting.
 
 ## Example Usage
 
 ```terraform
-# Declare once per install. TRUNCATE applies before every log pipeline and
-# LIMIT_FACETS after them; of the settings of a kind that match a log, the
-# last one wins.
+# Declare once per install. Each kind is an ordered list of rows: its first
+# row with no conditions is its Default row, and of a kind's rows that match a
+# log, the last one wins. TRUNCATE and AUTO_EXTRACT apply before every log
+# pipeline; LIMIT_FACETS, LOG_LEVEL, TIMESTAMP and SOURCE after them.
 resource "kloudfuse_log_parser_settings" "this" {
   settings = [
     { truncate = { max_bytes = 65536 } },
@@ -26,6 +27,10 @@ resource "kloudfuse_log_parser_settings" "this" {
       conditions   = [{ matcher = "#source", op = "==", value = "nginx" }]
       limit_facets = { max = 40 }
     },
+    # Detect the level of a log no pipeline step set: these words count too.
+    { log_level = { words = [{ token = "oops", level = "ERROR" }] } },
+    { timestamp = { formats = ["yyyy-MM-dd HH:mm:ss.SSS"] } },
+    { source = { default_source = "unknown-app" } },
   ]
 }
 ```
@@ -35,7 +40,7 @@ resource "kloudfuse_log_parser_settings" "this" {
 
 ### Required
 
-- `settings` (Attributes List) The settings, in priority order: the last matching one of each kind wins. Each sets exactly one of `truncate` and `limit_facets`. (see [below for nested schema](#nestedatt--settings))
+- `settings` (Attributes List) The settings, in order: of a kind's rows that match a log, the last one wins. Each sets exactly one of truncate, limit_facets, auto_extract, log_level, timestamp and source. (see [below for nested schema](#nestedatt--settings))
 
 ### Read-Only
 
@@ -47,9 +52,32 @@ resource "kloudfuse_log_parser_settings" "this" {
 
 Optional:
 
+- `auto_extract` (Attributes) Configure the automatic extraction of the log line (JSON, logfmt, key=value), before every pipeline. (see [below for nested schema](#nestedatt--settings--auto_extract))
 - `conditions` (Attributes List) The conditions, ANDed, that select the logs the setting applies to. `[]` (the default) matches every log. (see [below for nested schema](#nestedatt--settings--conditions))
 - `limit_facets` (Attributes) Keep at most `max` facets, after every pipeline. (see [below for nested schema](#nestedatt--settings--limit_facets))
+- `log_level` (Attributes) Detect the level of a log no pipeline step gave one, after every pipeline. A field left unset comes from the Default row, then the built-in default. (see [below for nested schema](#nestedatt--settings--log_level))
+- `source` (Attributes) The source of a log whose source is still empty or `unknown` after every pipeline. (see [below for nested schema](#nestedatt--settings--source))
+- `timestamp` (Attributes) Parse the values SET_TIMESTAMP steps read, and detect the timestamp of a log they don't decide, after every pipeline. A field left unset comes from the Default row, then the built-in default. (see [below for nested schema](#nestedatt--settings--timestamp))
 - `truncate` (Attributes) Cut the log line, before every pipeline. (see [below for nested schema](#nestedatt--settings--truncate))
+
+<a id="nestedatt--settings--auto_extract"></a>
+### Nested Schema for `settings.auto_extract`
+
+Optional:
+
+- `enabled` (Boolean) Automatic extraction.
+- `expand_message` (Boolean) Read a message key's value as the log's text.
+- `json` (Boolean) JSON extraction.
+- `json_depth` (Number) How deep to read nested JSON.
+- `kv` (Boolean) key=value extraction.
+- `logfmt` (Boolean) logfmt extraction.
+- `max_facets` (Number) The most automatic facets per log.
+- `max_log_line_length` (Number) A longer line gets no automatic facets.
+- `message_keys` (List of String) The keys that hold the message.
+- `separators` (List of String) Single characters between a key and its value.
+- `type_detection` (Boolean) Detect IPs, UUIDs, durations, numbers and sizes.
+- `value_terminators` (List of String) Single characters that end a bare value; `[]` means whitespace only.
+
 
 <a id="nestedatt--settings--conditions"></a>
 ### Nested Schema for `settings.conditions`
@@ -71,6 +99,60 @@ Required:
 Optional:
 
 - `scope` (String) `EXTRACTION` (the default) caps the facets a log keeps; `FINGERPRINT` caps those in its fingerprint.
+
+
+<a id="nestedatt--settings--log_level"></a>
+### Nested Schema for `settings.log_level`
+
+Optional:
+
+- `default_level` (String) The level when nothing in `level_sources` yields one (INFO when unset).
+- `level_sources` (Attributes List) Where to look, in order (AGENT, LABEL, FACET, MESSAGE when unset). (see [below for nested schema](#nestedatt--settings--log_level--level_sources))
+- `lookahead_bytes` (Number) How far into the log line to look for a level word (50 when unset).
+- `words` (Attributes List) Extra words in the log line that mean a level. (see [below for nested schema](#nestedatt--settings--log_level--words))
+
+<a id="nestedatt--settings--log_level--level_sources"></a>
+### Nested Schema for `settings.log_level.level_sources`
+
+Required:
+
+- `kind` (String) AGENT (the level the agent reported), LABEL, FACET or MESSAGE.
+
+Optional:
+
+- `name` (String) LABEL or FACET: the one field to read (bare name). Unset reads any level-keyed one.
+
+
+<a id="nestedatt--settings--log_level--words"></a>
+### Nested Schema for `settings.log_level.words`
+
+Required:
+
+- `level` (String) The level it means.
+- `token` (String) The word.
+
+
+
+<a id="nestedatt--settings--source"></a>
+### Nested Schema for `settings.source`
+
+Required:
+
+- `default_source` (String) The source.
+
+
+<a id="nestedatt--settings--timestamp"></a>
+### Nested Schema for `settings.timestamp`
+
+Optional:
+
+- `formats` (List of String) Joda-Time formats, or `epoch`, `epochMillis`, `ISO8601`. They beat the built-in formats.
+- `max_cached_formats` (Number) Default row only. How many formats a source may learn before its full scan stops (2 when unset; 0 for no cache).
+- `max_detection_events` (Number) Default row only. How many logs of a source may reach the full scan (100000 when unset; 0 for no limit).
+- `max_future_ms` (Number) How far ahead a timestamp may be (one hour when unset; 0 disables the bound).
+- `max_past_ms` (Number) How old a timestamp may be (one hour when unset; 0 disables the bound).
+- `max_unproductive_scans` (Number) Default row only. How many scans that find nothing a source may run before its full scan stops (256 when unset; 0 for no limit).
+- `timestamp_sources` (List of String) Where to detect, in order, for a log no write decided (AGENT, LABEL, FACET, MESSAGE, INGEST when unset). INGEST always resolves, so put it last.
 
 
 <a id="nestedatt--settings--truncate"></a>

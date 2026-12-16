@@ -99,7 +99,7 @@ var (
 		{tf: "pattern", api: "pattern", required: true, desc: "The regular expression."},
 	}
 	chainField = func(kinds []string) argField {
-		return argField{tf: "chain", api: "chain", kind: argObjects, serverDefault: true,
+		return argField{tf: "chain", api: "chain", kind: argObjects, required: true, serverDefault: true,
 			desc: "Where to read the value from, in order; the first step that resolves wins. Resolved at the rule's position.",
 			objFields: []argField{
 				{tf: "kind", api: "kind", required: true, oneOf: kinds, desc: "What the step reads: " + strings.Join(kinds, ", ") + "."},
@@ -171,34 +171,18 @@ var ruleTypes = []ruleType{
 	{tf: "drop_log_line", input: "dropLogLine", api: "DROP_LOG_LINE",
 		desc: "Drop every log the pipeline's conditions match. Write `drop_log_line = {}`."},
 	{tf: "set_source", input: "setSource", api: "SET_SOURCE",
-		desc: "Set the source, which is the final `source` label.",
-		fields: []argField{
-			chainField([]string{"FACET", "LABEL", "LITERAL", "AGENT_SOURCE"}),
-			{tf: "default_source", api: "defaultSource", desc: "Used after all pipelines when the source is empty or `unknown`."},
-		}},
+		desc: "Write the source, which is the final `source` label, at the rule's position. A later SET_SOURCE overrides it. " +
+			"A log no step gives a source takes the `source` setting of `kloudfuse_log_parser_settings`.",
+		fields: []argField{chainField([]string{"FACET", "LABEL", "LITERAL", "AGENT_SOURCE"})}},
 	{tf: "set_log_level", input: "setLogLevel", api: "SET_LOG_LEVEL",
-		desc: "Set the level from `chain` at the rule's position; the other arguments configure detection, used after all pipelines when no rule set the level.",
-		fields: []argField{
-			chainField([]string{"FACET", "LABEL", "LITERAL"}),
-			{tf: "level_sources", api: "levelSources", kind: argStrings, oneOf: []string{"LABEL", "FACET", "MESSAGE"}, desc: "Where detection looks, in order."},
-			{tf: "words", api: "words", kind: argObjects, serverDefault: true, desc: "Words in the log line that mean a level.",
-				objFields: []argField{
-					{tf: "token", api: "token", required: true, desc: "The word."},
-					{tf: "level", api: "level", required: true, oneOf: levels, desc: "The level it means."},
-				}},
-			{tf: "default_level", api: "defaultLevel", oneOf: levels, desc: "Used when nothing sets or detects the level (INFO when unset)."},
-			{tf: "lookahead_bytes", api: "lookaheadBytes", kind: argInt, desc: "How far into the line detection looks."},
-		}},
+		desc: "Write the level at the rule's position: the first step of `chain` that is a level. A later write overrides it. " +
+			"Detecting the level of a log no step gives one is the `log_level` setting of `kloudfuse_log_parser_settings`.",
+		fields: []argField{chainField([]string{"FACET", "LABEL", "LITERAL"})}},
 	{tf: "set_timestamp", input: "setTimestamp", api: "SET_TIMESTAMP",
-		desc: "Set the timestamp from `chain` at the rule's position; the other arguments configure detection, used after all pipelines when no rule set the timestamp.",
-		fields: []argField{
-			chainField([]string{"FACET", "LABEL", "LITERAL"}),
-			{tf: "formats", api: "formats", kind: argStrings, serverDefault: true, desc: "Joda-Time formats, or `epoch`, `epochMillis`, `ISO8601`."},
-			{tf: "timestamp_sources", api: "timestampSources", kind: argStrings, oneOf: []string{"AGENT", "LABEL", "FACET", "MESSAGE", "INGEST"},
-				desc: "Where detection looks, in order. INGEST always resolves, so put it last."},
-			{tf: "max_past_ms", api: "maxPastMs", kind: argInt, desc: "How old a timestamp may be (default one hour; 0 disables the bound)."},
-			{tf: "max_future_ms", api: "maxFutureMs", kind: argInt, desc: "How far ahead a timestamp may be (default one hour; 0 disables the bound)."},
-		}},
+		desc: "Read `chain`'s values at the rule's position, for the `timestamp` setting of `kloudfuse_log_parser_settings` " +
+			"to parse after every pipeline: of these and DISSECT's `%{timestamp}` captures, the latest that parses within its " +
+			"window wins. The formats, the window and the detection of a log they don't decide are that setting's.",
+		fields: []argField{chainField([]string{"FACET", "LABEL", "LITERAL"})}},
 }
 
 // attrType is f's Terraform type.

@@ -60,9 +60,13 @@ var fakeRuleOutputs = map[string]struct {
 	"addTag":       {"ADD_TAG", "AddTagArguments", nil},
 	"dropLogLine":  {"DROP_LOG_LINE", "DropLogLineArguments", map[string]any{"drop": true}},
 	"setSource":    {"SET_SOURCE", "SetSourceArguments", map[string]any{"chain": []any{}}},
-	"setLogLevel":  {"SET_LOG_LEVEL", "SetLogLevelArguments", map[string]any{"chain": []any{}, "words": []any{}}},
-	"setTimestamp": {"SET_TIMESTAMP", "SetTimestampArguments", map[string]any{"chain": []any{}, "formats": []any{}}},
+	"setLogLevel":  {"SET_LOG_LEVEL", "SetLogLevelArguments", map[string]any{"chain": []any{}}},
+	"setTimestamp": {"SET_TIMESTAMP", "SetTimestampArguments", map[string]any{"chain": []any{}}},
 }
+
+// chainOnly are the core-field steps, which take only a chain: their tuning is the settings' (logs-parser-go
+// ADR-0014), and the API refuses anything else.
+var chainOnly = map[string]bool{"setSource": true, "setLogLevel": true, "setTimestamp": true}
 
 func (p *fakePipeline) output() map[string]any {
 	rules := []any{}
@@ -168,6 +172,9 @@ func decodePipelineInput(vars map[string]any) (*fakePipeline, *configErr) {
 		for k, v := range r.Arguments {
 			if _, ok := fakeRuleOutputs[k]; !ok {
 				return nil, &configErr{msg: fmt.Sprintf("rules[%d]: unknown rule type %q", i, k)}
+			}
+			if _, ok := v["chain"]; chainOnly[k] && (!ok || len(v) != 1) {
+				return nil, &configErr{msg: fmt.Sprintf("rules[%d]: %s takes only chain", i, k)}
 			}
 			p.Rules = append(p.Rules, fakePipelineRule{Enabled: r.Enabled, Description: r.Description, Input: k, Args: v})
 		}
@@ -335,16 +342,53 @@ func init() {
 			if len(st.Arguments) != 1 {
 				return nil, &configErr{msg: fmt.Sprintf("settings[%d]: set exactly one kind", i)}
 			}
+			for k := range st.Arguments {
+				if _, ok := fakeSettingOutputs[k]; !ok && k != "truncate" && k != "limitFacets" {
+					return nil, &configErr{msg: fmt.Sprintf("settings[%d]: unknown kind %q", i, k)}
+				}
+			}
 		}
 		s.settings = in
 		return s.settingOutputs(), nil
 	})
 }
 
+// fakeSettingOutputs are, per setting input key, the __typename and the zero values the API returns for
+// unset fields.
+var fakeSettingOutputs = map[string]struct {
+	typename string
+	defaults map[string]any
+}{
+	"autoExtract": {"AutoExtractArguments", nil},
+	"logLevel":    {"LogLevelSettingArguments", map[string]any{"words": []any{}}},
+	"timestamp":   {"TimestampSettingArguments", map[string]any{"formats": []any{}}},
+	"source":      {"SourceSettingArguments", nil},
+}
+
 func (s *fakePipelines) settingOutputs() []any {
 	out := []any{}
 	for _, st := range s.settings {
 		args := map[string]any{}
+		for k, o := range fakeSettingOutputs {
+			if in, ok := st.Arguments[k].(map[string]any); ok {
+				args["__typename"] = o.typename
+				maps.Copy(args, o.defaults)
+				maps.Copy(args, in)
+			}
+		}
+		// A level source's name is non-null in the API's output: "" when unset.
+		if srcs, ok := args["levelSources"].([]any); ok {
+			named := make([]any, len(srcs))
+			for i, src := range srcs {
+				m, _ := src.(map[string]any)
+				m = maps.Clone(m)
+				if m["name"] == nil {
+					m["name"] = ""
+				}
+				named[i] = m
+			}
+			args["levelSources"] = named
+		}
 		if t, ok := st.Arguments["truncate"].(map[string]any); ok {
 			args["__typename"], args["maxBytes"] = "TruncateArguments", t["maxBytes"]
 		}

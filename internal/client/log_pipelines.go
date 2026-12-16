@@ -60,16 +60,18 @@ type ParserPipelineInput struct {
 	Rules       []ParserPipelineRuleInput `json:"rules"`
 }
 
-// ParserSetting is an admin setting as parserSettings returns it. Arguments
-// holds the union's fields and __typename (TruncateArguments or
-// LimitFacetsArguments).
+// ParserSetting is an admin setting row as parserSettings returns it.
+// Arguments holds the union's fields and __typename: TruncateArguments,
+// LimitFacetsArguments, AutoExtractArguments, LogLevelSettingArguments,
+// TimestampSettingArguments, SourceSettingArguments, or RawArguments for a
+// stored row the typed form can't show.
 type ParserSetting struct {
 	Conditions []ParserCondition `json:"conditions"`
 	Arguments  map[string]any    `json:"arguments"`
 }
 
 // ParserSettingInput is a ParserSettingInput: Arguments has one key,
-// truncate or limitFacets.
+// truncate, limitFacets, autoExtract, logLevel, timestamp or source.
 type ParserSettingInput struct {
 	Conditions []ParserCondition `json:"conditions"`
 	Arguments  map[string]any    `json:"arguments"`
@@ -98,9 +100,9 @@ const ruleArgumentFields = `__typename
   ... on TransformArguments { op target value from regex case ifAbsent match to keepSource except }
   ... on AddTagArguments { tag }
   ... on DropLogLineArguments { drop }
-  ... on SetSourceArguments { chain { kind value } defaultSource }
-  ... on SetLogLevelArguments { chain { kind value } levelSources words { token level } defaultLevel lookaheadBytes }
-  ... on SetTimestampArguments { chain { kind value } formats timestampSources maxPastMs maxFutureMs }`
+  ... on SetSourceArguments { chain { kind value } }
+  ... on SetLogLevelArguments { chain { kind value } }
+  ... on SetTimestampArguments { chain { kind value } }`
 
 const parserPipelineFields = `id name description conditions { matcher op value } enabled editable version
   rules { type enabled description arguments { ` + ruleArgumentFields + ` } }`
@@ -186,9 +188,16 @@ func (c *Client) DeleteParserPipeline(ctx context.Context, id string, expectedVe
 }
 
 const parserSettingFields = `conditions { matcher op value }
-  arguments { __typename ... on TruncateArguments { maxBytes } ... on LimitFacetsArguments { max scope } }`
+  arguments { __typename
+    ... on TruncateArguments { maxBytes }
+    ... on LimitFacetsArguments { max scope }
+    ... on AutoExtractArguments { enabled json logfmt kv typeDetection jsonDepth maxFacets maxLogLineLength separators valueTerminators expandMessage messageKeys }
+    ... on LogLevelSettingArguments { levelSources { kind name } words { token level } defaultLevel lookaheadBytes }
+    ... on TimestampSettingArguments { timestampSources formats maxPastMs maxFutureMs maxCachedFormats maxDetectionEvents maxUnproductiveScans }
+    ... on SourceSettingArguments { defaultSource }
+    ... on RawArguments { reason storedAction } }`
 
-// GetParserSettings reads the admin settings, in priority order.
+// GetParserSettings reads the admin settings: every kind's rows, in stored order.
 func (c *Client) GetParserSettings(ctx context.Context) ([]ParserSetting, error) {
 	var out []ParserSetting
 	if err := c.ConfigGraphQL(ctx, `query { parserSettings { `+parserSettingFields+` } }`, nil, "parserSettings", &out); err != nil {
