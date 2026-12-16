@@ -1,4 +1,11 @@
-## 0.1.1 (Unreleased)
+## 0.2.0 (Unreleased)
+
+Tiered Storage needs a Kloudfuse release with its Terraform lock (user-mgmt-service migration 000024 and config-mgmt-service's lock on object store writes); on an older one the two resources report that the release can't lock them.
+
+FEATURES:
+
+* **New resource:** `kloudfuse_tiered_storage_policy`: a stream's Tiered Storage policy (target tier, age window, concurrent moves, pause, whether queries read the object store copy). One per stream. Ages compare by length (`168h` is `7d`). Create sends `expectNew` and update the last-read `updatedAt`, so a policy saved elsewhere is never overwritten unseen; a stream whose object store is off is checked at plan time. Destroy removes the lock and leaves the policy in place.
+* **New resource:** `kloudfuse_tiered_storage_cache`: the Pinot servers' object-store read cache size. One per install. The controller's bounds are checked at plan time, and lowering the size warns. Destroy removes the lock and leaves the size in place.
 
 BUG FIXES:
 
