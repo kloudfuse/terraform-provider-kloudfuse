@@ -1,0 +1,1 @@
+terraform import kloudfuse_tiered_storage_cache.this default
