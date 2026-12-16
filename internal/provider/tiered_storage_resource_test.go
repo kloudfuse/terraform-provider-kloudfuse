@@ -1,8 +1,14 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"regexp"
 	"strings"
 	"testing"
@@ -525,5 +531,48 @@ func TestTieredStorage_UnavailableNoOp(t *testing.T) {
 				t.Errorf("%s, %s: the plan changes the resource while its type is unavailable", tc.name, step.name)
 			}
 		}
+	}
+}
+
+// A cancelled apply (Ctrl-C) after the create locked the cache: the read
+// fails with the cancelled context, and the lock is still taken off.
+func TestTieredStorageCache_CancelledCreateUnlocks(t *testing.T) {
+	ums := newFakeUMS(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	target, err := url.Parse(ums.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwd := httputil.NewSingleHostReverseProxy(target)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if strings.Contains(string(body), "objectStoreCache") {
+			cancel() // the user interrupts while the create reads the cache
+		}
+		fwd.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	c, err := client.New(client.Config{URL: proxy.URL, Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &TieredStorageCacheResource{client: c}
+	var sr fwresource.SchemaResponse
+	r.Schema(ctx, fwresource.SchemaRequest{}, &sr)
+	typ, _ := sr.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	plan := objValue(typ, map[string]tftypes.Value{
+		"id": tftypes.NewValue(tftypes.String, tftypes.UnknownValue), "percent": tftypes.NewValue(tftypes.Number, 20),
+		"managed": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+	})
+	req := fwresource.CreateRequest{Plan: tfsdk.Plan{Schema: sr.Schema, Raw: plan}}
+	resp := fwresource.CreateResponse{State: tfsdk.State{Schema: sr.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, req, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("the cancelled create reported success")
+	}
+	if ums.isMarked(client.ManagedTypeObjectStoreCache, client.ObjectStoreCacheMarkerName) {
+		t.Error("the cancelled create left the cache locked")
 	}
 }

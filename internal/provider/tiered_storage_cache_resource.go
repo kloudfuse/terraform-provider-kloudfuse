@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -23,6 +24,10 @@ var (
 )
 
 const tieredStorageCacheID = client.ObjectStoreCacheMarkerName
+
+// tieredStorageCacheUnlockTimeout bounds the cleanup of a create that didn't
+// go through.
+const tieredStorageCacheUnlockTimeout = 30 * time.Second
 
 // NewTieredStorageCacheResource returns the kloudfuse_tiered_storage_cache resource.
 func NewTieredStorageCacheResource() resource.Resource { return &TieredStorageCacheResource{} }
@@ -170,9 +175,13 @@ func (r *TieredStorageCacheResource) Create(ctx context.Context, req resource.Cr
 				markerErrorDetail(client.ManagedTypeObjectStoreCache, err)))
 		return
 	}
-	// unlock removes the lock again when the create doesn't go through.
+	// unlock removes the lock again when the create doesn't go through. It
+	// runs on a context of its own: a cancelled apply (Ctrl-C) fails the read
+	// or write with the apply's context, and the cleanup must still be sent.
 	unlock := func() {
-		if err := r.client.DetachManagedObject(ctx, client.ManagedTypeObjectStoreCache, client.ObjectStoreCacheMarkerName); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tieredStorageCacheUnlockTimeout)
+		defer cancel()
+		if err := r.client.DetachManagedObject(cleanupCtx, client.ManagedTypeObjectStoreCache, client.ObjectStoreCacheMarkerName); err != nil {
 			resp.Diagnostics.AddWarning("Failed to remove the Tiered Storage cache size's Managed by Terraform marker",
 				fmt.Sprintf("The create didn't go through, but the lock it set couldn't be removed, so the Tiered Storage "+
 					"page can't change the cache size; an admin can detach it there: %s", err))
