@@ -199,6 +199,8 @@ func (p *KloudfuseProvider) Resources(ctx context.Context) []func() resource.Res
 		NewArchivesResource,
 		NewLlmModelPriceResource,
 		NewSavedQueryResource,
+		NewTieredStoragePolicyResource,
+		NewTieredStorageCacheResource,
 	}
 }
 

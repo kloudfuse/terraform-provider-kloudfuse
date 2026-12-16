@@ -1440,6 +1440,8 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_archives", "resource"},
 	{"kloudfuse_llm_model_price", "resource"},
 	{"kloudfuse_saved_query", "resource"},
+	{"kloudfuse_tiered_storage_policy", "resource"},
+	{"kloudfuse_tiered_storage_cache", "resource"},
 }
 
 // capabilitiesJSON builds a capabilities response.
@@ -1796,7 +1798,8 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypeFavoriteFacet: true, client.ManagedTypeLookupTable: true,
 	client.ManagedTypeRumApplication: true, client.ManagedTypeRumCustomFacet: true,
 	client.ManagedTypeArchiveConfig: true, client.ManagedTypeLlmModelPrice: true,
-	client.ManagedTypeSavedQuery:         true,
+	client.ManagedTypeSavedQuery:        true,
+	client.ManagedTypeObjectStorePolicy: true, client.ManagedTypeObjectStoreCache: true,
 	client.ManagedTypeQueryClassDefaults: true, client.ManagedTypeQueryPriority: true,
 }
 
