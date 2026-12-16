@@ -10,6 +10,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -140,4 +141,26 @@ func NewPeriodValue(s string) PeriodValue {
 // NewPeriodNull is a null period.
 func NewPeriodNull() PeriodValue {
 	return PeriodValue{StringValue: basetypes.NewStringNull()}
+}
+
+// samePeriodKeepsState plans the prior state's spelling when the configured
+// period is the same length, so a policy imported (or saved on the page) as
+// 7d under a configuration that says 168h plans no change.
+type samePeriodKeepsState struct{}
+
+func (samePeriodKeepsState) Description(context.Context) string {
+	return "Keeps the stored spelling of a period of the same length."
+}
+
+func (m samePeriodKeepsState) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (samePeriodKeepsState) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	if req.StateValue.ValueString() != req.PlanValue.ValueString() && samePeriod(req.StateValue.ValueString(), req.PlanValue.ValueString()) {
+		resp.PlanValue = req.StateValue
+	}
 }

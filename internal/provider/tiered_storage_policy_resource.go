@@ -109,18 +109,20 @@ func (r *TieredStoragePolicyResource) Schema(ctx context.Context, req resource.S
 				MarkdownDescription: "The window's lower bound: segments younger than this don't move. A period: days, " +
 					"hours, minutes and seconds, each optional, in that order (`7d`, `1d12h`, `90m`). Periods of the same " +
 					"length are equal (`168h` is `7d`). Defaults to `" + tieredStorageDefaultMinAge + "`.",
-				Optional:   true,
-				Computed:   true,
-				CustomType: PeriodType{},
-				Default:    stringdefault.StaticString(tieredStorageDefaultMinAge),
-				Validators: []validator.String{periodValidator{}},
+				Optional:      true,
+				Computed:      true,
+				CustomType:    PeriodType{},
+				Default:       stringdefault.StaticString(tieredStorageDefaultMinAge),
+				Validators:    []validator.String{periodValidator{}},
+				PlanModifiers: []planmodifier.String{samePeriodKeepsState{}},
 			},
 			"max_age": schema.StringAttribute{
 				MarkdownDescription: "The window's upper bound: segments older than this don't move. A period, longer " +
 					"than `min_age`. Unset: no upper bound.",
-				Optional:   true,
-				CustomType: PeriodType{},
-				Validators: []validator.String{periodValidator{}},
+				Optional:      true,
+				CustomType:    PeriodType{},
+				Validators:    []validator.String{periodValidator{}},
+				PlanModifiers: []planmodifier.String{samePeriodKeepsState{}},
 			},
 			"max_tasks": schema.Int64Attribute{
 				MarkdownDescription: "How many segment moves the Pinot controller runs at once for the stream. At least " +

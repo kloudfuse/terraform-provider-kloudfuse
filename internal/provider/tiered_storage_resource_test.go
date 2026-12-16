@@ -18,8 +18,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -575,4 +577,43 @@ func TestTieredStorageCache_CancelledCreateUnlocks(t *testing.T) {
 	if ums.isMarked(client.ManagedTypeObjectStoreCache, client.ObjectStoreCacheMarkerName) {
 		t.Error("the cancelled create left the cache locked")
 	}
+}
+
+// An imported policy whose stored ages are spelled differently from the
+// configuration (7d under 168h) plans only the re-lock, and the apply writes
+// nothing.
+func TestTieredStoragePolicy_ImportKeepsStoredSpelling(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() {
+		ums.tieredStorage().save(client.ObjectStorePolicy{Stream: "LOGS", TargetMode: strPtr("OBJECTSTORE"), MinAge: "7d",
+			MaxAge: strPtr("30d"), MaxTasks: 4, QueryUseObjectStore: true}, "admin@example.com")
+	})
+	cfg := tsPolicyConfig(ums.URL(), `
+  stream      = "LOGS"
+  target_mode = "OBJECTSTORE"
+  min_age     = "168h"
+  max_age     = "720h"`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, ResourceName: tsPolicyAddr, ImportState: true, ImportStateId: "LOGS", ImportStatePersist: true},
+			{
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(tsPolicyAddr, plancheck.ResourceActionUpdate),
+					plancheck.ExpectKnownValue(tsPolicyAddr, tfjsonpath.New("min_age"), knownvalue.StringExact("7d")),
+					plancheck.ExpectKnownValue(tsPolicyAddr, tfjsonpath.New("max_age"), knownvalue.StringExact("30d")),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(tsPolicyAddr, "managed", "true"),
+					checkTieredStorage(ums, func(s *fakeTieredStorage) error {
+						if s.policyWrites != 0 {
+							return fmt.Errorf("the re-lock wrote the policy")
+						}
+						return nil
+					}),
+				),
+			},
+		},
+	})
 }
