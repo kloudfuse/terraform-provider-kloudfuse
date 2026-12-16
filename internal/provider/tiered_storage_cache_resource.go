@@ -95,11 +95,13 @@ func (r *TieredStorageCacheResource) ModifyPlan(ctx context.Context, req resourc
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !req.State.Raw.IsNull() && req.Plan.Raw.Equal(req.State.Raw) {
+	// requirePlanAvailable may have emptied the plan (a re-lock while the type
+	// is unavailable): compare its result, not the request.
+	if !req.State.Raw.IsNull() && resp.Plan.Raw.Equal(req.State.Raw) {
 		return
 	}
 	var plan TieredStorageCacheResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() || plan.Percent.IsUnknown() {
 		return
 	}
@@ -159,9 +161,27 @@ func (r *TieredStorageCacheResource) Create(ctx context.Context, req resource.Cr
 		"Tiered Storage cache size", tieredStorageCacheID, &resp.Diagnostics) {
 		return
 	}
+	// The controller has no conditional write, so lock first: from then on
+	// the page can't set the size between the read below and the write.
+	if err := r.client.MarkManagedObject(ctx, client.ManagedTypeObjectStoreCache, client.ObjectStoreCacheMarkerName); err != nil {
+		resp.Diagnostics.AddError("Failed to lock the Tiered Storage cache size",
+			fmt.Sprintf("Creating the resource locks the cache size before reading it, so that the Tiered Storage page "+
+				"can't change it in between. The lock couldn't be set, and nothing was changed: %s",
+				markerErrorDetail(client.ManagedTypeObjectStoreCache, err)))
+		return
+	}
+	// unlock removes the lock again when the create doesn't go through.
+	unlock := func() {
+		if err := r.client.DetachManagedObject(ctx, client.ManagedTypeObjectStoreCache, client.ObjectStoreCacheMarkerName); err != nil {
+			resp.Diagnostics.AddWarning("Failed to remove the Tiered Storage cache size's Managed by Terraform marker",
+				fmt.Sprintf("The create didn't go through, but the lock it set couldn't be removed, so the Tiered Storage "+
+					"page can't change the cache size; an admin can detach it there: %s", err))
+		}
+	}
 	live, err := r.client.GetObjectStoreCache(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read the Tiered Storage cache size", err.Error())
+		unlock()
 		return
 	}
 	want := percentPointer(plan.Percent)
@@ -172,15 +192,17 @@ func (r *TieredStorageCacheResource) Create(ctx context.Context, req resource.Cr
 					"configuration), which differs from this configuration. Creating this resource would overwrite it. "+
 					"To manage it with Terraform, import it, then change it in the configuration: "+
 					"terraform import <address> %s", *live.Percent, tieredStorageCacheID))
+			unlock()
 			return
 		}
 		if _, err := r.client.SetObjectStoreCachePercent(ctx, want); err != nil {
 			resp.Diagnostics.AddError("Failed to set the Tiered Storage cache size", tieredStorageWriteError(err))
+			unlock()
 			return
 		}
 	}
 	plan.ID = types.StringValue(tieredStorageCacheID)
-	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeObjectStoreCache, client.ObjectStoreCacheMarkerName, &resp.Diagnostics)
+	plan.Managed = types.BoolValue(true)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

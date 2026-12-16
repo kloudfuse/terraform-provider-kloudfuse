@@ -26,6 +26,11 @@ type fakeTieredStorage struct {
 
 	percent     *float64
 	cacheWrites int
+	// lockedAtLastRead is whether the cache carried the lock at the last
+	// objectStoreCache read; lockedAtReadBeforeWrite is that value at the
+	// last write.
+	lockedAtLastRead        bool
+	lockedAtReadBeforeWrite bool
 }
 
 func (f *fakeUMS) tieredStorage() *fakeTieredStorage {
@@ -115,7 +120,9 @@ func init() {
 		return s.policy(in.Stream), nil
 	})
 	registerConfigOp("objectStoreCache", func(f *fakeUMS, _ map[string]any, _ bool) (any, *configErr) {
-		return f.tieredStorage().cache(), nil
+		s := f.tieredStorage()
+		s.lockedAtLastRead = f.markers[client.ManagedTypeObjectStoreCache+"/"+client.ObjectStoreCacheMarkerName]
+		return s.cache(), nil
 	})
 	registerConfigOp("setObjectStoreCachePercent", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
 		s := f.tieredStorage()
@@ -130,6 +137,7 @@ func init() {
 			return nil, &configErr{msg: fmt.Sprintf("percent must be between 1 and 50, got %g", *p)}
 		}
 		s.cacheWrites++
+		s.lockedAtReadBeforeWrite = s.lockedAtLastRead
 		s.percent = p
 		return s.cache(), nil
 	})

@@ -192,11 +192,14 @@ func (r *TieredStoragePolicyResource) ModifyPlan(ctx context.Context, req resour
 		return
 	}
 	requirePlanAvailable(ctx, r.client, "kloudfuse_tiered_storage_policy", req, resp)
-	if resp.Diagnostics.HasError() {
+	// Nothing to check for a plan that leaves the resource as it is, including
+	// one requirePlanAvailable emptied (a re-lock while the type is
+	// unavailable): the policy API may not be there to read.
+	if resp.Diagnostics.HasError() || (!req.State.Raw.IsNull() && resp.Plan.Raw.Equal(req.State.Raw)) {
 		return
 	}
 	var plan TieredStoragePolicyResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() || plan.Stream.IsUnknown() {
 		return
 	}
@@ -212,8 +215,14 @@ func (r *TieredStoragePolicyResource) ModifyPlan(ctx context.Context, req resour
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("enabled"), live.Enabled)...)
 
-	changed := req.State.Raw.IsNull() || !req.Plan.Raw.Equal(req.State.Raw)
-	if !changed || plan.TargetMode.IsUnknown() || plan.Paused.IsUnknown() {
+	if plan.TargetMode.IsUnknown() || plan.Paused.IsUnknown() || plan.MinAge.IsUnknown() || plan.MaxAge.IsUnknown() ||
+		plan.MaxTasks.IsUnknown() || plan.QueryUseObjectStore.IsUnknown() {
+		return
+	}
+	// A plan whose policy is what's stored (only the lock changes, or nothing
+	// is saved yet but it matches) starts no work, and the server accepts it
+	// on a stream whose object store is off.
+	if samePolicy(live, plan.input()) {
 		return
 	}
 	if !live.Enabled && !plan.TargetMode.IsNull() && !plan.Paused.ValueBool() {

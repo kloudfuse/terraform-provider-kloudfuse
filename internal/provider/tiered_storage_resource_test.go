@@ -1,11 +1,16 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -384,6 +389,12 @@ func TestTieredStorageCache_CreateAndBounds(t *testing.T) {
 				ExpectError: regexp.MustCompile(`(?s)already\s+set\s+to\s+25%.*terraform\s+import\s+<address>\s+default`),
 			},
 			{
+				PreConfig: func() {
+					// The refused create took its lock back off.
+					if ums.isMarked(client.ManagedTypeObjectStoreCache, "default") {
+						t.Error("a refused create left the cache locked")
+					}
+				},
 				Config:      tsCacheConfig(ums.URL(), `percent = 80`),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`percent must be between 1 and 50`),
@@ -399,4 +410,120 @@ func TestTieredStorageCache_CreateAndBounds(t *testing.T) {
 			},
 		},
 	})
+}
+
+// Create locks the cache before reading it, so the page can't set the size
+// between the read and the write.
+func TestTieredStorageCache_CreateLocksFirst(t *testing.T) {
+	ums := newFakeUMS(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: tsCacheConfig(ums.URL(), `percent = 20`),
+			Check: checkTieredStorage(ums, func(s *fakeTieredStorage) error {
+				if s.percent == nil || *s.percent != 20 {
+					return fmt.Errorf("percent = %v", s.percent)
+				}
+				if !s.lockedAtReadBeforeWrite {
+					return fmt.Errorf("the create read the cache size before locking it")
+				}
+				return nil
+			}),
+		}},
+	})
+}
+
+// A stream whose object store was turned off after its policy was saved:
+// re-locking it after a detach plans and applies, since the policy itself
+// doesn't change.
+func TestTieredStoragePolicy_RelockOnDisabledStream(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := tsPolicyConfig(ums.URL(), `
+  stream      = "LOGS_VIEWS"
+  target_mode = "OBJECTSTORE"`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() {
+					ums.withConfig(func() { ums.tieredStorage().disabled["LOGS_VIEWS"] = true })
+					ums.detachMarker(client.ManagedTypeObjectStorePolicy, "logs_views")
+				},
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(tsPolicyAddr, "managed", "true"),
+					resource.TestCheckResourceAttr(tsPolicyAddr, "enabled", "false"),
+				),
+			},
+		},
+	})
+}
+
+// When the install stops offering the types, a plan that changes nothing, or
+// only re-locks, doesn't read the Tiered Storage API (which may be gone) and
+// doesn't block the workspace. Called directly: a test step refreshes, which
+// reads the API.
+func TestTieredStorage_UnavailableNoOp(t *testing.T) {
+	ctx := context.Background()
+	ums := newFakeUMS(t)
+	ums.set(func(f *fakeUMS) {
+		f.capsUnavailable = map[string]string{
+			"kloudfuse_tiered_storage_policy": "object store disabled for every stream",
+			"kloudfuse_tiered_storage_cache":  "object store disabled for every stream",
+		}
+		f.failConfigOps = map[string]int{"objectStorePolicies": 100, "objectStoreCache": 100}
+	})
+	c, err := client.New(client.Config{URL: ums.URL(), Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	boolean := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	for _, tc := range []struct {
+		name  string
+		r     fwresource.ResourceWithModifyPlan
+		attrs map[string]tftypes.Value
+	}{
+		{"policy", &TieredStoragePolicyResource{client: c}, map[string]tftypes.Value{
+			"id": str("RUM"), "stream": str("RUM"), "min_age": str("7d"), "max_tasks": tftypes.NewValue(tftypes.Number, 4),
+			"paused": boolean(false), "query_use_object_store": boolean(true), "enabled": boolean(true),
+		}},
+		{"cache", &TieredStorageCacheResource{client: c}, map[string]tftypes.Value{
+			"id": str("default"), "percent": tftypes.NewValue(tftypes.Number, 20),
+		}},
+	} {
+		var sr fwresource.SchemaResponse
+		tc.r.Schema(ctx, fwresource.SchemaRequest{}, &sr)
+		typ, _ := sr.Schema.Type().TerraformType(ctx).(tftypes.Object)
+		val := func(managed bool) tftypes.Value {
+			attrs := map[string]tftypes.Value{"managed": boolean(managed)}
+			for k, v := range tc.attrs {
+				attrs[k] = v
+			}
+			return objValue(typ, attrs)
+		}
+		for _, step := range []struct {
+			name        string
+			state, plan tftypes.Value
+		}{
+			{"no-op", val(true), val(true)},
+			{"re-lock only", val(false), val(true)},
+		} {
+			req := fwresource.ModifyPlanRequest{
+				State: tfsdk.State{Schema: sr.Schema, Raw: step.state},
+				Plan:  tfsdk.Plan{Schema: sr.Schema, Raw: step.plan},
+			}
+			resp := fwresource.ModifyPlanResponse{Plan: req.Plan}
+			tc.r.ModifyPlan(ctx, req, &resp)
+			for _, d := range resp.Diagnostics {
+				if d.Severity() == diag.SeverityError {
+					t.Errorf("%s, %s: unexpected error: %s: %s", tc.name, step.name, d.Summary(), d.Detail())
+				}
+			}
+			if !resp.Plan.Raw.Equal(step.state) {
+				t.Errorf("%s, %s: the plan changes the resource while its type is unavailable", tc.name, step.name)
+			}
+		}
+	}
 }
