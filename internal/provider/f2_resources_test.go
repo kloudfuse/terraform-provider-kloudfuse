@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -54,23 +56,71 @@ resource "kloudfuse_folder" "test" {
 					resource.TestCheckResourceAttr(folderAddr, "uid", "sre-folder"),
 					resource.TestCheckResourceAttr(folderAddr, "parent_folder_uid", ""),
 					resource.TestCheckResourceAttrSet(folderAddr, "grafana_id"),
+					resource.TestCheckResourceAttr(folderAddr, "url", "/grafana/dashboards/f/sre-folder/sre"),
 				),
 			},
 			{
-				// Rename and move under the parent, in place.
+				// Rename and move under the parent, in place. The url ends in
+				// the title's slug, so it's unknown until the apply.
 				Config: cfg("Site Reliability", `kloudfuse_folder.parent.uid`),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(folderAddr, plancheck.ResourceActionUpdate),
+					plancheck.ExpectUnknownValue(folderAddr, tfjsonpath.New("url")),
 				}},
-				Check: func(*terraform.State) error {
-					f := ums.folder("sre-folder")
-					if f.Title != "Site Reliability" || f.ParentUID == "" {
-						return fmt.Errorf("folder = %+v", f)
-					}
-					return nil
-				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(folderAddr, "url", "/grafana/dashboards/f/sre-folder/site-reliability"),
+					func(*terraform.State) error {
+						f := ums.folder("sre-folder")
+						if f.Title != "Site Reliability" || f.ParentUID == "" {
+							return fmt.Errorf("folder = %+v", f)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// A move alone keeps the url known in the plan.
+				Config: cfg("Site Reliability", `""`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(folderAddr, plancheck.ResourceActionUpdate),
+					plancheck.ExpectKnownValue(folderAddr, tfjsonpath.New("url"),
+						knownvalue.StringExact("/grafana/dashboards/f/sre-folder/site-reliability")),
+				}},
 			},
 			{ResourceName: folderAddr, ImportState: true, ImportStateId: "sre-folder", ImportStateVerify: true},
+		},
+	})
+}
+
+// Changing a configured uid replaces the folder. Terraform plans the
+// replacement as a create with no prior state, so the url is unknown without
+// any help from its plan modifier; this checks that end to end, not the
+// modifier.
+func TestFolderResource_UIDChangeReplacesURL(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(uid string) string {
+		return providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "test" {
+  uid   = "` + uid + `"
+  title = "SRE"
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("sre-a"),
+				Check:  resource.TestCheckResourceAttr(folderAddr, "url", "/grafana/dashboards/f/sre-a/sre"),
+			},
+			{
+				Config: cfg("sre-b"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(folderAddr, plancheck.ResourceActionDestroyBeforeCreate),
+					plancheck.ExpectUnknownValue(folderAddr, tfjsonpath.New("url")),
+				}},
+				Check: resource.TestCheckResourceAttr(folderAddr, "url", "/grafana/dashboards/f/sre-b/sre"),
+			},
 		},
 	})
 }
@@ -176,7 +226,7 @@ resource "kloudfuse_folder" "test" {
 func TestFolderResource_ExistingFolderNotAdopted(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.set(func(f *fakeUMS) {
-		f.folders["pre"] = &client.Folder{UID: "pre", ID: 900, Title: "Pre", URL: "/grafana/dashboards/f/pre", Version: 1}
+		f.folders["pre"] = &client.Folder{UID: "pre", ID: 900, Title: "Pre", URL: fakeFolderURL("pre", "Pre"), Version: 1}
 		// A failure that looks like a lost response must still not adopt it.
 		f.failFolderCreate502 = true
 	})

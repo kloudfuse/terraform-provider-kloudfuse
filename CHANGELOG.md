@@ -1,9 +1,13 @@
-## Unreleased
+## 0.1.1 (Unreleased)
 
 FEATURES:
 
 * **New resource:** `kloudfuse_log_pipelines`: every log parser pipeline, in run order, with typed rule arguments (GROK, DISSECT, LOGFMT, AUTO_EXTRACT, TRANSFORM, ADD_TAG, DROP_LOG_LINE, SET_SOURCE, SET_LOG_LEVEL, SET_TIMESTAMP) checked at plan time. Writes go in an order the live set accepts: disable from the bottom up, delete, create and update, move, then enable from the top down. Needs user-mgmt-service's `log_pipelines` marker type and config-mgmt-service's lock on pipeline writes.
 * **New resource:** `kloudfuse_log_parser_settings`: the admin parser settings, TRUNCATE and LIMIT_FACETS.
+
+BUG FIXES:
+
+* `kloudfuse_folder`: renaming a folder no longer fails with "Provider produced inconsistent result after apply" on `url`. The url ends in a slug of the title, so a rename now plans it as known after apply.
 
 ## 0.1.0 (December 10, 2026)
 
