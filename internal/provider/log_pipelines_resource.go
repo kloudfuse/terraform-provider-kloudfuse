@@ -1011,6 +1011,19 @@ func pipelinesValue(have []client.ParserPipeline, prior types.List, strict bool,
 	return types.ListValueMust(pipelineObjType, elems)
 }
 
+// unshownDetail explains refusing to delete pipeline p, which refresh left out of state because
+// pipelineFromAPI couldn't show it (err).
+func unshownDetail(p client.ParserPipeline, err error) string {
+	why := notEditableDetail(p.Name)
+	var unknown unknownRuleTypeError
+	if errors.As(err, &unknown) {
+		why = unknownRuleTypeDetail(p.Name, unknown.typ) + " After the upgrade a refresh shows it, and the plan " +
+			"shows it being deleted unless the configuration adds it."
+	}
+	return fmt.Sprintf("Pipeline %q isn't in the configuration or in Terraform's state, and this provider can't "+
+		"show it, so the plan doesn't say this apply would delete it. Nothing was changed. %s", p.Name, why)
+}
+
 // unknownRuleTypeDetail explains a pipeline with a rule type from a newer Kloudfuse release.
 func unknownRuleTypeDetail(name, typ string) string {
 	return fmt.Sprintf("Pipeline %q has a %s rule, which this provider version doesn't know. Upgrade the Kloudfuse "+
@@ -1085,7 +1098,12 @@ func sameContent(p client.ParserPipeline, w wantPipeline, prior types.Object) bo
 // read a label or a facet) are disabled first too, since a change above them can
 // leave them invalid until the writes finish; they are enabled again with the
 // rest.
-func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, priors types.List, diags *diag.Diagnostics) {
+//
+// state is the stored pipelines on an update, and null on create and destroy.
+// On an update, a server pipeline outside both the configuration and state that
+// this provider can't show (pipelinesValue leaves it out) refuses the apply: the
+// plan doesn't show that it would be deleted. Destroy deletes it with the rest.
+func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, priors, state types.List, diags *diag.Diagnostics) {
 	have, err := r.client.ListParserPipelines(ctx)
 	if err != nil {
 		diags.AddError("Failed to read the log pipelines", err.Error())
@@ -1107,8 +1125,9 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 		r.restoreParked(ctx, parkedOff, diags)
 	}
 	// 0. Plan the writes before making any: every rule has a type (validation skips one unknown at plan
-	// time), a kept pipeline must be editable and have only rule types this provider knows, and whether
-	// the list changes at all decides which pipelines step 2 disables.
+	// time), a kept pipeline must be editable and have only rule types this provider knows, a pipeline
+	// the plan can't show isn't deleted, and whether the list changes at all decides which pipelines
+	// step 2 disables.
 	for _, w := range want {
 		for j, rule := range w.in.Rules {
 			if rule.Arguments == nil {
@@ -1118,7 +1137,7 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 			}
 		}
 	}
-	prior := priorByName(priors)
+	prior, stored := priorByName(priors), priorByName(state)
 	priorOf := func(name string) types.Object {
 		if pr, ok := prior[strings.ToLower(name)]; ok {
 			return pr
@@ -1132,6 +1151,12 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 	for _, p := range have {
 		wi, keep := wantByName[strings.ToLower(p.Name)]
 		if !keep {
+			if _, inState := stored[strings.ToLower(p.Name)]; !state.IsNull() && !inState {
+				if _, err := pipelineFromAPI(p, types.ObjectNull(pipelineAttrTypes)); err != nil {
+					diags.AddError("Pipeline missing from the plan", unshownDetail(p, err))
+					return
+				}
+			}
 			changes = true
 			continue
 		}
@@ -1346,7 +1371,7 @@ func (r *LogPipelinesResource) Create(ctx context.Context, req resource.CreateRe
 				"Terraform, import them and then edit them in the configuration: terraform import <address> %s", len(have), logPipelinesID))
 		return
 	}
-	r.apply(ctx, plan.want(), plan.Pipelines, &resp.Diagnostics)
+	r.apply(ctx, plan.want(), plan.Pipelines, types.ListNull(pipelineObjType), &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		r.keepPartialCreate(ctx, plan, resp)
 		return
@@ -1409,12 +1434,17 @@ func (r *LogPipelinesResource) Read(ctx context.Context, req resource.ReadReques
 }
 
 func (r *LogPipelinesResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan LogPipelinesResourceModel
+	var plan, state LogPipelinesResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.apply(ctx, plan.want(), plan.Pipelines, &resp.Diagnostics)
+	stored := state.Pipelines
+	if stored.IsNull() {
+		stored = types.ListValueMust(pipelineObjType, nil)
+	}
+	r.apply(ctx, plan.want(), plan.Pipelines, stored, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -1425,7 +1455,7 @@ func (r *LogPipelinesResource) Update(ctx context.Context, req resource.UpdateRe
 
 // Delete deletes every pipeline and removes the lock.
 func (r *LogPipelinesResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	r.apply(ctx, nil, types.ListNull(pipelineObjType), &resp.Diagnostics)
+	r.apply(ctx, nil, types.ListNull(pipelineObjType), types.ListNull(pipelineObjType), &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}

@@ -586,9 +586,34 @@ func TestLogPipelines_RefreshPastUnknownRuleType(t *testing.T) {
 				PlanOnly: true,
 			},
 			{
+				// An unrelated change would delete it with nothing in the plan saying so: refused before any write.
+				PreConfig: func() {
+					ums.withConfig(func() { ums.pipelinesState().ops = nil })
+				},
+				Config:      pipelinesConfig(ums.URL(), strings.Replace(pipeHealth, `"/healthz"`, `"/readyz"`, 1)),
+				ExpectError: regexp.MustCompile(`Pipeline missing from the plan[\s\S]*"from-a-newer-release"`),
+			},
+			{
+				// A read-only pipeline the same way.
+				PreConfig: func() {
+					ums.withConfig(func() {
+						if ops := ums.pipelinesState().ops; len(ops) != 0 {
+							t.Errorf("writes before the refusal: %v", ops)
+						}
+						s := ums.pipelinesState()
+						s.list[1].Rules, s.list[1].Editable = nil, false
+					})
+				},
+				Config:      pipelinesConfig(ums.URL(), strings.Replace(pipeHealth, `"/healthz"`, `"/readyz"`, 1)),
+				ExpectError: regexp.MustCompile(`Pipeline missing from the plan[\s\S]*read-only`),
+			},
+			{
 				// A managed pipeline gains one: the refresh keeps it as applied, and changing it is refused.
 				PreConfig: func() {
 					ums.withConfig(func() {
+						if ops := ums.pipelinesState().ops; len(ops) != 0 {
+							t.Errorf("writes before the refusal: %v", ops)
+						}
 						ums.pipelinesState().list[0].Rules = future
 						ums.pipelinesState().ops = nil
 					})
