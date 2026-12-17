@@ -138,7 +138,6 @@ Optional:
 
 - `facet` (String) The facet to read (bare name). Unset reads the log line.
 - `pattern_definitions` (Attributes List) Types for `%{field|NAME}`: a name and its regular expression. (see [below for nested schema](#nestedatt--pipelines--rules--dissect--pattern_definitions))
-- `seek_to` (String) Start at the first occurrence of this text, which is kept.
 
 <a id="nestedatt--pipelines--rules--dissect--pattern_definitions"></a>
 ### Nested Schema for `pipelines.rules.dissect.pattern_definitions`
