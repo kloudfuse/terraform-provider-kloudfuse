@@ -1,19 +1,6 @@
-## 0.2.0 (Unreleased)
-
-Tiered Storage needs a Kloudfuse release with its Terraform lock (user-mgmt-service migration 000024 and config-mgmt-service's lock on object store writes); on an older one the two resources report that the release can't lock them.
-
-FEATURES:
-
-* **New resource:** `kloudfuse_tiered_storage_policy`: a stream's Tiered Storage policy (target tier, age window, concurrent moves, pause, whether queries read the object store copy). One per stream. Ages compare by length (`168h` is `7d`). Create sends `expectNew` and update the last-read `updatedAt`, so a policy saved elsewhere is never overwritten unseen; a stream whose object store is off is checked at plan time. Destroy removes the lock and leaves the policy in place.
-* **New resource:** `kloudfuse_tiered_storage_cache`: the Pinot servers' object-store read cache size. One per install. The controller's bounds are checked at plan time, and lowering the size warns. Destroy removes the lock and leaves the size in place.
-
-BUG FIXES:
-
-* `kloudfuse_folder`: renaming a folder no longer fails with "Provider produced inconsistent result after apply" on `url`. The url ends in a slug of the title, so a rename now plans it as known after apply.
-
 ## 0.1.0 (December 10, 2026)
 
-First release. Requires a Kloudfuse release that includes the "Managed by Terraform" support in user-mgmt-service and the owning services; every run checks this and stops on an install without it.
+First release. Requires Kloudfuse 4.4.1 or later, which includes the "Managed by Terraform" support in user-mgmt-service and the owning services; every run checks this and stops on an install without it.
 
 FEATURES:
 
@@ -52,3 +39,5 @@ FEATURES:
 * Team and policy names follow the Kloudfuse UI's rules.
 * `kloudfuse_scheduled_search`, `kloudfuse_scheduled_view`, `kloudfuse_favorite_facet` and `kloudfuse_lookup_table`, whose lists logs-query-service filters by folder access: one missing from the list while still marked as managed is kept in state and fails the refresh with both ways out (`terraform state rm`, or detaching the marker), instead of being dropped and recreated over an object the token only can't see. Other resources drop an object Kloudfuse reports as gone.
 * Releases are signed: `terraform-provider-kloudfuse_<version>_SHA256SUMS` comes with a detached GPG signature (`.sig`), key fingerprint `F1DBBB8D16E312C7BFE572E76307D7FA97371106`.
+* **New resource:** `kloudfuse_tiered_storage_policy`: a stream's Tiered Storage policy (target tier, age window, concurrent moves, pause, whether queries read the object store copy). One per stream. Ages compare by length (`168h` is `7d`). Create sends `expectNew` and update the last-read `updatedAt`, so a policy saved elsewhere is never overwritten unseen; a stream whose object store is off is checked at plan time. Destroy removes the lock and leaves the policy in place.
+* **New resource:** `kloudfuse_tiered_storage_cache`: the Pinot servers' object-store read cache size. One per install. The controller's bounds are checked at plan time, and lowering the size warns. Destroy removes the lock and leaves the size in place.
