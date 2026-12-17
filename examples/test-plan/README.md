@@ -91,18 +91,24 @@ terraform apply \
   -var apm_service=<a service with traces in the last hour> \
   -var builtin_model=<a model with a built-in price> \
   -var manage_archives=true -var manage_remap=true -var manage_rate_control=true \
+  -var manage_log_pipelines=true -var manage_log_parser_settings=true \
   -var 'class_defaults=[{class="interactive",stream="*",priority="medium",timeout_ms=180000}, ...]'
 terraform plan   # same -var flags: expect "No changes"
 ```
 
-`manage_archives`, `manage_remap`, `manage_rate_control` and `class_defaults`
+`manage_archives`, `manage_remap`, `manage_rate_control`,
+`manage_log_pipelines`, `manage_log_parser_settings` and `class_defaults`
 take over objects the whole install shares, and destroying them clears it.
 Use them only on a test cluster. `manage_archives` and `manage_remap` refuse
 to create over what's already there: start them on an install with no
 archives and no remap rules, or import the existing ones first
 (`terraform import 'kloudfuse_archives.this[0]' default`, and the same for
 `kloudfuse_remap_config.this[0]`), after which the apply replaces them with
-the configuration's.
+the configuration's. `manage_log_pipelines` and `manage_log_parser_settings`
+do the same for every log parser pipeline and the admin parser settings
+(`terraform import 'kloudfuse_log_pipelines.this[0]' default`, and the same
+for `kloudfuse_log_parser_settings.this[0]`); their pipelines and settings
+match a source that doesn't exist, so live parsing is unchanged.
 `class_defaults` must be the install's current values (Admin > Query
 Priority), so the apply locks them without changing them. `rum=false` and
 `llm_model_price=false` skip those areas on an install without them.
@@ -129,7 +135,11 @@ scheduled view gets a new query (replaced) and the other moves to the root
 folder (in place); one favorite facet is renamed (replaced) and the other
 moves folder (in place); the `regions` lookup table keeps its file path but
 the content changed, so `file_sha256` changes and its rows are uploaded again
-in place, while the `zones` table is renamed (replaced). Check the results in
+in place, while the `zones` table is renamed (replaced). With the log pipelines
+on, the single `kloudfuse_log_pipelines` resource changes in place: the tag
+writer is renamed (deleted and created again, with its reader disabled while it
+is), the reader's rule changes, and a pipeline is added; the parser settings
+get a second level word and a SOURCE row. Check the results in
 the UI, then plan again: no changes.
 
 ## Drift
