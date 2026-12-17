@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -81,7 +83,25 @@ type argField struct {
 	objFields []argField
 	// serverDefault: the API returns a zero value ("", false, []) when the field is unset.
 	serverDefault bool
-	desc          string
+	// positive and nonNegative bound an argInt (> 0, >= 0), as the API does.
+	positive, nonNegative bool
+	// chars: each element of an argStrings is one character, not a comma or whitespace. words: each is one
+	// word, with no comma or whitespace.
+	chars, words bool
+	// minItems is the fewest elements a list may have, when set.
+	minItems int
+	// fold: the API stores the value lowercased (a level word's token), so a configured value that differs only
+	// in case is the same.
+	fold bool
+	desc string
+}
+
+// stores reports whether the API stores configured value cfg as stored: it trims a string (and lowercases a
+// folded one) on the way in, so a configured value that differs only so is kept as configured, not read back
+// as a change.
+func (f argField) stores(cfg, stored string) bool {
+	t := strings.TrimSpace(cfg)
+	return cfg == stored || t == stored || (f.fold && strings.ToLower(t) == stored)
 }
 
 type ruleType struct {
@@ -99,11 +119,15 @@ var (
 		{tf: "pattern", api: "pattern", required: true, desc: "The regular expression."},
 	}
 	chainField = func(kinds []string) argField {
-		return argField{tf: "chain", api: "chain", kind: argObjects, required: true, serverDefault: true,
+		valueDesc := "The facet or label name (bare, without `@` or `#`), or the literal value."
+		if slices.Contains(kinds, "AGENT_SOURCE") {
+			valueDesc += " Not set for AGENT_SOURCE."
+		}
+		return argField{tf: "chain", api: "chain", kind: argObjects, required: true, serverDefault: true, minItems: 1,
 			desc: "Where to read the value from, in order; the first step that resolves wins. Resolved at the rule's position.",
 			objFields: []argField{
 				{tf: "kind", api: "kind", required: true, oneOf: kinds, desc: "What the step reads: " + strings.Join(kinds, ", ") + "."},
-				{tf: "value", api: "value", serverDefault: true, desc: "The facet or label name (bare, without `@` or `#`), or the literal value. Not set for AGENT_SOURCE."},
+				{tf: "value", api: "value", serverDefault: true, desc: valueDesc},
 			}}
 	}
 )
@@ -130,7 +154,7 @@ var ruleTypes = []ruleType{
 		desc: "Read logfmt key=value pairs from the log line, or a facet, as facets.",
 		fields: []argField{
 			{tf: "facet", api: "facet", desc: "The facet to read (bare name). Unset reads the log line."},
-			{tf: "max_facets", api: "maxFacets", kind: argInt, desc: "The most facets this rule adds."},
+			{tf: "max_facets", api: "maxFacets", kind: argInt, positive: true, desc: "The most facets this rule adds."},
 		}},
 	{tf: "auto_extract", input: "autoExtract", api: "AUTO_EXTRACT",
 		desc: "Configure the automatic extraction of the log line (JSON, logfmt, key=value). It applies before every rule; " +
@@ -141,13 +165,13 @@ var ruleTypes = []ruleType{
 			{tf: "logfmt", api: "logfmt", kind: argBool, desc: "logfmt extraction."},
 			{tf: "kv", api: "kv", kind: argBool, desc: "key=value extraction."},
 			{tf: "type_detection", api: "typeDetection", kind: argBool, desc: "Detect IPs, UUIDs, durations, numbers and sizes."},
-			{tf: "json_depth", api: "jsonDepth", kind: argInt, desc: "How deep to read nested JSON."},
-			{tf: "max_facets", api: "maxFacets", kind: argInt, desc: "The most automatic facets per log."},
-			{tf: "max_log_line_length", api: "maxLogLineLength", kind: argInt, desc: "A longer line gets no automatic facets."},
-			{tf: "separators", api: "separators", kind: argStrings, desc: "Single characters between a key and its value."},
-			{tf: "value_terminators", api: "valueTerminators", kind: argStrings, desc: "Single characters that end a bare value; `[]` means whitespace only."},
+			{tf: "json_depth", api: "jsonDepth", kind: argInt, positive: true, desc: "How deep to read nested JSON."},
+			{tf: "max_facets", api: "maxFacets", kind: argInt, positive: true, desc: "The most automatic facets per log."},
+			{tf: "max_log_line_length", api: "maxLogLineLength", kind: argInt, positive: true, desc: "A longer line gets no automatic facets."},
+			{tf: "separators", api: "separators", kind: argStrings, chars: true, minItems: 1, desc: "Single characters between a key and its value."},
+			{tf: "value_terminators", api: "valueTerminators", kind: argStrings, chars: true, desc: "Single characters that end a bare value; `[]` means whitespace only."},
 			{tf: "expand_message", api: "expandMessage", kind: argBool, desc: "Read a message key's value as the log's text."},
-			{tf: "message_keys", api: "messageKeys", kind: argStrings, desc: "The keys that hold the message."},
+			{tf: "message_keys", api: "messageKeys", kind: argStrings, words: true, minItems: 1, desc: "The keys that hold the message."},
 		}},
 	{tf: "transform", input: "transform", api: "TRANSFORM",
 		desc: "Edit labels and facets: one op, SET, RENAME or REMOVE. Names carry their domain: `#label`, `@facet`; " +
@@ -215,11 +239,28 @@ func (f argField) schemaAttr() schema.Attribute {
 	case argBool:
 		return schema.BoolAttribute{Optional: optional, Required: required, MarkdownDescription: f.desc}
 	case argInt:
-		return schema.Int64Attribute{Optional: optional, Required: required, MarkdownDescription: f.desc}
+		a := schema.Int64Attribute{Optional: optional, Required: required, MarkdownDescription: f.desc}
+		switch {
+		case f.positive:
+			a.Validators = []validator.Int64{int64validator.AtLeast(1)}
+		case f.nonNegative:
+			a.Validators = []validator.Int64{int64validator.AtLeast(0)}
+		}
+		return a
 	case argStrings:
 		a := schema.ListAttribute{ElementType: types.StringType, Optional: optional, Required: required, MarkdownDescription: f.desc}
-		if f.oneOf != nil {
-			a.Validators = []validator.List{listvalidator.ValueStringsAre(stringvalidator.OneOf(f.oneOf...))}
+		switch {
+		case f.oneOf != nil:
+			a.Validators = append(a.Validators, listvalidator.ValueStringsAre(stringvalidator.OneOf(f.oneOf...)))
+		case f.chars:
+			a.Validators = append(a.Validators, listvalidator.ValueStringsAre(stringvalidator.RegexMatches(oneChar,
+				"must be one character, not a comma or whitespace")))
+		case f.words:
+			a.Validators = append(a.Validators, listvalidator.ValueStringsAre(stringvalidator.RegexMatches(oneWord,
+				"must be one word, with no comma or whitespace")))
+		}
+		if f.minItems > 0 {
+			a.Validators = append(a.Validators, listvalidator.SizeAtLeast(f.minItems))
 		}
 		return a
 	case argObjects:
@@ -227,8 +268,12 @@ func (f argField) schemaAttr() schema.Attribute {
 		for _, o := range f.objFields {
 			attrs[o.tf] = o.schemaAttr()
 		}
-		return schema.ListNestedAttribute{Optional: optional, Required: required, MarkdownDescription: f.desc,
+		a := schema.ListNestedAttribute{Optional: optional, Required: required, MarkdownDescription: f.desc,
 			NestedObject: schema.NestedAttributeObject{Attributes: attrs}}
+		if f.minItems > 0 {
+			a.Validators = []validator.List{listvalidator.SizeAtLeast(f.minItems)}
+		}
+		return a
 	}
 	a := schema.StringAttribute{Optional: optional, Required: required, MarkdownDescription: f.desc}
 	if f.oneOf != nil {
@@ -236,6 +281,11 @@ func (f argField) schemaAttr() schema.Attribute {
 	}
 	return a
 }
+
+var (
+	oneChar = regexp.MustCompile(`^[^,\s]$`)
+	oneWord = regexp.MustCompile(`^[^,\s]+$`)
+)
 
 // toAPI is v (f's attribute value) in the API's JSON; ok is false for null.
 func (f argField) toAPI(v attr.Value) (any, bool) {
@@ -309,10 +359,18 @@ func (f argField) fromAPI(v any, prior attr.Value) attr.Value {
 		n, _ := v.(float64)
 		return types.Int64Value(int64(n))
 	case argStrings:
+		var priors []attr.Value
+		if l, ok := prior.(types.List); ok && !l.IsNull() && !l.IsUnknown() {
+			priors = l.Elements()
+		}
 		var elems []attr.Value
-		for _, e := range asSlice(v) {
+		for i, e := range asSlice(v) {
 			s, _ := e.(string)
-			elems = append(elems, types.StringValue(s))
+			var p attr.Value
+			if i < len(priors) {
+				p = priors[i]
+			}
+			elems = append(elems, f.stringFromAPI(s, p))
 		}
 		return types.ListValueMust(types.StringType, elems)
 	case argObjects:
@@ -335,6 +393,14 @@ func (f argField) fromAPI(v any, prior attr.Value) attr.Value {
 		return types.ListValueMust(et, elems)
 	}
 	s, _ := v.(string)
+	return f.stringFromAPI(s, prior)
+}
+
+// stringFromAPI is stored string s, or prior when the API stores prior as s (stores).
+func (f argField) stringFromAPI(s string, prior attr.Value) types.String {
+	if p, ok := prior.(types.String); ok && !p.IsNull() && !p.IsUnknown() && f.stores(p.ValueString(), s) {
+		return p
+	}
 	return types.StringValue(s)
 }
 
@@ -389,6 +455,31 @@ var (
 	emptyConditionsList = types.ListValueMust(conditionType, []attr.Value{})
 )
 
+// conditionOps are the operators the API stores as written. It also takes other spellings (`not in`,
+// `startswith`) but rewrites them, so they would read back as a change: only these are accepted.
+var conditionOps = []string{"==", "!=", "=~", "!~", "contains", "!contains", "startsWith", "!startsWith", "endsWith", "!endsWith", "in", "!in"}
+
+// tagsMatcher is the matcher of a pipeline's tags, which compares sets: only in and !in.
+const tagsMatcher = "__kf_tags"
+
+// validateConditions refuses an operator __kf_tags doesn't take.
+func validateConditions(l types.List, at path.Path, diags *diag.Diagnostics) {
+	if l.IsNull() || l.IsUnknown() {
+		return
+	}
+	for i, e := range l.Elements() {
+		c, ok := e.(types.Object)
+		if !ok || c.IsUnknown() {
+			continue
+		}
+		m, op := tfString(c.Attributes()["matcher"]), tfString(c.Attributes()["op"])
+		if m.ValueString() == tagsMatcher && !op.IsUnknown() && op.ValueString() != "in" && op.ValueString() != "!in" {
+			diags.AddAttributeError(at.AtListIndex(i).AtName("op"), "Not an operator of __kf_tags",
+				fmt.Sprintf("__kf_tags compares sets of tags: use in or !in, not %q.", op.ValueString()))
+		}
+	}
+}
+
 // conditionsSchema is a list of conditions, ANDed; [] (the default) matches every log.
 func conditionsSchema(desc string) schema.ListNestedAttribute {
 	return schema.ListNestedAttribute{
@@ -397,7 +488,8 @@ func conditionsSchema(desc string) schema.ListNestedAttribute {
 		NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 			"matcher": schema.StringAttribute{Required: true, MarkdownDescription: "`#label`, `@facet`, `%kf_msg` (the log line) or `__kf_tags`."},
 			"op": schema.StringAttribute{Required: true, MarkdownDescription: "`==`, `!=`, `=~`, `!~`, `contains`, `!contains`, `startsWith`, " +
-				"`!startsWith`, `endsWith`, `!endsWith`, `in` or `!in`; on `__kf_tags` only `in` and `!in`."},
+				"`!startsWith`, `endsWith`, `!endsWith`, `in` or `!in`; on `__kf_tags` only `in` and `!in`.",
+				Validators: []validator.String{stringvalidator.OneOf(conditionOps...)}},
 			"value": schema.StringAttribute{Required: true, MarkdownDescription: "The value compared with; for `in` and `!in`, a comma-separated list."},
 		}},
 	}
@@ -430,9 +522,10 @@ func (r *LogPipelinesResource) Schema(ctx context.Context, req resource.SchemaRe
 			"`terraform import kloudfuse_log_pipelines.this default`), and destroying it deletes every pipeline. " +
 			"Pipelines are matched to the server's by name, compared without case, so renaming one deletes it and creates " +
 			"a new one, which loses its version history.\n\nThe API checks every write against the live pipelines, so an apply " +
-			"disables pipelines from the bottom up, deletes, creates and updates, moves them into order, then enables them " +
-			"from the top down. When the list changes, enabled pipelines whose conditions read a tag (`__kf_tags`) are " +
-			"disabled for the apply too: logs pass them by for those seconds.",
+			"creates new pipelines (disabled), disables pipelines from the bottom up, deletes, updates, moves them into order, " +
+			"then enables them from the top down. When the list changes, enabled pipelines whose conditions read a tag " +
+			"(`__kf_tags`), and those with an AUTO_EXTRACT rule whose conditions read a label or a facet, are disabled for " +
+			"the apply too: logs pass them by for those seconds.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true, MarkdownDescription: "Always `" + logPipelinesID + "`, and the import ID.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
@@ -441,8 +534,14 @@ func (r *LogPipelinesResource) Schema(ctx context.Context, req resource.SchemaRe
 				Required:            true,
 				MarkdownDescription: "The pipelines, in run order.",
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-					"name": schema.StringAttribute{Required: true, MarkdownDescription: "Unique, compared without case.",
-						Validators: []validator.String{stringvalidator.LengthAtLeast(1)}},
+					"name": schema.StringAttribute{Required: true,
+						MarkdownDescription: "Unique, compared without case. At most 256 characters, with no leading or trailing whitespace.",
+						Validators: []validator.String{
+							stringvalidator.LengthBetween(1, maxPipelineNameLen),
+							stringvalidator.RegexMatches(trimmed, "must not start or end with whitespace (the API trims it, so the "+
+								"pipeline would not match its configuration and would be deleted and created again on every apply)"),
+							stringvalidator.NoneOfCaseInsensitive(parserSettingsName),
+						}},
 					"description": schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString(""),
 						MarkdownDescription: "What the pipeline is for."},
 					"enabled": schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(true),
@@ -457,8 +556,19 @@ func (r *LogPipelinesResource) Schema(ctx context.Context, req resource.SchemaRe
 	}
 }
 
-// ValidateConfig checks what the API's types encode: unique names, one rule
-// type per rule, and the fields each TRANSFORM op takes.
+const (
+	// maxPipelineNameLen is the API's limit on a pipeline name.
+	maxPipelineNameLen = 256
+	// parserSettingsName is the name the API keeps for the admin settings' row.
+	parserSettingsName = "__parser_settings"
+)
+
+// trimmed matches a value with no leading or trailing whitespace.
+var trimmed = regexp.MustCompile(`^(\S|\S[\s\S]*\S)$`)
+
+// ValidateConfig checks, before any write, what the API would refuse partway
+// through an apply: unique names, one rule type per rule, each rule type's
+// arguments as the API checks them, and the operators __kf_tags takes.
 func (r *LogPipelinesResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var m LogPipelinesResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
@@ -472,6 +582,9 @@ func (r *LogPipelinesResource) ValidateConfig(ctx context.Context, req resource.
 			continue
 		}
 		at := path.Root("pipelines").AtListIndex(i)
+		if c, ok := p.Attributes()["conditions"].(types.List); ok {
+			validateConditions(c, at.AtName("conditions"), &resp.Diagnostics)
+		}
 		if n, ok := p.Attributes()["name"].(types.String); ok && !n.IsUnknown() && !n.IsNull() {
 			key := strings.ToLower(n.ValueString())
 			if first, dup := seen[key]; dup {
@@ -513,8 +626,101 @@ func validateRule(rule types.Object, at path.Path, diags *diag.Diagnostics) {
 			fmt.Sprintf("This rule sets %d (%s). Set one of: %s.", len(set), strings.Join(set, ", "), ruleTypeNames()))
 		return
 	}
-	if set[0] == "transform" {
-		validateTransform(tfObject(rule.Attributes()["transform"]), at.AtName("transform"), diags)
+	o := tfObject(rule.Attributes()[set[0]])
+	at = at.AtName(set[0])
+	a := o.Attributes()
+	switch set[0] {
+	case "transform":
+		validateTransform(o, at, diags)
+	case "grok", "dissect", "logfmt":
+		validateBareName(a["facet"], at.AtName("facet"), diags)
+		if set[0] == "grok" {
+			for i, e := range tfList(a["patterns"]).Elements() {
+				if v := tfString(e); !v.IsUnknown() && (strings.TrimSpace(v.ValueString()) == "" || strings.ContainsAny(v.ValueString(), "\r\n")) {
+					diags.AddAttributeError(at.AtName("patterns").AtListIndex(i), "Not a pattern", "A grok pattern is one line, not empty.")
+				}
+			}
+		}
+	case "auto_extract":
+		requireOneArg(a, at, "AUTO_EXTRACT", diags)
+	case "add_tag":
+		if v := tfString(a["tag"]); !v.IsUnknown() && (strings.TrimSpace(v.ValueString()) == "" || strings.Contains(v.ValueString(), ",")) {
+			diags.AddAttributeError(at.AtName("tag"), "Not a tag", "A tag is not empty and holds no comma (__kf_tags reads a comma-separated set).")
+		}
+	case "set_source", "set_log_level", "set_timestamp":
+		validateChain(tfList(a["chain"]), at.AtName("chain"), set[0] == "set_source", diags)
+	}
+}
+
+// requireOneArg refuses a setting or rule that sets none of its arguments (an empty list counts as unset).
+func requireOneArg(a map[string]attr.Value, at path.Path, what string, diags *diag.Diagnostics) {
+	for _, v := range a {
+		if v.IsUnknown() {
+			return
+		}
+		if l, ok := v.(types.List); ok && !l.IsNull() && len(l.Elements()) == 0 {
+			continue
+		}
+		if !v.IsNull() {
+			return
+		}
+	}
+	diags.AddAttributeError(at, "Set an argument", what+" needs at least one argument; an empty list counts as unset.")
+}
+
+// validateBareName checks a facet or label name as the API does: not empty, no leading or trailing
+// whitespace, no comma or line break, and no `@`, `#` or `%` prefix.
+func validateBareName(v attr.Value, at path.Path, diags *diag.Diagnostics) {
+	s, ok := v.(types.String)
+	if !ok || s.IsNull() || s.IsUnknown() {
+		return
+	}
+	switch n := s.ValueString(); {
+	case !trimmed.MatchString(n):
+		diags.AddAttributeError(at, "Not a name", "A name is not empty and has no leading or trailing whitespace.")
+	case strings.ContainsAny(n, ",\r\n"):
+		diags.AddAttributeError(at, "Not a name", "A name holds no comma or line break.")
+	case strings.ContainsAny(n[:1], "@#%"):
+		diags.AddAttributeError(at, "Not a name", "Give the name without its `@`, `#` or `%` prefix.")
+	}
+}
+
+// validateChain checks each step of a chain as the API does.
+func validateChain(l types.List, at path.Path, agentSource bool, diags *diag.Diagnostics) {
+	if l.IsNull() || l.IsUnknown() {
+		return
+	}
+	for i, e := range l.Elements() {
+		st, ok := e.(types.Object)
+		if !ok || st.IsUnknown() {
+			continue
+		}
+		kind, value := tfString(st.Attributes()["kind"]), tfString(st.Attributes()["value"])
+		if kind.IsUnknown() || value.IsUnknown() {
+			continue
+		}
+		vat := at.AtListIndex(i).AtName("value")
+		switch v := value.ValueString(); kind.ValueString() {
+		case "FACET", "LABEL":
+			if value.IsNull() {
+				diags.AddAttributeError(vat, "Missing name", kind.ValueString()+" reads the facet or label value names.")
+				continue
+			}
+			validateBareName(value, vat, diags)
+		case "LITERAL":
+			switch {
+			case !trimmed.MatchString(v) || strings.ContainsAny(v, "\r\n"):
+				diags.AddAttributeError(vat, "Not a literal", "A literal is one line, not empty, with no leading or trailing whitespace.")
+			case v[0] == '@' || v[0] == '#':
+				diags.AddAttributeError(vat, "Not a literal", "A literal can't start with `@` or `#`; read a facet or label with FACET or LABEL.")
+			case agentSource && v == "field":
+				diags.AddAttributeError(vat, "Reserved literal", "\"field\" means the agent's source; use AGENT_SOURCE.")
+			}
+		case "AGENT_SOURCE":
+			if !value.IsNull() && v != "" {
+				diags.AddAttributeError(vat, "AGENT_SOURCE takes no value", "Leave value out for AGENT_SOURCE.")
+			}
+		}
 	}
 }
 
@@ -555,10 +761,27 @@ func validateTransform(t types.Object, at path.Path, diags *diag.Diagnostics) {
 		}
 	}
 	set := func(n string) bool { return !attrs[n].IsNull() }
+	for _, n := range []string{"target", "from", "to"} {
+		validateRef(attrs[n], at.AtName(n), diags)
+	}
+	for _, n := range []string{"match", "except"} {
+		for i, e := range tfList(attrs[n]).Elements() {
+			validateRef(e, at.AtName(n).AtListIndex(i), diags)
+		}
+	}
 	switch op.ValueString() {
 	case "SET":
 		if !set("target") {
 			diags.AddAttributeError(at.AtName("target"), "Missing target", "SET needs a target (`#label` or `@facet`).")
+		}
+		if v := tfString(attrs["value"]); !v.IsUnknown() && v.ValueString() == "" {
+			diags.AddAttributeError(at.AtName("value"), "Missing value", "SET needs a value, not empty.")
+		}
+		if set("from") != set("regex") {
+			diags.AddAttributeError(at, "from and regex go together", "SET's regex is matched against from: set both or neither.")
+		}
+		if v := tfString(attrs["regex"]); !v.IsNull() && !v.IsUnknown() && v.ValueString() == "" {
+			diags.AddAttributeError(at.AtName("regex"), "Empty regex", "regex must not be empty.")
 		}
 	case "RENAME":
 		if !set("match") || !set("to") {
@@ -570,6 +793,18 @@ func validateTransform(t types.Object, at path.Path, diags *diag.Diagnostics) {
 		if set("match") == set("except") {
 			diags.AddAttributeError(at, "Set match or except", "REMOVE takes match or except, not both and not neither.")
 		}
+	}
+}
+
+// validateRef checks a TRANSFORM name: `#label` or `#/pattern/` for a label, `@facet` or `@/pattern/` for a facet.
+func validateRef(v attr.Value, at path.Path, diags *diag.Diagnostics) {
+	s, ok := v.(types.String)
+	if !ok || s.IsNull() || s.IsUnknown() {
+		return
+	}
+	if t := strings.TrimSpace(s.ValueString()); len(t) < 2 || (t[0] != '#' && t[0] != '@') || strings.ContainsAny(t, "\r\n") {
+		diags.AddAttributeError(at, "Not a label or facet",
+			fmt.Sprintf("%q: want #name or #/pattern/ for a label, @name or @/pattern/ for a facet, on one line.", s.ValueString()))
 	}
 }
 
@@ -681,7 +916,7 @@ func pipelineFromAPI(p client.ParserPipeline, prior types.Object) (types.Object,
 				priorRule = o.Attributes()
 			}
 		}
-		vals := map[string]attr.Value{"enabled": types.BoolValue(rule.Enabled), "description": types.StringValue(rule.Description)}
+		vals := map[string]attr.Value{"enabled": types.BoolValue(rule.Enabled), "description": trimmedFromAPI(rule.Description, priorRule["description"])}
 		found := false
 		for _, t := range ruleTypes {
 			if t.api != *rule.Type {
@@ -700,10 +935,20 @@ func pipelineFromAPI(p client.ParserPipeline, prior types.Object) (types.Object,
 		}
 		rules = append(rules, types.ObjectValueMust(ruleAttrTypes, vals))
 	}
+	var priorDesc attr.Value
+	if !prior.IsNull() && !prior.IsUnknown() {
+		priorDesc = prior.Attributes()["description"]
+	}
 	return types.ObjectValueMust(pipelineAttrTypes, map[string]attr.Value{
-		"name": types.StringValue(p.Name), "description": types.StringValue(p.Description), "enabled": types.BoolValue(p.Enabled),
+		"name": types.StringValue(p.Name), "description": trimmedFromAPI(p.Description, priorDesc), "enabled": types.BoolValue(p.Enabled),
 		"conditions": conditionsFromAPI(p.Conditions), "rules": types.ListValueMust(ruleObjType, rules),
 	}), nil
+}
+
+// trimmedFromAPI is a description the API stores trimmed: the configured one (prior) when it trims to s, so
+// a heredoc's final newline doesn't read back as a change.
+func trimmedFromAPI(s string, prior attr.Value) types.String {
+	return argField{}.stringFromAPI(s, prior)
 }
 
 // priorByName indexes a pipelines list by lowercased name.
@@ -760,7 +1005,40 @@ func notEditableDetail(name string) string {
 
 // readsTags reports whether conditions read __kf_tags.
 func readsTags(conds []client.ParserCondition) bool {
-	return slices.ContainsFunc(conds, func(c client.ParserCondition) bool { return c.Matcher == "__kf_tags" })
+	return slices.ContainsFunc(conds, func(c client.ParserCondition) bool { return c.Matcher == tagsMatcher })
+}
+
+// readsEarly reports whether a pipeline with these conditions, and an enabled AUTO_EXTRACT rule or not, has
+// its AUTO_EXTRACT answered on the log as it arrived while its conditions read a label or a facet: the API
+// refuses such a pipeline while a step above it can change what they read (the parser's checkEarlyFilters).
+func readsEarly(conds []client.ParserCondition, autoExtract bool) bool {
+	return autoExtract && slices.ContainsFunc(conds, func(c client.ParserCondition) bool {
+		return strings.HasPrefix(c.Matcher, "#") || strings.HasPrefix(c.Matcher, "@") ||
+			strings.HasPrefix(c.Value, "#") || strings.HasPrefix(c.Value, "@")
+	})
+}
+
+// hasAutoExtract reports whether a server pipeline has an enabled AUTO_EXTRACT rule.
+func hasAutoExtract(p client.ParserPipeline) bool {
+	return slices.ContainsFunc(p.Rules, func(r client.ParserPipelineRule) bool {
+		return r.Enabled && r.Type != nil && *r.Type == "AUTO_EXTRACT"
+	})
+}
+
+// hasAutoExtract reports whether a configured pipeline has an enabled AUTO_EXTRACT rule.
+func (w wantPipeline) hasAutoExtract() bool {
+	return slices.ContainsFunc(w.in.Rules, func(r client.ParserPipelineRuleInput) bool {
+		_, ok := r.Arguments["autoExtract"]
+		return r.Enabled && ok
+	})
+}
+
+// parked reports whether server pipeline p, configured as w, is disabled while the list changes: it reads a
+// tag, or its AUTO_EXTRACT's conditions read a label or a facet (readsEarly), now or after the change. A
+// change above it can leave it invalid until the writes finish.
+func parked(p client.ParserPipeline, w wantPipeline) bool {
+	return readsTags(p.Conditions) || readsTags(w.in.Conditions) ||
+		readsEarly(p.Conditions, hasAutoExtract(p)) || readsEarly(w.in.Conditions, w.hasAutoExtract())
 }
 
 // # Writes
@@ -775,13 +1053,16 @@ func sameContent(p client.ParserPipeline, w wantPipeline, prior types.Object) bo
 }
 
 // apply makes the server's pipelines want, in order. The API checks every write
-// against the live set, so writes go in an order that keeps it valid: disable
-// from the bottom up, delete, create (disabled) and update, move into order,
-// then enable from the top down -- a pipeline that writes a tag is enabled
-// before one below it that reads the tag. When the list changes at all, the
-// enabled pipelines that read a tag (now or after the change) are disabled
-// first too, since a change above them can leave them without their tag until
-// the writer is back; they are enabled again with the rest.
+// against the live set, so writes go in an order that keeps it valid: create
+// (disabled, at the bottom), disable from the bottom up, delete, update, move
+// into order, then enable from the top down -- a pipeline that writes a tag is
+// enabled before one below it that reads the tag. Creates go first: a new
+// pipeline doesn't run until it is enabled, so the API's checks of its content
+// come before anything live changes. When the list changes at all, the enabled
+// pipelines that are parked (a tag reader, or an AUTO_EXTRACT whose conditions
+// read a label or a facet) are disabled first too, since a change above them can
+// leave them invalid until the writes finish; they are enabled again with the
+// rest.
 func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, priors types.List, diags *diag.Diagnostics) {
 	have, err := r.client.ListParserPipelines(ctx)
 	if err != nil {
@@ -849,11 +1130,23 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 	if !slices.Equal(keptOrder, wantKept) {
 		changes = true
 	}
-	// 1. Disable, bottom up: pipelines to delete or to disable, and, when the list changes, the
-	// pipelines that read a tag.
+	// 1. Create, disabled at the bottom.
+	ids := make([]string, len(want))
+	for i, w := range want {
+		if _, exists := byName[strings.ToLower(w.in.Name)]; exists {
+			continue
+		}
+		created, err := r.client.CreateParserPipeline(ctx, w.in)
+		if err != nil {
+			fail(fmt.Sprintf("create pipeline %q", w.in.Name), err)
+			return
+		}
+		ids[i], names[created.ID] = created.ID, created.Name
+	}
+	// 2. Disable, bottom up: pipelines to delete or to disable, and, when the list changes, the parked ones.
 	for _, p := range slices.Backward(have) {
 		wi, keep := wantByName[strings.ToLower(p.Name)]
-		off := !keep || !want[wi].enabled || (changes && (readsTags(p.Conditions) || readsTags(want[wi].in.Conditions)))
+		off := !keep || !want[wi].enabled || (changes && parked(p, want[wi]))
 		if p.Enabled && off {
 			v, err := r.client.SetParserPipelineEnabled(ctx, p.ID, false)
 			if err != nil {
@@ -873,7 +1166,7 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 			}
 		}
 	}
-	// 2. Delete what the configuration no longer has.
+	// 3. Delete what the configuration no longer has.
 	for _, p := range have {
 		if _, keep := wantByName[strings.ToLower(p.Name)]; keep {
 			continue
@@ -883,29 +1176,21 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 			return
 		}
 	}
-	// 3. Create and update, in the configured order.
-	ids := make([]string, len(want))
+	// 4. Update, in the configured order.
 	for i, w := range want {
 		p, exists := byName[strings.ToLower(w.in.Name)]
-		switch {
-		case !exists:
-			created, err := r.client.CreateParserPipeline(ctx, w.in)
-			if err != nil {
-				fail(fmt.Sprintf("create pipeline %q", w.in.Name), err)
-				return
-			}
-			ids[i], names[created.ID] = created.ID, created.Name
-		case update[p.ID]:
+		if !exists {
+			continue
+		}
+		if update[p.ID] {
 			if _, err := r.client.UpdateParserPipeline(ctx, p.ID, w.in, p.Version); err != nil {
 				fail(fmt.Sprintf("update pipeline %q", p.Name), err)
 				return
 			}
-			ids[i] = p.ID
-		default:
-			ids[i] = p.ID
 		}
+		ids[i] = p.ID
 	}
-	// 4. Move into order: each pipeline right after the one above it.
+	// 5. Move into order: each pipeline right after the one above it.
 	current, err := r.client.ListParserPipelines(ctx)
 	if err != nil {
 		diags.AddError("Failed to read the log pipelines", err.Error())
@@ -924,7 +1209,7 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 			return
 		}
 	}
-	// 5. Enable, top down.
+	// 6. Enable, top down.
 	enabled := map[string]bool{}
 	for _, p := range current {
 		enabled[p.ID] = p.Enabled

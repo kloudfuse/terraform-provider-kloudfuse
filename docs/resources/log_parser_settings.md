@@ -129,7 +129,7 @@ Optional:
 Required:
 
 - `level` (String) The level it means.
-- `token` (String) The word.
+- `token` (String) The word, without spaces or `=`. Matched without case.
 
 
 

@@ -64,7 +64,7 @@ var settingKinds = []settingKind{
 	{tf: "log_level", input: "logLevel", typename: "LogLevelSettingArguments",
 		desc: "Detect the level of a log no pipeline step gave one, after every pipeline. A field left unset comes from the Default row, then the built-in default.",
 		fields: []argField{
-			{tf: "level_sources", api: "levelSources", kind: argObjects, desc: "Where to look, in order (AGENT, LABEL, FACET, MESSAGE when unset).",
+			{tf: "level_sources", api: "levelSources", kind: argObjects, minItems: 1, desc: "Where to look, in order (AGENT, LABEL, FACET, MESSAGE when unset).",
 				objFields: []argField{
 					{tf: "kind", api: "kind", required: true, oneOf: []string{"AGENT", "LABEL", "FACET", "MESSAGE"},
 						desc: "AGENT (the level the agent reported), LABEL, FACET or MESSAGE."},
@@ -73,24 +73,24 @@ var settingKinds = []settingKind{
 				}},
 			{tf: "words", api: "words", kind: argObjects, serverDefault: true, desc: "Extra words in the log line that mean a level.",
 				objFields: []argField{
-					{tf: "token", api: "token", required: true, desc: "The word."},
+					{tf: "token", api: "token", required: true, fold: true, desc: "The word, without spaces or `=`. Matched without case."},
 					{tf: "level", api: "level", required: true, oneOf: levels, desc: "The level it means."},
 				}},
 			{tf: "default_level", api: "defaultLevel", oneOf: levels, desc: "The level when nothing in `level_sources` yields one (INFO when unset)."},
-			{tf: "lookahead_bytes", api: "lookaheadBytes", kind: argInt, desc: "How far into the log line to look for a level word (50 when unset)."},
+			{tf: "lookahead_bytes", api: "lookaheadBytes", kind: argInt, positive: true, desc: "How far into the log line to look for a level word (50 when unset)."},
 		}},
 	{tf: "timestamp", input: "timestamp", typename: "TimestampSettingArguments",
 		desc: "Parse the values SET_TIMESTAMP steps read, and detect the timestamp of a log they don't decide, after every pipeline. " +
 			"A field left unset comes from the Default row, then the built-in default.",
 		fields: []argField{
 			{tf: "timestamp_sources", api: "timestampSources", kind: argStrings, oneOf: []string{"AGENT", "LABEL", "FACET", "MESSAGE", "INGEST"},
-				desc: "Where to detect, in order, for a log no write decided (AGENT, LABEL, FACET, MESSAGE, INGEST when unset). INGEST always resolves, so put it last."},
+				minItems: 1, desc: "Where to detect, in order, for a log no write decided (AGENT, LABEL, FACET, MESSAGE, INGEST when unset). INGEST always resolves, so put it last."},
 			{tf: "formats", api: "formats", kind: argStrings, serverDefault: true, desc: "Joda-Time formats, or `epoch`, `epochMillis`, `ISO8601`. They beat the built-in formats."},
-			{tf: "max_past_ms", api: "maxPastMs", kind: argInt, desc: "How old a timestamp may be (one hour when unset; 0 disables the bound)."},
-			{tf: "max_future_ms", api: "maxFutureMs", kind: argInt, desc: "How far ahead a timestamp may be (one hour when unset; 0 disables the bound)."},
-			{tf: "max_cached_formats", api: "maxCachedFormats", kind: argInt, desc: "Default row only. How many formats a source may learn before its full scan stops (2 when unset; 0 for no cache)."},
-			{tf: "max_detection_events", api: "maxDetectionEvents", kind: argInt, desc: "Default row only. How many logs of a source may reach the full scan (100000 when unset; 0 for no limit)."},
-			{tf: "max_unproductive_scans", api: "maxUnproductiveScans", kind: argInt, desc: "Default row only. How many scans that find nothing a source may run before its full scan stops (256 when unset; 0 for no limit)."},
+			{tf: "max_past_ms", api: "maxPastMs", kind: argInt, nonNegative: true, desc: "How old a timestamp may be (one hour when unset; 0 disables the bound)."},
+			{tf: "max_future_ms", api: "maxFutureMs", kind: argInt, nonNegative: true, desc: "How far ahead a timestamp may be (one hour when unset; 0 disables the bound)."},
+			{tf: "max_cached_formats", api: "maxCachedFormats", kind: argInt, nonNegative: true, desc: "Default row only. How many formats a source may learn before its full scan stops (2 when unset; 0 for no cache)."},
+			{tf: "max_detection_events", api: "maxDetectionEvents", kind: argInt, nonNegative: true, desc: "Default row only. How many logs of a source may reach the full scan (100000 when unset; 0 for no limit)."},
+			{tf: "max_unproductive_scans", api: "maxUnproductiveScans", kind: argInt, nonNegative: true, desc: "Default row only. How many scans that find nothing a source may run before its full scan stops (256 when unset; 0 for no limit)."},
 		}},
 	{tf: "source", input: "source", typename: "SourceSettingArguments",
 		desc:   "The source of a log whose source is still empty or `unknown` after every pipeline.",
@@ -204,10 +204,16 @@ func (r *LogParserSettingsResource) ValidateConfig(ctx context.Context, req reso
 				set++
 			}
 		}
-		if !unknown && set != 1 {
-			resp.Diagnostics.AddAttributeError(path.Root("settings").AtListIndex(i), "Set one kind",
-				"Each setting sets exactly one of "+settingKindNames+".")
+		at := path.Root("settings").AtListIndex(i)
+		validateConditions(tfList(o.Attributes()["conditions"]), at.AtName("conditions"), &resp.Diagnostics)
+		if unknown {
+			continue
 		}
+		if set != 1 {
+			resp.Diagnostics.AddAttributeError(at, "Set one kind", "Each setting sets exactly one of "+settingKindNames+".")
+			continue
+		}
+		validateSettingKind(o, at, &resp.Diagnostics)
 	}
 }
 
@@ -229,6 +235,83 @@ func (r *LogParserSettingsResource) Configure(ctx context.Context, req resource.
 		return
 	}
 	r.client = c
+}
+
+// validateSettingKind checks a row's arguments as the API does, for the kinds whose rules a field table can't
+// say.
+func validateSettingKind(o types.Object, at path.Path, diags *diag.Diagnostics) {
+	for tf, what := range map[string]string{"auto_extract": "AUTO_EXTRACT", "log_level": "LOG_LEVEL", "timestamp": "TIMESTAMP"} {
+		if k := tfObject(o.Attributes()[tf]); !k.IsNull() && !k.IsUnknown() {
+			requireOneArg(k.Attributes(), at.AtName(tf), what, diags)
+		}
+	}
+	if k := tfObject(o.Attributes()["log_level"]); !k.IsNull() && !k.IsUnknown() {
+		a, kat := k.Attributes(), at.AtName("log_level")
+		seen := map[string]bool{}
+		for i, e := range tfList(a["level_sources"]).Elements() {
+			src := tfObject(e).Attributes()
+			kind, name := tfString(src["kind"]), tfString(src["name"])
+			if kind.IsUnknown() || name.IsUnknown() {
+				continue
+			}
+			key := kind.ValueString()
+			if n := strings.TrimSpace(name.ValueString()); n != "" {
+				if key != "LABEL" && key != "FACET" {
+					diags.AddAttributeError(kat.AtName("level_sources").AtListIndex(i).AtName("name"), "Not a named source",
+						"Only LABEL and FACET name one field; "+key+" takes no name.")
+				}
+				validateBareName(name, kat.AtName("level_sources").AtListIndex(i).AtName("name"), diags)
+				key += "/" + n
+			}
+			if seen[key] {
+				diags.AddAttributeError(kat.AtName("level_sources").AtListIndex(i), "Listed twice", "Each level source is listed once.")
+			}
+			seen[key] = true
+		}
+		seen = map[string]bool{}
+		for i, e := range tfList(a["words"]).Elements() {
+			tok := tfString(tfObject(e).Attributes()["token"])
+			if tok.IsUnknown() {
+				continue
+			}
+			t := strings.ToLower(strings.TrimSpace(tok.ValueString()))
+			switch {
+			case t == "" || strings.ContainsAny(t, "= \t\r\n"):
+				diags.AddAttributeError(kat.AtName("words").AtListIndex(i).AtName("token"), "Not a word", "A word is not empty, and has no spaces and no `=`.")
+			case seen[t]:
+				diags.AddAttributeError(kat.AtName("words").AtListIndex(i).AtName("token"), "Listed twice", "Each word is listed once, compared without case.")
+			}
+			seen[t] = true
+		}
+	}
+	if k := tfObject(o.Attributes()["timestamp"]); !k.IsNull() && !k.IsUnknown() {
+		a, kat := k.Attributes(), at.AtName("timestamp")
+		srcs := tfList(a["timestamp_sources"]).Elements()
+		seen := map[string]bool{}
+		for i, e := range srcs {
+			v := tfString(e)
+			if v.IsUnknown() {
+				continue
+			}
+			if seen[v.ValueString()] {
+				diags.AddAttributeError(kat.AtName("timestamp_sources").AtListIndex(i), "Listed twice", "Each source is listed once.")
+			}
+			seen[v.ValueString()] = true
+			if v.ValueString() == "INGEST" && i != len(srcs)-1 {
+				diags.AddAttributeError(kat.AtName("timestamp_sources").AtListIndex(i), "INGEST must be last", "INGEST always resolves, so it must be last.")
+			}
+		}
+		for i, e := range tfList(a["formats"]).Elements() {
+			if v := tfString(e); !v.IsUnknown() && (strings.TrimSpace(v.ValueString()) == "" || strings.ContainsAny(v.ValueString(), "\r\n")) {
+				diags.AddAttributeError(kat.AtName("formats").AtListIndex(i), "Not a format", "A format is one line, not empty.")
+			}
+		}
+	}
+	if k := tfObject(o.Attributes()["source"]); !k.IsNull() && !k.IsUnknown() {
+		if v := tfString(k.Attributes()["default_source"]); !v.IsUnknown() && strings.TrimSpace(v.ValueString()) == "" {
+			diags.AddAttributeError(at.AtName("source").AtName("default_source"), "Empty source", "default_source must not be empty.")
+		}
+	}
 }
 
 // settingKindAttrs is every kind's attribute name.
@@ -346,9 +429,30 @@ func (r *LogParserSettingsResource) Create(ctx context.Context, req resource.Cre
 		return
 	}
 	if !r.writeSettings(ctx, plan.input(), &resp.Diagnostics) {
+		r.keepPartialCreate(ctx, plan, resp)
 		return
 	}
 	plan.ID = types.StringValue(logParserSettingsID)
+	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeLogParserSettings, client.LogParserSettingsMarkerName, &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// keepPartialCreate saves, after a create whose write failed, the settings the server holds anyway (the write
+// may have committed before its response was lost), and locks them: Terraform marks the resource tainted, so
+// the next apply writes the configuration again, instead of refusing to create over settings it wrote itself.
+func (r *LogParserSettingsResource) keepPartialCreate(ctx context.Context, plan LogParserSettingsResourceModel, resp *resource.CreateResponse) {
+	have, err := r.client.GetParserSettings(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Settings may have been written",
+			fmt.Sprintf("The write failed and the settings couldn't be read back (%s), so any it wrote aren't in state. "+
+				"Once Kloudfuse answers, import them (terraform import <address> %s) or remove them, then apply again.", err, logParserSettingsID))
+		return
+	}
+	if len(have) == 0 {
+		return
+	}
+	plan.ID = types.StringValue(logParserSettingsID)
+	plan.Settings, _ = settingsValue(have, plan.Settings)
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeLogParserSettings, client.LogParserSettingsMarkerName, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }

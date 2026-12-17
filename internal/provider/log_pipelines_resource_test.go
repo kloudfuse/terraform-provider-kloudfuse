@@ -52,6 +52,18 @@ const (
     }`
 )
 
+// checkOps checks the fake's writes, in order, as "op name" joined by commas.
+func checkOps(ums *fakeUMS, want string) resource.TestCheckFunc {
+	return func(*terraform.State) (err error) {
+		ums.withConfig(func() {
+			if got := strings.Join(ums.pipelinesState().ops, ","); got != want {
+				err = fmt.Errorf("writes %s, want %s", got, want)
+			}
+		})
+		return err
+	}
+}
+
 func checkPipelines(ums *fakeUMS, want string) resource.TestCheckFunc {
 	return func(*terraform.State) (err error) {
 		ums.withConfig(func() {
@@ -158,7 +170,16 @@ func TestLogPipelines_TagReadersThroughChanges(t *testing.T) {
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{Config: pipelinesConfig(ums.URL(), pipeWeb+","+pipeWebErrors+","+pipeHealth), Check: checkPipelines(ums, "web:true:v1\nweb-errors:true:v1\ndrop-health:true:v1")},
-			{Config: pipelinesConfig(ums.URL(), renamed+","+pipeWebErrors+","+pipeHealth), Check: checkPipelines(ums, "web2:true:v1\nweb-errors:true:v1\ndrop-health:true:v1")},
+			{
+				PreConfig: func() { ums.withConfig(func() { ums.pipelinesState().ops = nil }) },
+				Config:    pipelinesConfig(ums.URL(), renamed+","+pipeWebErrors+","+pipeHealth),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkPipelines(ums, "web2:true:v1\nweb-errors:true:v1\ndrop-health:true:v1"),
+					// web2 is created first (disabled); the reader is parked before its writer goes, and enabled
+					// after web2 is.
+					checkOps(ums, "create web2,enable=false web-errors,enable=false web,delete web,move web2,enable=true web2,enable=true web-errors"),
+				),
+			},
 			{Config: pipelinesConfig(ums.URL(), newWriter+","+renamed+","+pipeWebErrors+","+healthReadingT2), Check: checkPipelines(ums, "tagger:true:v1\nweb2:true:v1\nweb-errors:true:v1\ndrop-health:true:v2")},
 		},
 	})
@@ -188,7 +209,18 @@ func TestLogPipelines_PartialCreate(t *testing.T) {
 				ExpectError: regexp.MustCompile(`Failed to create pipeline "bad"`),
 			},
 			{
+				// What the failed create wrote is locked, and in state tainted: this apply replaces it.
+				PreConfig: func() {
+					ums.withConfig(func() {
+						if !ums.markers[client.ManagedTypeLogPipelines+"/default"] {
+							t.Errorf("the partial create isn't locked")
+						}
+					})
+				},
 				Config: pipelinesConfig(ums.URL(), pipeHealth+","+bad),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(pipelinesAddr, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					checkPipelines(ums, "drop-health:true:v1\nbad:true:v1"),
 					resource.TestCheckResourceAttr(pipelinesAddr, "managed", "true"),
@@ -219,14 +251,19 @@ func TestLogPipelines_ReadOnlyKeptRefusedFirst(t *testing.T) {
 				},
 				Config:      pipelinesConfig(ums.URL(), pipeHealth),
 				ExpectError: regexp.MustCompile(`Pipeline "drop-health" has rules`),
-				Check: func(*terraform.State) (err error) {
+			},
+			{
+				// A step's Check doesn't run when its apply fails as expected, so the failed apply's writes are
+				// checked here, before this step plans.
+				PreConfig: func() {
 					ums.withConfig(func() {
 						if ops := ums.pipelinesState().ops; len(ops) != 0 {
-							err = fmt.Errorf("writes before the refusal: %v", ops)
+							t.Errorf("writes before the refusal: %v", ops)
 						}
 					})
-					return err
 				},
+				Config:      pipelinesConfig(ums.URL(), pipeHealth),
+				ExpectError: regexp.MustCompile(`Pipeline "drop-health" has rules`),
 			},
 		},
 	})
@@ -343,6 +380,26 @@ func TestLogPipelines_Validation(t *testing.T) {
 		{"bad enum", `{ name = "a", rules = [{ set_log_level = { chain = [{ kind = "LOUD", value = "x" }] } }] }`, `must\s+be\s+one\s+of`},
 		// The core-field steps take only a chain: their tuning is kloudfuse_log_parser_settings'.
 		{"step without chain", `{ name = "a", rules = [{ set_timestamp = {} }] }`, `chain`},
+		{"empty chain", `{ name = "a", rules = [{ set_timestamp = { chain = [] } }] }`, `at\s+least\s+1`},
+		{"empty literal", `{ name = "a", rules = [{ set_source = { chain = [{ kind = "LITERAL", value = "" }] } }] }`, `Not a literal`},
+		{"spaced literal", `{ name = "a", rules = [{ set_source = { chain = [{ kind = "LITERAL", value = " x" }] } }] }`, `Not a literal`},
+		{"agent source literal", `{ name = "a", rules = [{ set_source = { chain = [{ kind = "LITERAL", value = "field" }] } }] }`, `AGENT_SOURCE`},
+		{"prefixed facet", `{ name = "a", rules = [{ set_log_level = { chain = [{ kind = "FACET", value = "@lvl" }] } }] }`, `without its`},
+		// What the server refuses or rewrites is caught before any write.
+		{"bad op", `{ name = "a", conditions = [{ matcher = "@a", op = "equals", value = "x" }], rules = [] }`, `must\s+be\s+one\s+of`},
+		{"alias op", `{ name = "a", conditions = [{ matcher = "@a", op = "not in", value = "x" }], rules = [] }`, `must\s+be\s+one\s+of`},
+		{"tag op", `{ name = "a", conditions = [{ matcher = "__kf_tags", op = "==", value = "x" }], rules = [] }`, `use in or !in`},
+		{"blank name", `{ name = "   ", rules = [] }`, `whitespace`},
+		{"spaced name", `{ name = "nginx ", rules = [] }`, `whitespace`},
+		{"long name", `{ name = "` + strings.Repeat("n", 257) + `", rules = [] }`, `length`},
+		{"reserved name", `{ name = "__PARSER_SETTINGS", rules = [] }`, `__parser_settings`},
+		{"set without value", `{ name = "a", rules = [{ transform = { op = "SET", target = "@b" } }] }`, `SET needs a value`},
+		{"from without regex", `{ name = "a", rules = [{ transform = { op = "SET", target = "@b", value = "x", from = "@c" } }] }`, `go together`},
+		{"bare target", `{ name = "a", rules = [{ transform = { op = "SET", target = "b", value = "x" } }] }`, `want #name`},
+		{"empty auto_extract", `{ name = "a", rules = [{ auto_extract = { message_keys = null } }] }`, `at least one argument`},
+		{"zero max_facets", `{ name = "a", rules = [{ logfmt = { max_facets = 0 } }] }`, `at least 1`},
+		{"two-char separator", `{ name = "a", rules = [{ auto_extract = { separators = ["=>"] } }] }`, `one\s+character`},
+		{"comma tag", `{ name = "a", rules = [{ add_tag = { tag = "a,b" } }] }`, `no comma`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{
@@ -360,6 +417,131 @@ func TestLogPipelines_Unavailable(t *testing.T) {
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps:                    []resource.TestStep{{Config: pipelinesConfig(ums.URL(), pipeHealth), PlanOnly: true, ExpectError: regexp.MustCompile(`logs stream\s+disabled`)}},
 	})
+}
+
+// TestLogPipelines_ServerNormalizes: values the server trims or lowercases on the way in read back as
+// configured, so a second apply writes nothing (no new version, no tag readers parked).
+func TestLogPipelines_ServerNormalizes(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := pipelinesConfig(ums.URL(), `
+    {
+      name        = "web"
+      description = <<-EOT
+        Parses nginx lines.
+      EOT
+      rules = [
+        { grok = { patterns = [" %%{WORD:w} "] }, description = "  first word  " },
+        { add_tag = { tag = " web " } },
+        { transform = { op = "SET", target = " @area", value = "x" } },
+      ]
+    }`+","+pipeWebErrors)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: checkPipelines(ums, "web:true:v1\nweb-errors:true:v1")},
+			{Config: cfg, PlanOnly: true},
+			{
+				PreConfig: func() { ums.withConfig(func() { ums.pipelinesState().ops = nil }) },
+				Config:    cfg,
+				Check:     resource.ComposeAggregateTestCheckFunc(checkPipelines(ums, "web:true:v1\nweb-errors:true:v1"), checkOps(ums, "")),
+			},
+		},
+	})
+}
+
+// TestLogPipelines_AutoExtractParked: an AUTO_EXTRACT whose pipeline's conditions read a label a step above
+// writes is refused by the server, so such a pipeline is parked while the list changes, as a tag reader is.
+// Updating the writer first, with the reader live, would fail on every apply (Ashish's case).
+func TestLogPipelines_AutoExtractParked(t *testing.T) {
+	ums := newFakeUMS(t)
+	pipes := func(writes, reads string) string {
+		return `
+    {
+      name  = "t"
+      rules = [{ transform = { op = "SET", target = "#` + writes + `", value = "x" } }]
+    },
+    {
+      name       = "ae"
+      conditions = [{ matcher = "#` + reads + `", op = "==", value = "v" }]
+      rules      = [{ auto_extract = { enabled = true } }]
+    }`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: pipelinesConfig(ums.URL(), pipes("a", "b")), Check: checkPipelines(ums, "t:true:v1\nae:true:v1")},
+			{
+				PreConfig: func() { ums.withConfig(func() { ums.pipelinesState().ops = nil }) },
+				Config:    pipelinesConfig(ums.URL(), pipes("b", "a")),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkPipelines(ums, "t:true:v2\nae:true:v2"),
+					checkOps(ums, "enable=false ae,update t,update ae,enable=true ae"),
+				),
+			},
+		},
+	})
+}
+
+// TestLogPipelines_CreatesFirst: a new pipeline the server refuses fails the apply before anything live
+// changes: no pipeline is disabled or deleted.
+func TestLogPipelines_CreatesFirst(t *testing.T) {
+	ums := newFakeUMS(t)
+	newOne := `
+    {
+      name  = "new"
+      rules = [{ add_tag = { tag = "n" } }]
+    }`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: pipelinesConfig(ums.URL(), pipeWeb+","+pipeWebErrors)},
+			{
+				PreConfig: func() {
+					ums.withConfig(func() {
+						ums.pipelinesState().ops = nil
+						ums.failConfigOps = map[string]int{"createParserPipeline": 1}
+					})
+				},
+				// web-errors goes and a pipeline is created: the create fails first.
+				Config:      pipelinesConfig(ums.URL(), pipeWeb+","+newOne),
+				ExpectError: regexp.MustCompile(`Failed to create pipeline "new"`),
+			},
+			{
+				PreConfig: func() {
+					ums.withConfig(func() {
+						if ops := ums.pipelinesState().ops; len(ops) != 0 {
+							t.Errorf("writes before the failed create: %v", ops)
+						}
+					})
+				},
+				Config: pipelinesConfig(ums.URL(), pipeWeb+","+newOne),
+				Check:  checkPipelines(ums, "web:true:v1\nnew:true:v1"),
+			},
+		},
+	})
+}
+
+// TestFakeLivePipelines: the fake checks disables and deletes against the live set, as the server does, so a
+// writer disabled or deleted above its reader is refused.
+func TestFakeLivePipelines(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() {
+		ums.pipelinesState().list = []*fakePipeline{
+			{ID: "w", Name: "writer", Enabled: true, Editable: true, Version: 1,
+				Rules: []fakePipelineRule{{Enabled: true, Input: "addTag", Args: map[string]any{"tag": "t"}}}},
+			{ID: "r", Name: "reader", Enabled: true, Editable: true, Version: 1,
+				Conditions: []client.ParserCondition{{Matcher: "__kf_tags", Op: "in", Value: "t"}}},
+		}
+	})
+	disable := rawConfigGraph(t, ums, `mutation($id: ID!) { setParserPipelineEnabled(id: $id, enabled: false) { version } }`, map[string]any{"id": "w"})
+	if !strings.Contains(disable, "no pipeline above it adds") {
+		t.Errorf("disabling the writer above its reader: %s", disable)
+	}
+	del := rawConfigGraph(t, ums, `mutation($id: ID!, $v: Int!) { deleteParserPipeline(id: $id, expectedVersion: $v) }`,
+		map[string]any{"id": "w", "expectedVersion": 1})
+	if !strings.Contains(del, "no pipeline above it adds") {
+		t.Errorf("deleting the writer above its reader: %s", del)
+	}
 }
 
 // # kloudfuse_log_parser_settings
@@ -420,9 +602,9 @@ func TestLogParserSettings_EveryKind(t *testing.T) {
     { truncate = { max_bytes = 0 } },
     { auto_extract = { enabled = true, kv = false, separators = ["="], value_terminators = [] } },
     { log_level = { level_sources = [{ kind = "AGENT" }, { kind = "FACET", name = "severity" }], words = [{ token = "oops", level = "ERROR" }], default_level = "WARN", lookahead_bytes = 80 } },
-    { conditions = [{ matcher = "#source", op = "==", value = "nginx" }], log_level = { words = [] } },
+    { conditions = [{ matcher = "#source", op = "==", value = "nginx" }], log_level = { default_level = "ERROR" } },
     { timestamp = { formats = ["yyyy-MM-dd HH:mm:ss"], timestamp_sources = ["MESSAGE", "INGEST"], max_past_ms = 0, max_cached_formats = 4 } },
-    { conditions = [{ matcher = "#source", op = "==", value = "app" }], timestamp = { formats = [] } },
+    { conditions = [{ matcher = "#source", op = "==", value = "app" }], timestamp = { max_future_ms = 0 } },
     { source = { default_source = "fallback" } },
     { limit_facets = { max = 40 } }`)
 	resource.UnitTest(t, resource.TestCase{
@@ -440,13 +622,161 @@ func TestLogParserSettings_EveryKind(t *testing.T) {
 
 func TestLogParserSettings_Validation(t *testing.T) {
 	ums := newFakeUMS(t)
-	for _, s := range []string{`{ conditions = [] }`, `{ truncate = { max_bytes = 1 }, limit_facets = { max = 1 } }`,
-		`{ log_level = {}, source = { default_source = "x" } }`} {
-		resource.UnitTest(t, resource.TestCase{
-			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-			Steps:                    []resource.TestStep{{Config: settingsConfig(ums.URL(), s), PlanOnly: true, ExpectError: regexp.MustCompile(`exactly one of truncate`)}},
+	for _, c := range []struct{ name, settings, want string }{
+		{"no kind", `{ conditions = [] }`, `exactly one of truncate`},
+		{"two kinds", `{ truncate = { max_bytes = 1 }, limit_facets = { max = 1 } }`, `exactly one of truncate`},
+		{"two new kinds", `{ log_level = {}, source = { default_source = "x" } }`, `exactly one of truncate`},
+		{"empty log_level", `{ log_level = { words = [] } }`, `at least one argument`},
+		{"empty timestamp", `{ timestamp = {} }`, `at least one argument`},
+		{"empty auto_extract", `{ auto_extract = {} }`, `at least one argument`},
+		{"named agent source", `{ log_level = { level_sources = [{ kind = "AGENT", name = "x" }] } }`, `takes no name`},
+		{"word twice", `{ log_level = { words = [{ token = "Oops", level = "ERROR" }, { token = "oops", level = "WARN" }] } }`, `Listed twice`},
+		{"spaced word", `{ log_level = { words = [{ token = "o ops", level = "ERROR" }] } }`, `no spaces`},
+		{"ingest not last", `{ timestamp = { timestamp_sources = ["INGEST", "MESSAGE"] } }`, `INGEST must be last`},
+		{"negative window", `{ timestamp = { max_past_ms = -1 } }`, `at least 0`},
+		{"blank source", `{ source = { default_source = " " } }`, `must not be empty`},
+		{"tag op", `{ conditions = [{ matcher = "__kf_tags", op = "==", value = "x" }], truncate = {} }`, `use in or !in`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+				Steps:                    []resource.TestStep{{Config: settingsConfig(ums.URL(), c.settings), PlanOnly: true, ExpectError: regexp.MustCompile(c.want)}},
+			})
 		})
 	}
+}
+
+// TestLogParserSettings_ServerNormalizes: a level word's token and a format read back as configured, though
+// the server lowercases and trims them.
+func TestLogParserSettings_ServerNormalizes(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := settingsConfig(ums.URL(), `
+    { log_level = { words = [{ token = "OOPS", level = "ERROR" }] } },
+    { timestamp = { formats = [" yyyy-MM-dd "] } }`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: resource.TestCheckResourceAttr(settingsAddr, "settings.0.log_level.words.0.token", "OOPS")},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+func TestLogParserSettings_RefusesExisting(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() {
+		ums.pipelinesState().settings = []client.ParserSettingInput{{Arguments: map[string]any{"truncate": map[string]any{}}}}
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      settingsConfig(ums.URL(), `{ truncate = { max_bytes = 1 } }`),
+			ExpectError: regexp.MustCompile(`There are 1 log parser setting\(s\)`),
+		}},
+	})
+}
+
+func TestLogParserSettings_Import(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() {
+		ums.pipelinesState().settings = []client.ParserSettingInput{
+			{Arguments: map[string]any{"truncate": map[string]any{"maxBytes": float64(1024)}}},
+			{Arguments: map[string]any{"source": map[string]any{"defaultSource": "app"}}},
+		}
+	})
+	cfg := settingsConfig(ums.URL(), `
+    { truncate = { max_bytes = 1024 } },
+    { source = { default_source = "app" } }`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg, ResourceName: settingsAddr, ImportState: true, ImportStateId: "nope", ExpectError: regexp.MustCompile(`Import with the ID "default"`)},
+			{
+				Config: cfg, ResourceName: settingsAddr, ImportState: true, ImportStateId: "default", ImportStatePersist: true,
+				ImportStateCheck: func(s []*terraform.InstanceState) error {
+					a := s[0].Attributes
+					for k, v := range map[string]string{"settings.#": "2", "settings.1.source.default_source": "app", "managed": "false"} {
+						if a[k] != v {
+							return fmt.Errorf("%s = %q, want %q", k, a[k], v)
+						}
+					}
+					return nil
+				},
+			},
+			{Config: cfg, Check: resource.TestCheckResourceAttr(settingsAddr, "managed", "true")},
+			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+func TestLogParserSettings_Lock(t *testing.T) {
+	ums := newFakeUMS(t)
+	uiWrite := func() string {
+		return rawConfigGraph(t, ums, `mutation($s: [ParserSettingInput!]!) { setParserSettings(settings: $s) { conditions { op } } }`,
+			map[string]any{"s": []any{}})
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if resp := uiWrite(); strings.Contains(resp, "errors") {
+				return fmt.Errorf("a UI write after destroy: %s", resp)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{{
+			Config: settingsConfig(ums.URL(), `{ truncate = { max_bytes = 1 } }`),
+			Check: func(*terraform.State) error {
+				if resp := uiWrite(); !strings.Contains(resp, client.ConfigGraphQLCodeManagedByTerraform) {
+					return fmt.Errorf("a UI write while managed: %s, want the lock's refusal", resp)
+				}
+				return nil
+			},
+		}},
+	})
+}
+
+func TestLogParserSettings_Unavailable(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.capsUnavailable = map[string]string{"kloudfuse_log_parser_settings": "logs stream disabled"}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      settingsConfig(ums.URL(), `{ truncate = { max_bytes = 1 } }`),
+			ExpectError: regexp.MustCompile(`kloudfuse_log_parser_settings isn't available`),
+		}},
+	})
+}
+
+// TestLogParserSettings_LostResponse: a create whose write committed but whose response was lost keeps the
+// settings in state (tainted) and locks them, so the next apply replaces them instead of refusing to create
+// over settings it wrote itself.
+func TestLogParserSettings_LostResponse(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := settingsConfig(ums.URL(), `{ truncate = { max_bytes = 1 } }`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				PreConfig:   func() { ums.withConfig(func() { ums.lostConfigOps = map[string]int{"setParserSettings": 1} }) },
+				Config:      cfg,
+				ExpectError: regexp.MustCompile(`response lost`),
+			},
+			{
+				PreConfig: func() {
+					ums.withConfig(func() {
+						if !ums.markers[client.ManagedTypeLogParserSettings+"/default"] {
+							t.Errorf("the written settings aren't locked")
+						}
+					})
+				},
+				Config: cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(settingsAddr, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.TestCheckResourceAttr(settingsAddr, "managed", "true"),
+			},
+		},
+	})
 }
 
 // TestLogPipelines_EveryRuleType round-trips every rule type, explicit zeros
@@ -466,9 +796,9 @@ func TestLogPipelines_EveryRuleType(t *testing.T) {
         { transform = { op = "RENAME", match = ["@/svc_(.*)/"], to = "@service_$1", keep_source = false } },
         { transform = { op = "REMOVE", except = ["@status"] } },
         { add_tag = { tag = "t" }, enabled = false, description = "off" },
-        { set_source = { chain = [{ kind = "LABEL", value = "app" }, { kind = "AGENT_SOURCE" }, { kind = "LITERAL", value = "" }] } },
+        { set_source = { chain = [{ kind = "LABEL", value = "app" }, { kind = "AGENT_SOURCE" }, { kind = "LITERAL", value = "fallback" }] } },
         { set_log_level = { chain = [{ kind = "FACET", value = "level" }] } },
-        { set_timestamp = { chain = [] } },
+        { set_timestamp = { chain = [{ kind = "FACET", value = "ts" }] } },
         { drop_log_line = {} },
       ]
     }`)

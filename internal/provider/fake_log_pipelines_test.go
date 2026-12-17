@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -119,7 +120,58 @@ func (s *fakePipelines) outputs() []any {
 	return out
 }
 
-// tagCheck is the reduced live-set check over list.
+// liveCheck is the reduced live-set check over list: a tag read above its writer, and an AUTO_EXTRACT whose
+// pipeline's conditions read a label or a facet a step above can change (the parser's checkEarlyFilters).
+func liveCheck(list []*fakePipeline) *configErr {
+	if e := tagCheck(list); e != nil {
+		return e
+	}
+	var above []fakePipelineRule
+	for _, p := range list {
+		if !p.Enabled {
+			continue
+		}
+		hasAE := slices.ContainsFunc(p.Rules, func(r fakePipelineRule) bool { return r.Enabled && r.Input == "autoExtract" })
+		for _, c := range p.Conditions {
+			for _, ref := range []string{c.Matcher, c.Value} {
+				if !hasAE || (!strings.HasPrefix(ref, "#") && !strings.HasPrefix(ref, "@")) {
+					continue
+				}
+				for _, r := range above {
+					if r.Enabled && r.writes(ref) {
+						return &configErr{msg: fmt.Sprintf("pipeline %q: action \"AUTO_EXTRACT\": its pipeline's condition %s "+
+							"is answered on the log as it arrived, but a rule above it can change what it reads", p.Name, ref),
+							code: "PIPELINE_COMPILE_FAILED"}
+					}
+				}
+			}
+		}
+		above = append(above, p.Rules...)
+	}
+	return nil
+}
+
+// writes reports whether r can change what ref (a "#label" or "@facet") reads: an extractor writes any facet,
+// SET_SOURCE the source label, and a TRANSFORM the names it sets, renames or removes.
+func (r fakePipelineRule) writes(ref string) bool {
+	switch r.Input {
+	case "grok", "dissect", "logfmt":
+		return strings.HasPrefix(ref, "@")
+	case "setSource":
+		return ref == "#source"
+	case "transform":
+		names := []any{r.Args["target"], r.Args["to"]}
+		for _, k := range []string{"match", "except"} {
+			if l, ok := r.Args[k].([]any); ok {
+				names = append(names, l...)
+			}
+		}
+		return slices.ContainsFunc(names, func(n any) bool { return n == ref })
+	}
+	return false
+}
+
+// tagCheck refuses a tag read above its writer.
 func tagCheck(list []*fakePipeline) *configErr {
 	added := map[string]bool{}
 	for _, p := range list {
@@ -164,7 +216,8 @@ func decodePipelineInput(vars map[string]any) (*fakePipeline, *configErr) {
 	if strings.TrimSpace(in.Name) == "" {
 		return nil, &configErr{msg: "name: must not be empty"}
 	}
-	p := &fakePipeline{Name: in.Name, Description: in.Description, Conditions: in.Conditions, Editable: true}
+	// The server trims names and descriptions.
+	p := &fakePipeline{Name: strings.TrimSpace(in.Name), Description: strings.TrimSpace(in.Description), Conditions: in.Conditions, Editable: true}
 	for i, r := range in.Rules {
 		if len(r.Arguments) != 1 {
 			return nil, &configErr{msg: fmt.Sprintf("rules[%d]: arguments must set exactly one rule type", i)}
@@ -176,10 +229,52 @@ func decodePipelineInput(vars map[string]any) (*fakePipeline, *configErr) {
 			if _, ok := v["chain"]; chainOnly[k] && (!ok || len(v) != 1) {
 				return nil, &configErr{msg: fmt.Sprintf("rules[%d]: %s takes only chain", i, k)}
 			}
-			p.Rules = append(p.Rules, fakePipelineRule{Enabled: r.Enabled, Description: r.Description, Input: k, Args: v})
+			if e := normalizeFakeArgs(k, v); e != nil {
+				return nil, &configErr{msg: fmt.Sprintf("rules[%d]: %s", i, e.msg)}
+			}
+			p.Rules = append(p.Rules, fakePipelineRule{Enabled: r.Enabled, Description: strings.TrimSpace(r.Description), Input: k, Args: v})
 		}
 	}
 	return p, nil
+}
+
+// normalizeFakeArgs stores a rule's arguments as the server does (steps.Encode): it trims grok patterns, a
+// tag and TRANSFORM's names, and refuses a chain with no steps or a literal that isn't one trimmed line.
+func normalizeFakeArgs(input string, args map[string]any) *configErr {
+	trim := func(k string) {
+		switch v := args[k].(type) {
+		case string:
+			args[k] = strings.TrimSpace(v)
+		case []any:
+			for i, e := range v {
+				if s, ok := e.(string); ok {
+					v[i] = strings.TrimSpace(s)
+				}
+			}
+		}
+	}
+	switch input {
+	case "grok":
+		trim("patterns")
+	case "addTag":
+		trim("tag")
+	case "transform":
+		for _, k := range []string{"target", "from", "to", "match", "except"} {
+			trim(k)
+		}
+	case "setSource", "setLogLevel", "setTimestamp":
+		chain, _ := args["chain"].([]any)
+		if len(chain) == 0 {
+			return &configErr{msg: "chain: name at least one step"}
+		}
+		for _, st := range chain {
+			m, _ := st.(map[string]any)
+			if v, _ := m["value"].(string); m["kind"] == "LITERAL" && (v == "" || v != strings.TrimSpace(v)) {
+				return &configErr{msg: fmt.Sprintf("chain: literal %q: not empty, no leading or trailing spaces", v)}
+			}
+		}
+	}
+	return nil
 }
 
 func (s *fakePipelines) nameTaken(name, except string) bool {
@@ -255,7 +350,7 @@ func init() {
 		}
 		p.ID, p.Enabled, p.Version = old.ID, old.Enabled, old.Version+1
 		next := append(append(append([]*fakePipeline{}, s.list[:i]...), p), s.list[i+1:]...)
-		if e := tagCheck(next); e != nil {
+		if e := liveCheck(next); e != nil {
 			return nil, e
 		}
 		s.list = next
@@ -285,7 +380,7 @@ func init() {
 			}
 		}
 		next := append(append(append([]*fakePipeline{}, rest[:at]...), p), rest[at:]...)
-		if e := tagCheck(next); e != nil {
+		if e := liveCheck(next); e != nil {
 			return nil, e
 		}
 		s.list = next
@@ -303,7 +398,7 @@ func init() {
 		}
 		was := p.Enabled
 		p.Enabled, _ = vars["enabled"].(bool)
-		if e := tagCheck(s.list); e != nil && p.Enabled {
+		if e := liveCheck(s.list); e != nil {
 			p.Enabled = was
 			return nil, e
 		}
@@ -322,7 +417,11 @@ func init() {
 		if v, _ := vars["expectedVersion"].(float64); int(v) != p.Version {
 			return nil, &configErr{msg: "the pipeline changed", code: "PIPELINE_CONFLICT"}
 		}
-		s.list = append(s.list[:i], s.list[i+1:]...)
+		next := append(append([]*fakePipeline{}, s.list[:i]...), s.list[i+1:]...)
+		if e := liveCheck(next); e != nil {
+			return nil, e
+		}
+		s.list = next
 		s.ops = append(s.ops, "delete "+p.Name)
 		return true, nil
 	})
@@ -342,9 +441,34 @@ func init() {
 			if len(st.Arguments) != 1 {
 				return nil, &configErr{msg: fmt.Sprintf("settings[%d]: set exactly one kind", i)}
 			}
-			for k := range st.Arguments {
+			for k, v := range st.Arguments {
 				if _, ok := fakeSettingOutputs[k]; !ok && k != "truncate" && k != "limitFacets" {
 					return nil, &configErr{msg: fmt.Sprintf("settings[%d]: unknown kind %q", i, k)}
+				}
+				args, _ := v.(map[string]any)
+				set := 0
+				for _, a := range args {
+					if l, ok := a.([]any); !ok || len(l) > 0 {
+						set++
+					}
+				}
+				if set == 0 && k != "truncate" {
+					return nil, &configErr{msg: fmt.Sprintf("settings[%d]: %s: set at least one argument", i, k)}
+				}
+				// The server lowercases a level word's token and trims formats.
+				if ws, ok := args["words"].([]any); ok {
+					for _, w := range ws {
+						if m, ok := w.(map[string]any); ok {
+							t, _ := m["token"].(string)
+							m["token"] = strings.ToLower(strings.TrimSpace(t))
+						}
+					}
+				}
+				if fs, ok := args["formats"].([]any); ok {
+					for j, f := range fs {
+						t, _ := f.(string)
+						fs[j] = strings.TrimSpace(t)
+					}
 				}
 			}
 		}

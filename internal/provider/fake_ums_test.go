@@ -124,6 +124,9 @@ type fakeUMS struct {
 	// passConfigOps lets the next n calls of a root field through before
 	// failConfigOps applies to it (to fail its second call, say).
 	passConfigOps map[string]int
+	// lostConfigOps makes the next n calls of a root field do their work and
+	// then answer with an error, as when a response is lost after a commit.
+	lostConfigOps map[string]int
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
