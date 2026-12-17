@@ -95,7 +95,7 @@ const (
 // share a field name with a different type, so one selection covers all.
 const ruleArgumentFields = `__typename
   ... on GrokArguments { patterns facet patternDefinitions { name pattern } }
-  ... on DissectArguments { tokenizer facet seekTo patternDefinitions { name pattern } }
+  ... on DissectArguments { tokenizer facet patternDefinitions { name pattern } }
   ... on LogfmtArguments { facet maxFacets }
   ... on AutoExtractArguments { enabled json logfmt kv typeDetection jsonDepth maxFacets maxLogLineLength separators valueTerminators expandMessage messageKeys }
   ... on TransformArguments { op target value from regex case ifAbsent match to keepSource except }
