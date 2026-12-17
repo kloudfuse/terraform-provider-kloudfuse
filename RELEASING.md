@@ -92,6 +92,18 @@ creates a **draft** GitHub release; a person checks it and publishes it.
   ```
 - **The release is already published:** don't move or reuse the tag; users
   and caches may already have it. Fix forward with the next patch version.
+  The one exception is a release no one outside Kloudfuse can have, because
+  the repository is private and the provider isn't on a registry yet (v0.1.0
+  before the public launch). That release may be re-tagged on a later commit:
+  update its CHANGELOG entry in place, then delete the release and the tag,
+  and tag and release again as in [Cutting a release](#cutting-a-release):
+  ```sh
+  gh release delete vX.Y.Z --yes
+  git push origin :refs/tags/vX.Y.Z && git tag -d vX.Y.Z
+  ```
+  The new build has different checksums, so anyone who ran `terraform init`
+  against the old one runs `terraform init -upgrade` to refresh
+  `.terraform.lock.hcl`.
 - **"GPG_PRIVATE_KEY is not set":** the secrets are missing. Only for a test
   build, the repository variable `ALLOW_UNSIGNED_RELEASE=true` builds an
   unsigned draft, titled UNSIGNED; never publish that one.
