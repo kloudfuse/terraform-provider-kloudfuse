@@ -117,3 +117,50 @@ resource "kloudfuse_lookup_table" "zones" {
   ]
   folder = local.logs_folder
 }
+
+# Log parser pipelines and the admin parser settings: each is one resource that
+# owns the whole install's list, so both are gated (variables.tf). Every
+# pipeline's conditions match a source that doesn't exist, so live logs are
+# untouched. The update stage renames the tag writer (deleted and created
+# again, its reader parked meanwhile), changes the reader's rule in place, and
+# adds a pipeline; the settings get a new level word and a SOURCE row.
+resource "kloudfuse_log_pipelines" "this" {
+  count = var.manage_log_pipelines ? 1 : 0
+  pipelines = concat(
+    [
+      {
+        name       = local.update ? "${local.p} tagger 2" : "${local.p} tagger"
+        conditions = [{ matcher = "#source", op = "==", value = "${local.p}-nowhere" }]
+        rules      = [{ add_tag = { tag = local.p } }]
+      },
+      {
+        name       = "${local.p} tag reader"
+        conditions = [{ matcher = "__kf_tags", op = "in", value = local.p }]
+        rules = [
+          { set_log_level = { chain = local.update ? [{ kind = "FACET", value = "severity" }, { kind = "LITERAL", value = "INFO" }] : [{ kind = "FACET", value = "severity" }] } },
+        ]
+      },
+    ],
+    local.update ? [{
+      name       = "${local.p} added"
+      conditions = [{ matcher = "#source", op = "==", value = "${local.p}-nowhere" }]
+      rules      = [{ grok = { patterns = ["%%{WORD:${local.p}_word}"] } }]
+    }] : [],
+  )
+}
+
+resource "kloudfuse_log_parser_settings" "this" {
+  count = var.manage_log_parser_settings ? 1 : 0
+  settings = concat(
+    [
+      {
+        conditions = [{ matcher = "#source", op = "==", value = "${local.p}-nowhere" }]
+        log_level  = { words = local.update ? [{ token = "${local.p}oops", level = "ERROR" }, { token = "${local.p}meh", level = "WARN" }] : [{ token = "${local.p}oops", level = "ERROR" }] }
+      },
+    ],
+    local.update ? [{
+      conditions = [{ matcher = "#source", op = "==", value = "${local.p}-nowhere" }]
+      source     = { default_source = "${local.p}-fallback" }
+    }] : [],
+  )
+}

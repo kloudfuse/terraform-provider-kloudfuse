@@ -124,6 +124,9 @@ type fakeUMS struct {
 	// passConfigOps lets the next n calls of a root field through before
 	// failConfigOps applies to it (to fail its second call, say).
 	passConfigOps map[string]int
+	// lostConfigOps makes the next n calls of a root field do their work and
+	// then answer with an error, as when a response is lost after a commit.
+	lostConfigOps map[string]int
 
 	// markers holds "Managed by Terraform" locks, keyed "type/name".
 	markers map[string]bool
@@ -1431,6 +1434,7 @@ var allResourceTypes = []struct{ typ, kind string }{
 	{"kloudfuse_rate_control_policy", "resource"},
 	{"kloudfuse_remap_config", "resource"},
 	{"kloudfuse_ingest_key", "resource"},
+	{"kloudfuse_log_pipelines", "resource"}, {"kloudfuse_log_parser_settings", "resource"},
 	{"kloudfuse_scheduled_search", "resource"}, {"kloudfuse_scheduled_view", "resource"},
 	{"kloudfuse_favorite_facet", "resource"},
 	{"kloudfuse_lookup_table", "resource"},
@@ -1792,6 +1796,7 @@ var fakeManagedTypes = map[string]bool{
 	client.ManagedTypeSLO:           true,
 	client.ManagedTypeDerivedMetric: true, client.ManagedTypeMetricShapingRule: true, client.ManagedTypeRateControlPolicy: true,
 	client.ManagedTypeRemapConfig: true, client.ManagedTypeIngestKey: true,
+	client.ManagedTypeLogPipelines: true, client.ManagedTypeLogParserSettings: true,
 	client.ManagedTypeScheduledSearch: true, client.ManagedTypeScheduledView: true,
 	client.ManagedTypeFavoriteFacet: true, client.ManagedTypeLookupTable: true,
 	client.ManagedTypeRumApplication: true, client.ManagedTypeRumCustomFacet: true,

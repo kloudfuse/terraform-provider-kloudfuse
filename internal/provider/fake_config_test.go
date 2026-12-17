@@ -124,6 +124,10 @@ func (f *fakeUMS) serveConfigGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, gerr := op(f, body.Variables, r.Header.Get(client.HeaderManagedBy) == "terraform")
+	if gerr == nil && f.lostConfigOps[root] > 0 {
+		f.lostConfigOps[root]--
+		gerr = &configErr{msg: "response lost"}
+	}
 	if gerr != nil {
 		e := map[string]any{"message": gerr.msg}
 		if gerr.code != "" {

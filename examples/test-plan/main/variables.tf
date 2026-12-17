@@ -74,6 +74,18 @@ variable "manage_remap" {
   default     = false
 }
 
+variable "manage_log_pipelines" {
+  description = "Terraform owns EVERY log parser pipeline: create is refused while the install has pipelines (import them first), destroy deletes them all."
+  type        = bool
+  default     = false
+}
+
+variable "manage_log_parser_settings" {
+  description = "Terraform owns the admin log parser settings: create is refused while the install has settings (import them first), destroy removes them all."
+  type        = bool
+  default     = false
+}
+
 variable "manage_rate_control" {
   description = "Terraform owns the EVENTS stream's rate control policy (create fails if it has one)."
   type        = bool
