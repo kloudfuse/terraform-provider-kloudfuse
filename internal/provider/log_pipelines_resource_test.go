@@ -934,7 +934,7 @@ func TestLogPipelines_EveryRuleType(t *testing.T) {
       description = "one of each"
       rules = [
         { grok = { patterns = ["%%{WORD:w}"], facet = "message", pattern_definitions = [{ name = "SVC", pattern = "[a-z]+" }] } },
-        { dissect = { tokenizer = "%%{a} %%{b}", seek_to = "] ", pattern_definitions = [] } },
+        { dissect = { tokenizer = "%%{a} %%{b}", pattern_definitions = [] } },
         { logfmt = { facet = "payload", max_facets = 50 } },
         { auto_extract = { enabled = true, kv = false, json_depth = 3, separators = ["=", ":"], value_terminators = [], message_keys = ["msg"] } },
         { transform = { op = "SET", target = "#svc", value = "$${@service}", if_absent = false, case = "LOWER" } },

@@ -146,7 +146,6 @@ var ruleTypes = []ruleType{
 		fields: []argField{
 			{tf: "tokenizer", api: "tokenizer", required: true, desc: "The dissect pattern, for example `%{client} - %{user}`. In HCL, write `%%{` for `%{`."},
 			{tf: "facet", api: "facet", desc: "The facet to read (bare name). Unset reads the log line."},
-			{tf: "seek_to", api: "seekTo", desc: "Start at the first occurrence of this text, which is kept."},
 			{tf: "pattern_definitions", api: "patternDefinitions", kind: argObjects, objFields: patternDefFields, serverDefault: true,
 				desc: "Types for `%{field|NAME}` in this rule's `tokenizer`: a name and its regular expression. Visible to this rule only."},
 		}},
