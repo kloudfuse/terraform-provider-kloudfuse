@@ -142,7 +142,7 @@ func (r *LogParserSettingsResource) Schema(ctx context.Context, req resource.Sch
 		"conditions": conditionsSchema("The conditions, ANDed, that select the logs the setting applies to. `[]` (the default) matches every log."),
 		"truncate": schema.SingleNestedAttribute{Optional: true, MarkdownDescription: "Cut the log line, before every pipeline.",
 			Attributes: map[string]schema.Attribute{
-				"max_bytes": schema.Int64Attribute{Optional: true, MarkdownDescription: "The most bytes a line keeps; 0 disables truncation.",
+				"max_bytes": schema.Int64Attribute{Optional: true, MarkdownDescription: "The most bytes a line keeps; 0 disables truncation. Unset (`truncate = {}`) is the built-in 100 KiB.",
 					Validators: []validator.Int64{int64validator.AtLeast(0)}},
 			}},
 		"limit_facets": schema.SingleNestedAttribute{Optional: true, MarkdownDescription: "Keep at most `max` facets, after every pipeline.",
@@ -190,10 +190,23 @@ func (r *LogParserSettingsResource) ValidateConfig(ctx context.Context, req reso
 	if resp.Diagnostics.HasError() || m.Settings.IsUnknown() || m.Settings.IsNull() {
 		return
 	}
+	// timestampSeen: a TIMESTAMP row came before; only the first, when it has no conditions, is the Default row.
+	timestampSeen := false
 	for i, e := range m.Settings.Elements() {
 		o, ok := e.(types.Object)
 		if !ok || o.IsUnknown() {
 			continue
+		}
+		if ts := tfObject(o.Attributes()["timestamp"]); !ts.IsNull() && !ts.IsUnknown() {
+			conds := tfList(o.Attributes()["conditions"])
+			defaultRow := !timestampSeen && (conds.IsNull() || len(conds.Elements()) == 0)
+			timestampSeen = true
+			for _, f := range []string{"max_cached_formats", "max_detection_events", "max_unproductive_scans"} {
+				if v := ts.Attributes()[f]; !defaultRow && !v.IsNull() && !v.IsUnknown() && !conds.IsUnknown() {
+					resp.Diagnostics.AddAttributeError(path.Root("settings").AtListIndex(i).AtName("timestamp").AtName(f),
+						"Default row only", f+" is the TIMESTAMP Default row's only: the first timestamp row, with no conditions.")
+				}
+			}
 		}
 		set, unknown := 0, false
 		for _, k := range settingKindAttrs() {

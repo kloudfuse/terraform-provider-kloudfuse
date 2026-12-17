@@ -482,6 +482,124 @@ func TestLogPipelines_AutoExtractParked(t *testing.T) {
 	})
 }
 
+// TestLogPipelines_FailedApplyRestoresParked: when a write after the parking fails, the parked tag reader is
+// enabled again, not left off until the next apply.
+func TestLogPipelines_FailedApplyRestoresParked(t *testing.T) {
+	ums := newFakeUMS(t)
+	changed := strings.Replace(pipeWeb, `name       = "web"`, `name        = "web"
+      description = "changed"`, 1)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: pipelinesConfig(ums.URL(), pipeWeb+","+pipeWebErrors)},
+			{
+				PreConfig: func() {
+					ums.withConfig(func() {
+						ums.pipelinesState().ops = nil
+						ums.failConfigOps = map[string]int{"updateParserPipeline": 1}
+					})
+				},
+				Config:      pipelinesConfig(ums.URL(), changed+","+pipeWebErrors),
+				ExpectError: regexp.MustCompile(`Failed to update pipeline "web"`),
+			},
+			{
+				PreConfig: func() {
+					ums.withConfig(func() {
+						if got := strings.Join(ums.pipelinesState().ops, ","); got != "enable=false web-errors,enable=true web-errors" {
+							t.Errorf("writes of the failed apply: %s", got)
+						}
+						if got := ums.pipelinesState().summary(); got != "web:true:v1\nweb-errors:true:v1" {
+							t.Errorf("after the failed apply:\n%s", got)
+						}
+					})
+				},
+				Config: pipelinesConfig(ums.URL(), changed+","+pipeWebErrors),
+				Check:  checkPipelines(ums, "web:true:v2\nweb-errors:true:v1"),
+			},
+		},
+	})
+}
+
+// TestLogPipelines_FailedApplyReportsLeftDisabled: a parked pipeline that can't be enabled again is named in an
+// error of its own.
+func TestLogPipelines_FailedApplyReportsLeftDisabled(t *testing.T) {
+	ums := newFakeUMS(t)
+	changed := strings.Replace(pipeWeb, `name       = "web"`, `name        = "web"
+      description = "changed"`, 1)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: pipelinesConfig(ums.URL(), pipeWeb+","+pipeWebErrors)},
+			{
+				// The parking disable passes; the update and the enable after it fail.
+				PreConfig: func() {
+					ums.withConfig(func() {
+						ums.passConfigOps = map[string]int{"setParserPipelineEnabled": 1}
+						ums.failConfigOps = map[string]int{"updateParserPipeline": 1, "setParserPipelineEnabled": 1}
+					})
+				},
+				Config:      pipelinesConfig(ums.URL(), changed+","+pipeWebErrors),
+				ExpectError: regexp.MustCompile(`Pipelines left disabled`),
+			},
+			{
+				PreConfig: func() {
+					ums.withConfig(func() {
+						if got := ums.pipelinesState().summary(); got != "web:true:v1\nweb-errors:false:v1" {
+							t.Errorf("after the failed apply:\n%s", got)
+						}
+					})
+				},
+				// The next successful apply enables it.
+				Config: pipelinesConfig(ums.URL(), changed+","+pipeWebErrors),
+				Check:  checkPipelines(ums, "web:true:v2\nweb-errors:true:v1"),
+			},
+		},
+	})
+}
+
+// TestLogPipelines_RefreshPastUnknownRuleType: a pipeline with a rule type this provider doesn't know warns on
+// refresh instead of failing it, so plan and destroy still work; writing over it is refused.
+func TestLogPipelines_RefreshPastUnknownRuleType(t *testing.T) {
+	ums := newFakeUMS(t)
+	future := []fakePipelineRule{{Enabled: true, Input: "future", Args: map[string]any{}}}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) (err error) {
+			ums.withConfig(func() {
+				if len(ums.pipelinesState().list) != 0 {
+					err = fmt.Errorf("after destroy:\n%s", ums.pipelinesState().summary())
+				}
+			})
+			return err
+		},
+		Steps: []resource.TestStep{
+			{Config: pipelinesConfig(ums.URL(), pipeHealth)},
+			{
+				// A pipeline made in the UI on a newer release: not in state, so the plan is still empty.
+				PreConfig: func() {
+					ums.withConfig(func() {
+						s := ums.pipelinesState()
+						s.list = append(s.list, &fakePipeline{ID: "new-1", Name: "from-a-newer-release", Editable: true, Version: 1, Rules: future})
+					})
+				},
+				Config:   pipelinesConfig(ums.URL(), pipeHealth),
+				PlanOnly: true,
+			},
+			{
+				// A managed pipeline gains one: the refresh keeps it as applied, and changing it is refused.
+				PreConfig: func() {
+					ums.withConfig(func() {
+						ums.pipelinesState().list[0].Rules = future
+						ums.pipelinesState().ops = nil
+					})
+				},
+				Config:      pipelinesConfig(ums.URL(), strings.Replace(pipeHealth, `"/healthz"`, `"/livez"`, 1)),
+				ExpectError: regexp.MustCompile(`Error running apply[\s\S]*Unknown rule type`),
+			},
+		},
+	})
+}
+
 // TestLogPipelines_CreatesFirst: a new pipeline the server refuses fails the apply before anything live
 // changes: no pipeline is disabled or deleted.
 func TestLogPipelines_CreatesFirst(t *testing.T) {
@@ -636,6 +754,8 @@ func TestLogParserSettings_Validation(t *testing.T) {
 		{"negative window", `{ timestamp = { max_past_ms = -1 } }`, `at least 0`},
 		{"blank source", `{ source = { default_source = " " } }`, `must not be empty`},
 		{"tag op", `{ conditions = [{ matcher = "__kf_tags", op = "==", value = "x" }], truncate = {} }`, `use in or !in`},
+		{"bound on a conditioned row", `{ timestamp = { formats = ["x"] } }, { conditions = [{ matcher = "#source", op = "==", value = "a" }], timestamp = { max_cached_formats = 1 } }`, `Default row only`},
+		{"bound on a later row", `{ timestamp = { formats = ["x"] } }, { timestamp = { max_detection_events = 1 } }`, `Default row only`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			resource.UnitTest(t, resource.TestCase{

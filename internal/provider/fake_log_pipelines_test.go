@@ -63,6 +63,8 @@ var fakeRuleOutputs = map[string]struct {
 	"setSource":    {"SET_SOURCE", "SetSourceArguments", map[string]any{"chain": []any{}}},
 	"setLogLevel":  {"SET_LOG_LEVEL", "SetLogLevelArguments", map[string]any{"chain": []any{}}},
 	"setTimestamp": {"SET_TIMESTAMP", "SetTimestampArguments", map[string]any{"chain": []any{}}},
+	// future is a rule type from a Kloudfuse release newer than the provider.
+	"future": {"FUTURE", "FutureArguments", nil},
 }
 
 // chainOnly are the core-field steps, which take only a chain: their tuning is the settings' (logs-parser-go

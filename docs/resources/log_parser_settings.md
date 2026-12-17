@@ -160,7 +160,7 @@ Optional:
 
 Optional:
 
-- `max_bytes` (Number) The most bytes a line keeps; 0 disables truncation.
+- `max_bytes` (Number) The most bytes a line keeps; 0 disables truncation. Unset (`truncate = {}`) is the built-in 100 KiB.
 
 ## Import
 

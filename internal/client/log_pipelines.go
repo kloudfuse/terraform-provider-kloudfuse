@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 )
 
 // config-mgmt-service's log parser pipelines and admin parser settings. Every
@@ -128,6 +129,11 @@ func (c *Client) ListParserPipelines(ctx context.Context) ([]ParserPipeline, err
 		all = append(all, page.Items...)
 		if page.NextCursor == nil || *page.NextCursor == "" {
 			return all, nil
+		}
+		// A page that adds nothing, or a cursor that doesn't move, would page forever: stop with an error
+		// rather than return part of the list, which an apply would read as pipelines gone.
+		if len(page.Items) == 0 || (cursor != nil && *page.NextCursor == *cursor) {
+			return nil, fmt.Errorf("the pipelines API's paging didn't advance (cursor %q after %d pipelines)", *page.NextCursor, len(all))
 		}
 		cursor = page.NextCursor
 	}

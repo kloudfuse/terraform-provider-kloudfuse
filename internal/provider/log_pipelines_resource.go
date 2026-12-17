@@ -525,7 +525,8 @@ func (r *LogPipelinesResource) Schema(ctx context.Context, req resource.SchemaRe
 			"creates new pipelines (disabled), disables pipelines from the bottom up, deletes, updates, moves them into order, " +
 			"then enables them from the top down. When the list changes, enabled pipelines whose conditions read a tag " +
 			"(`__kf_tags`), and those with an AUTO_EXTRACT rule whose conditions read a label or a facet, are disabled for " +
-			"the apply too: logs pass them by for those seconds.",
+			"the apply too: logs pass them by for those seconds. If the apply fails partway, they are enabled again; an error " +
+			"names any that can't be, which the next successful apply enables.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true, MarkdownDescription: "Always `" + logPipelinesID + "`, and the import ID.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
@@ -970,8 +971,13 @@ func priorByName(l types.List) map[string]types.Object {
 }
 
 // pipelinesValue is the server's pipelines as the pipelines attribute, keeping
-// the explicit zeros of prior (the configuration or the stored state).
-func pipelinesValue(have []client.ParserPipeline, prior types.List, diags *diag.Diagnostics) types.List {
+// the explicit zeros of prior (the configuration or the stored state). A
+// pipeline it can't show (a rule type this provider doesn't know, or a form the
+// API shows only read-only) is an error when strict; otherwise it is a warning,
+// and the pipeline keeps its element of prior, or is left out when prior has
+// none, so a refresh (and so plan and destroy) still works. apply refuses to
+// write over such a pipeline either way.
+func pipelinesValue(have []client.ParserPipeline, prior types.List, strict bool, diags *diag.Diagnostics) types.List {
 	byName := priorByName(prior)
 	elems := make([]attr.Value, 0, len(have))
 	for _, p := range have {
@@ -980,19 +986,35 @@ func pipelinesValue(have []client.ParserPipeline, prior types.List, diags *diag.
 			pr = types.ObjectNull(pipelineAttrTypes)
 		}
 		v, err := pipelineFromAPI(p, pr)
-		var unknown unknownRuleTypeError
-		switch {
-		case errors.As(err, &unknown):
-			diags.AddError("Unknown rule type", fmt.Sprintf("Pipeline %q has a %s rule, which this provider version "+
-				"doesn't know. Upgrade the Kloudfuse provider.", p.Name, unknown.typ))
-			return types.ListNull(pipelineObjType)
-		case err != nil:
-			diags.AddError("Pipeline can't be managed by Terraform", notEditableDetail(p.Name))
-			return types.ListNull(pipelineObjType)
+		if err != nil {
+			summary, detail := "Pipeline can't be managed by Terraform", notEditableDetail(p.Name)
+			var unknown unknownRuleTypeError
+			if errors.As(err, &unknown) {
+				summary, detail = "Unknown rule type", unknownRuleTypeDetail(p.Name, unknown.typ)
+			}
+			if strict {
+				diags.AddError(summary, detail)
+				return types.ListNull(pipelineObjType)
+			}
+			kept := "Terraform keeps it in state as last applied and won't change it."
+			if !ok {
+				kept = "It isn't in Terraform's state."
+			}
+			diags.AddWarning(summary, detail+" "+kept)
+			if ok {
+				elems = append(elems, pr)
+			}
+			continue
 		}
 		elems = append(elems, v)
 	}
 	return types.ListValueMust(pipelineObjType, elems)
+}
+
+// unknownRuleTypeDetail explains a pipeline with a rule type from a newer Kloudfuse release.
+func unknownRuleTypeDetail(name, typ string) string {
+	return fmt.Sprintf("Pipeline %q has a %s rule, which this provider version doesn't know. Upgrade the Kloudfuse "+
+		"provider to change the pipelines.", name, typ)
 }
 
 // notEditableDetail explains a pipeline the typed form can't show.
@@ -1077,12 +1099,16 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 	for _, p := range have {
 		names[p.ID] = p.Name
 	}
+	// parkedOff are the pipelines step 2 disabled only because they are parked. If a later write fails,
+	// they are enabled again, so a failed apply doesn't leave them off.
+	parkedOff := map[string]bool{}
 	fail := func(what string, err error) {
 		diags.AddError("Failed to "+what, pipelineWriteError(err, names, wantByName))
+		r.restoreParked(ctx, parkedOff, diags)
 	}
 	// 0. Plan the writes before making any: every rule has a type (validation skips one unknown at plan
-	// time), a kept pipeline must be editable, and whether the list changes at all decides which
-	// pipelines step 1 disables.
+	// time), a kept pipeline must be editable and have only rule types this provider knows, and whether
+	// the list changes at all decides which pipelines step 2 disables.
 	for _, w := range want {
 		for j, rule := range w.in.Rules {
 			if rule.Arguments == nil {
@@ -1111,6 +1137,11 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 		}
 		if !p.Editable {
 			diags.AddError("Pipeline can't be managed by Terraform", notEditableDetail(p.Name))
+			return
+		}
+		var unknown unknownRuleTypeError
+		if _, err := pipelineFromAPI(p, types.ObjectNull(pipelineAttrTypes)); errors.As(err, &unknown) {
+			diags.AddError("Unknown rule type", unknownRuleTypeDetail(p.Name, unknown.typ))
 			return
 		}
 		byName[strings.ToLower(p.Name)] = p
@@ -1146,12 +1177,16 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 	// 2. Disable, bottom up: pipelines to delete or to disable, and, when the list changes, the parked ones.
 	for _, p := range slices.Backward(have) {
 		wi, keep := wantByName[strings.ToLower(p.Name)]
-		off := !keep || !want[wi].enabled || (changes && parked(p, want[wi]))
+		park := keep && want[wi].enabled && changes && parked(p, want[wi])
+		off := !keep || !want[wi].enabled || park
 		if p.Enabled && off {
 			v, err := r.client.SetParserPipelineEnabled(ctx, p.ID, false)
 			if err != nil {
 				fail(fmt.Sprintf("disable pipeline %q", p.Name), err)
 				return
+			}
+			if park {
+				parkedOff[p.ID] = true
 			}
 			// Enabling doesn't version a pipeline today; carry the version it returns anyway.
 			p.Version = v
@@ -1193,7 +1228,7 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 	// 5. Move into order: each pipeline right after the one above it.
 	current, err := r.client.ListParserPipelines(ctx)
 	if err != nil {
-		diags.AddError("Failed to read the log pipelines", err.Error())
+		fail("read the log pipelines", err)
 		return
 	}
 	for i, id := range ids {
@@ -1221,6 +1256,35 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 				return
 			}
 		}
+	}
+}
+
+// restoreParked enables again, from the top down, the parked pipelines a failed apply disabled (ids), and
+// names any it can't in an error of their own: logs skip those until an apply succeeds. One may not come back while the live set
+// is half written, for one, a tag reader whose writer was already deleted.
+func (r *LogPipelinesResource) restoreParked(ctx context.Context, ids map[string]bool, diags *diag.Diagnostics) {
+	if len(ids) == 0 {
+		return
+	}
+	var left []string
+	current, err := r.client.ListParserPipelines(ctx)
+	if err != nil {
+		left = append(left, "(the list couldn't be read: "+err.Error()+")")
+	}
+	for _, p := range current {
+		if !ids[p.ID] || p.Enabled {
+			continue
+		}
+		if _, err := r.client.SetParserPipelineEnabled(ctx, p.ID, true); err != nil {
+			left = append(left, fmt.Sprintf("%q (%s)", p.Name, err))
+		}
+	}
+	clear(ids)
+	if len(left) > 0 {
+		diags.AddError("Pipelines left disabled",
+			fmt.Sprintf("The apply disabled these pipelines while it changed the list, and failed before enabling them; "+
+				"enabling them again failed too, so logs skip them until an apply succeeds, which enables them: %s.",
+				strings.Join(left, ", ")))
 	}
 }
 
@@ -1310,7 +1374,7 @@ func (r *LogPipelinesResource) keepPartialCreate(ctx context.Context, plan LogPi
 	}
 	var diags diag.Diagnostics
 	plan.ID = types.StringValue(logPipelinesID)
-	plan.Pipelines = pipelinesValue(have, plan.Pipelines, &diags)
+	plan.Pipelines = pipelinesValue(have, plan.Pipelines, true, &diags)
 	if diags.HasError() {
 		resp.Diagnostics.Append(diags...)
 		resp.Diagnostics.AddError("Pipelines were created",
@@ -1334,7 +1398,9 @@ func (r *LogPipelinesResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 	state.ID = types.StringValue(logPipelinesID)
-	state.Pipelines = pipelinesValue(have, state.Pipelines, &resp.Diagnostics)
+	// An import (no pipelines in state yet) must read the whole list; a refresh keeps working past a pipeline it
+	// can't show, so plan and destroy still do.
+	state.Pipelines = pipelinesValue(have, state.Pipelines, state.Pipelines.IsNull(), &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
