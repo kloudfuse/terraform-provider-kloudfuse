@@ -1,4 +1,4 @@
-## 1.0.0 (December 17, 2026)
+## 1.0.0 (December 18, 2026)
 
 First release. Requires Kloudfuse 4.4.1 or later, which includes the "Managed by Terraform" support in user-mgmt-service and the owning services; every run checks this and stops on an install without it.
 
