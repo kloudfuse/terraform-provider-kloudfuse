@@ -137,7 +137,7 @@ Required:
 Optional:
 
 - `facet` (String) The facet to read (bare name). Unset reads the log line.
-- `pattern_definitions` (Attributes List) Types for `%{field|NAME}`: a name and its regular expression. (see [below for nested schema](#nestedatt--pipelines--rules--dissect--pattern_definitions))
+- `pattern_definitions` (Attributes List) Types for `%{field|NAME}` in this rule's `tokenizer`: a name and its regular expression. Visible to this rule only. (see [below for nested schema](#nestedatt--pipelines--rules--dissect--pattern_definitions))
 
 <a id="nestedatt--pipelines--rules--dissect--pattern_definitions"></a>
 ### Nested Schema for `pipelines.rules.dissect.pattern_definitions`
@@ -163,7 +163,7 @@ Required:
 Optional:
 
 - `facet` (String) The facet to read (bare name). Unset reads the log line.
-- `pattern_definitions` (Attributes List) Named patterns, which every GROK rule of the pipeline can use. (see [below for nested schema](#nestedatt--pipelines--rules--grok--pattern_definitions))
+- `pattern_definitions` (Attributes List) Named patterns for this rule's `patterns`: a name and its regular expression. Visible to this rule only. (see [below for nested schema](#nestedatt--pipelines--rules--grok--pattern_definitions))
 
 <a id="nestedatt--pipelines--rules--grok--pattern_definitions"></a>
 ### Nested Schema for `pipelines.rules.grok.pattern_definitions`
