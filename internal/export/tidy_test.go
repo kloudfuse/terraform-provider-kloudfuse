@@ -1,0 +1,180 @@
+package export
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclwrite"
+)
+
+// Every reference names attributes the provider's schema has, so the table
+// can't drift from the resources.
+func TestReferencesMatchSchema(t *testing.T) {
+	s := providerSchemas()
+	for _, r := range references {
+		if !s[r.typ].attrs[r.attr] {
+			t.Errorf("%s has no attribute %s", r.typ, r.attr)
+		}
+		if !s[r.target].attrs[r.targetAttr] {
+			t.Errorf("%s has no attribute %s", r.target, r.targetAttr)
+		}
+	}
+	for typ, jf := range jsonFiles {
+		if !s[typ].attrs[jf.attr] {
+			t.Errorf("%s has no attribute %s", typ, jf.attr)
+		}
+	}
+	for _, l := range listers {
+		if _, ok := s[l.typ]; !ok {
+			t.Errorf("lister for %s, which the provider doesn't have", l.typ)
+		}
+	}
+}
+
+func parseBlock(t *testing.T, src string) (*hclwrite.File, *hclwrite.Block) {
+	t.Helper()
+	f, diags := hclwrite.ParseConfig([]byte(src), "", hcl.InitialPos)
+	if diags.HasErrors() {
+		t.Fatal(diags.Error())
+	}
+	return f, f.Body().Blocks()[0]
+}
+
+func TestStripDefaults(t *testing.T) {
+	f, b := parseBlock(t, `resource "kloudfuse_contact_point" "x" {
+  name         = "x"
+  mute_timings = []
+  routed       = null
+  integration {
+    disable_resolve_message = false
+    secure_settings         = null # sensitive
+    settings                = jsonencode({ url = "u" })
+    type                    = "webhook"
+  }
+  integration {
+    disable_resolve_message = true
+    settings                = "{}"
+    type                    = "email"
+  }
+}
+`)
+	stripDefaults(b.Body(), providerSchemas()["kloudfuse_contact_point"], "")
+	got := string(hclwrite.Format(f.Bytes()))
+	for _, gone := range []string{"mute_timings", "routed", "secure_settings", "disable_resolve_message = false", `settings                = "{}"`} {
+		if strings.Contains(got, gone) {
+			t.Errorf("%q should be stripped:\n%s", gone, got)
+		}
+	}
+	for _, kept := range []string{`name = "x"`, "disable_resolve_message = true", `jsonencode({ url = "u" })`} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("%q should stay:\n%s", kept, got)
+		}
+	}
+}
+
+func TestWriteReferences(t *testing.T) {
+	index := referenceIndex(map[string]map[string]any{
+		"kloudfuse_folder.sre":        {"uid": "sre-uid"},
+		"kloudfuse_mute_timing.night": {"name": "Nights"},
+	})
+	f, b := parseBlock(t, `resource "kloudfuse_dashboard" "d" {
+  folder = "sre-uid"
+}
+`)
+	writeReferences(b.Body(), "kloudfuse_dashboard", index)
+	if got := string(f.Bytes()); !strings.Contains(got, "folder = kloudfuse_folder.sre.uid") {
+		t.Errorf("got:\n%s", got)
+	}
+	// A value that isn't exported stays a literal; a set mixes both.
+	f, b = parseBlock(t, `resource "kloudfuse_contact_point" "c" {
+  mute_timings = ["Nights", "Weekends"]
+}
+`)
+	writeReferences(b.Body(), "kloudfuse_contact_point", index)
+	if got := string(hclwrite.Format(f.Bytes())); !strings.Contains(got, `mute_timings = [kloudfuse_mute_timing.night.name, "Weekends"]`) {
+		t.Errorf("got:\n%s", got)
+	}
+	f, b = parseBlock(t, `resource "kloudfuse_dashboard" "d" {
+  folder = "elsewhere"
+}
+`)
+	writeReferences(b.Body(), "kloudfuse_dashboard", index)
+	if got := string(f.Bytes()); !strings.Contains(got, `folder = "elsewhere"`) {
+		t.Errorf("got:\n%s", got)
+	}
+}
+
+func TestMoveJSONToFile(t *testing.T) {
+	dir := t.TempDir()
+	f, b := parseBlock(t, `resource "kloudfuse_dashboard" "d" {
+  config_json = jsonencode({ title = "T" })
+}
+`)
+	stored := `{"title":"T","uid":"d"}`
+	if err := moveJSONToFile(dir, b.Body(), "config_json", "dashboards", "d", stored); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(f.Bytes()); !strings.Contains(got, `config_json = file("${path.module}/dashboards/d.json")`) {
+		t.Errorf("got:\n%s", got)
+	}
+	// Byte for byte as stored: Terraform plans an update for anything else.
+	if b, _ := os.ReadFile(filepath.Join(dir, "dashboards", "d.json")); string(b) != stored {
+		t.Errorf("file = %q", b)
+	}
+	if err := moveJSONToFile(dir, b.Body(), "config_json", "dashboards", "d", "{not json"); err == nil {
+		t.Error("invalid JSON should fail")
+	}
+}
+
+func TestWithoutGeneratedComment(t *testing.T) {
+	_, b := parseBlock(t, "# __generated__ by Terraform from \"x\"\nresource \"kloudfuse_folder\" \"x\" {\n  title = \"X\" # keep me\n}\n")
+	got := string(withoutGeneratedComment(b).BuildTokens(nil).Bytes())
+	if strings.Contains(got, "__generated__") || !strings.Contains(got, "# keep me") {
+		t.Errorf("got:\n%s", got)
+	}
+}
+
+func TestFolderSet(t *testing.T) {
+	listed := []Object{
+		{Type: "kloudfuse_folder", ID: "team", Label: "Team"},
+		{Type: "kloudfuse_folder", ID: "oncall", Label: "On-call", Folder: "team"},
+		{Type: "kloudfuse_folder", ID: "deep", Label: "Deep", Folder: "oncall"},
+		{Type: "kloudfuse_folder", ID: "other", Label: "Other"},
+		{Type: "kloudfuse_dashboard", ID: "d1", Folder: "deep"},
+		{Type: "kloudfuse_dashboard", ID: "d2", Folder: "other"},
+		{Type: "kloudfuse_dashboard", ID: "d3"},
+		{Type: "kloudfuse_contact_point", ID: "cp"},
+	}
+	for _, c := range []struct {
+		folders []string
+		want    string
+	}{
+		{[]string{"Team/On-call"}, "oncall deep d1"},
+		{[]string{"team"}, "team oncall deep d1"},
+		{[]string{"/Other/ ", "deep"}, "deep other d1 d2"},
+	} {
+		set, err := folderSet(context.Background(), Config{Filter: Filter{Folders: c.folders}}, listed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, o := range listed {
+			if set.contains(o) {
+				got = append(got, o.ID)
+			}
+		}
+		if strings.Join(got, " ") != c.want {
+			t.Errorf("%v: got %v, want %s", c.folders, got, c.want)
+		}
+	}
+	if _, err := folderSet(context.Background(), Config{Filter: Filter{Folders: []string{"Nope"}}}, listed); err == nil {
+		t.Error("an unknown folder should fail")
+	}
+	if set, _ := folderSet(context.Background(), Config{}, listed); set != nil {
+		t.Error("no --folder, no set")
+	}
+}

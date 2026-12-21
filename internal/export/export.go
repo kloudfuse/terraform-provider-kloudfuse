@@ -101,7 +101,10 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	cfg.OutputDir = dir
 	res := &Result{Exported: map[string]int{}}
 
-	objs := discover(ctx, cfg, res)
+	objs, err := discover(ctx, cfg, res)
+	if err != nil {
+		return nil, err
+	}
 	if len(objs) == 0 {
 		logf(cfg, "No objects to export.")
 		return res, writeReport(cfg, res)
@@ -145,6 +148,17 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: o.Type, Object: o.Label, Detail: detail})
 	}
 	res.Problems = append(res.Problems, attentionNotes(objs, kept)...)
+
+	if len(kept) > 0 {
+		logf(cfg, "Tidying the configuration.")
+		planned, err := tf.plan(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("reading the imported values: %w", err)
+		}
+		if err := tidy(dir, objs, kept, planned); err != nil {
+			return nil, fmt.Errorf("tidying the configuration: %w", err)
+		}
+	}
 
 	var verifyErr error
 	if len(kept) > 0 && !cfg.SkipVerify {

@@ -19,6 +19,9 @@ type Filter struct {
 	// IDs, when set, limits the export to exactly these objects: resource
 	// type → import IDs.
 	IDs map[string][]string
+	// Folders, when set, limits the export to these folders, their
+	// subfolders, and the objects in them, by folder uid or title path.
+	Folders []string
 }
 
 func (f Filter) validate() error {

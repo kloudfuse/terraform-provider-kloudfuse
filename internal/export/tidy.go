@@ -1,0 +1,281 @@
+package export
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/hashicorp/hcl/v2/hclwrite"
+	tfjson "github.com/hashicorp/terraform-json"
+	"github.com/zclconf/go-cty/cty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
+)
+
+// reference says that typ's attr holds the value of target's targetAttr, so
+// tidying can write a reference instead of the literal.
+type reference struct {
+	typ, attr          string
+	target, targetAttr string
+}
+
+// references lists the attributes that name another exported object.
+// TestReferencesMatchSchema checks each against the provider's schema.
+var references = []reference{
+	{"kloudfuse_folder", "parent_folder_uid", "kloudfuse_folder", "uid"},
+	{"kloudfuse_dashboard", "folder", "kloudfuse_folder", "uid"},
+	{"kloudfuse_folder_permission", "folder_uid", "kloudfuse_folder", "uid"},
+	{"kloudfuse_contact_point", "mute_timings", "kloudfuse_mute_timing", "name"},
+}
+
+// jsonFiles lists the attributes whose JSON moves into a file of its own,
+// loaded with file(), by resource type: the directory it goes in.
+var jsonFiles = map[string]struct{ attr, dir string }{
+	"kloudfuse_dashboard": {"config_json", "dashboards"},
+}
+
+const generatedComment = "__generated__ by Terraform"
+
+// tidy rewrites the generated resources.tf into one file per area: it drops
+// null and default attributes, writes references to the other exported
+// objects instead of their IDs, and moves dashboard JSON into files. planned
+// holds the imported values, which the references and JSON come from.
+func tidy(dir string, objs []Object, kept map[string]bool, planned *tfjson.Plan) error {
+	src, err := os.ReadFile(filepath.Join(dir, resourcesFile))
+	if err != nil {
+		return err
+	}
+	f, diags := hclwrite.ParseConfig(src, resourcesFile, hcl.InitialPos)
+	if diags.HasErrors() {
+		return fmt.Errorf("reading %s: %s", resourcesFile, diags.Error())
+	}
+	values := plannedValues(planned)
+	refIndex := referenceIndex(values)
+	blocks := map[string]*hclwrite.Block{}
+	for _, b := range f.Body().Blocks() {
+		if b.Type() == "resource" && len(b.Labels()) == 2 {
+			blocks[b.Labels()[0]+"."+b.Labels()[1]] = b
+		}
+	}
+	schemas := providerSchemas()
+
+	files := map[string]*hclwrite.File{}
+	var order []string
+	for _, o := range objs {
+		addr := o.address()
+		b, ok := blocks[addr]
+		if !ok || !kept[addr] {
+			continue
+		}
+		rs := schemas[o.Type]
+		stripDefaults(b.Body(), rs, "")
+		writeReferences(b.Body(), o.Type, refIndex)
+		if jf, ok := jsonFiles[o.Type]; ok {
+			if err := moveJSONToFile(dir, b.Body(), jf.attr, jf.dir, o.Name, values[addr][jf.attr]); err != nil {
+				return fmt.Errorf("%s: %w", addr, err)
+			}
+		}
+		name := areaFile(o.Type)
+		out, ok := files[name]
+		if !ok {
+			out = hclwrite.NewEmptyFile()
+			files[name] = out
+			order = append(order, name)
+		} else {
+			out.Body().AppendNewline()
+		}
+		out.Body().AppendBlock(withoutGeneratedComment(b))
+	}
+	for _, name := range order {
+		if err := os.WriteFile(filepath.Join(dir, name), hclwrite.Format(files[name].Bytes()), 0o644); err != nil {
+			return err
+		}
+	}
+	return os.Remove(filepath.Join(dir, resourcesFile))
+}
+
+// plannedValues returns each resource's planned attribute values by address.
+func plannedValues(plan *tfjson.Plan) map[string]map[string]any {
+	out := map[string]map[string]any{}
+	if plan == nil || plan.PlannedValues == nil || plan.PlannedValues.RootModule == nil {
+		return out
+	}
+	for _, r := range plan.PlannedValues.RootModule.Resources {
+		out[r.Address] = r.AttributeValues
+	}
+	return out
+}
+
+// referenceIndex maps each reference target's value to the expression that
+// refers to it: "kloudfuse_folder" → "sre" → kloudfuse_folder.sre.uid.
+func referenceIndex(values map[string]map[string]any) map[string]map[string]hcl.Traversal {
+	out := map[string]map[string]hcl.Traversal{}
+	for _, ref := range references {
+		for addr, attrs := range values {
+			typ, name, ok := strings.Cut(addr, ".")
+			if !ok || typ != ref.target {
+				continue
+			}
+			v, ok := attrs[ref.targetAttr].(string)
+			if !ok || v == "" {
+				continue
+			}
+			key := ref.target + "." + ref.targetAttr
+			if out[key] == nil {
+				out[key] = map[string]hcl.Traversal{}
+			}
+			out[key][v] = hcl.Traversal{
+				hcl.TraverseRoot{Name: typ},
+				hcl.TraverseAttr{Name: name},
+				hcl.TraverseAttr{Name: ref.targetAttr},
+			}
+		}
+	}
+	return out
+}
+
+// stripDefaults removes the attributes that are null or hold the schema's
+// default, in body and its nested blocks.
+func stripDefaults(body *hclwrite.Body, rs resourceSchema, prefix string) {
+	for name, a := range body.Attributes() {
+		v, ok := literalValue(a)
+		if !ok {
+			continue
+		}
+		if v.IsNull() {
+			body.RemoveAttribute(name)
+			continue
+		}
+		if d, ok := rs.defaults[prefix+name]; ok && sameValue(v, d) {
+			body.RemoveAttribute(name)
+		}
+	}
+	for _, nb := range body.Blocks() {
+		stripDefaults(nb.Body(), rs, prefix+nb.Type()+".")
+	}
+}
+
+// literalValue evaluates an attribute whose expression is a literal: a
+// string, number, bool, null, or a tuple or object of them.
+func literalValue(a *hclwrite.Attribute) (cty.Value, bool) {
+	src := a.Expr().BuildTokens(nil).Bytes()
+	expr, diags := hclsyntax.ParseExpression(src, "", hcl.InitialPos)
+	if diags.HasErrors() {
+		return cty.NilVal, false
+	}
+	v, diags := expr.Value(nil)
+	if diags.HasErrors() || !v.IsWhollyKnown() {
+		return cty.NilVal, false
+	}
+	return v, true
+}
+
+// sameValue compares two values as JSON, so a tuple literal equals a list or
+// set default with the same elements.
+func sameValue(a, b cty.Value) bool {
+	ja, err := ctyjson.SimpleJSONValue{Value: a}.MarshalJSON()
+	if err != nil {
+		return false
+	}
+	jb, err := ctyjson.SimpleJSONValue{Value: b}.MarshalJSON()
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(ja, jb)
+}
+
+// writeReferences replaces typ's literal IDs of other exported objects with
+// references to them. A value that isn't exported stays a literal.
+func writeReferences(body *hclwrite.Body, typ string, index map[string]map[string]hcl.Traversal) {
+	for _, ref := range references {
+		if ref.typ != typ {
+			continue
+		}
+		a := body.GetAttribute(ref.attr)
+		if a == nil {
+			continue
+		}
+		v, ok := literalValue(a)
+		if !ok || v.IsNull() {
+			continue
+		}
+		targets := index[ref.target+"."+ref.targetAttr]
+		switch {
+		case v.Type() == cty.String:
+			if t, ok := targets[v.AsString()]; ok {
+				body.SetAttributeTraversal(ref.attr, t)
+			}
+		case v.Type().IsTupleType() || v.Type().IsListType() || v.Type().IsSetType():
+			var elems []hclwrite.Tokens
+			changed := false
+			for it := v.ElementIterator(); it.Next(); {
+				_, e := it.Element()
+				if e.Type() == cty.String {
+					if t, ok := targets[e.AsString()]; ok {
+						elems = append(elems, hclwrite.TokensForTraversal(t))
+						changed = true
+						continue
+					}
+				}
+				elems = append(elems, hclwrite.TokensForValue(e))
+			}
+			if changed {
+				body.SetAttributeRaw(ref.attr, hclwrite.TokensForTuple(elems))
+			}
+		}
+	}
+}
+
+// moveJSONToFile writes the attribute's planned JSON to <subdir>/<name>.json
+// and loads it with file() instead. The file holds the JSON exactly as
+// Kloudfuse stores it, not indented: Terraform compares the configured
+// string with the state byte for byte when planning, so reformatted JSON
+// would plan an update of each object (the provider's semantic equality
+// applies only when it reads or applies).
+func moveJSONToFile(dir string, body *hclwrite.Body, attr, subdir, name string, planned any) error {
+	s, ok := planned.(string)
+	if !ok || body.GetAttribute(attr) == nil {
+		return nil
+	}
+	if !json.Valid([]byte(s)) {
+		return fmt.Errorf("%s isn't JSON", attr)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, subdir), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, subdir, name+".json"), []byte(s), 0o644); err != nil {
+		return err
+	}
+	body.SetAttributeRaw(attr, exprTokens(fmt.Sprintf(`file("${path.module}/%s/%s.json")`, subdir, name)))
+	return nil
+}
+
+// exprTokens returns the tokens of an expression written as HCL source.
+func exprTokens(src string) hclwrite.Tokens {
+	f, diags := hclwrite.ParseConfig([]byte("x = "+src+"\n"), "", hcl.InitialPos)
+	if diags.HasErrors() {
+		panic(fmt.Sprintf("exprTokens(%q): %s", src, diags.Error()))
+	}
+	return f.Body().GetAttribute("x").Expr().BuildTokens(nil)
+}
+
+// withoutGeneratedComment returns a copy of b without Terraform's
+// "__generated__" comment lines.
+func withoutGeneratedComment(b *hclwrite.Block) *hclwrite.Block {
+	var keep hclwrite.Tokens
+	for _, t := range b.BuildTokens(nil) {
+		if t.Type == hclsyntax.TokenComment && strings.Contains(string(t.Bytes), generatedComment) {
+			continue
+		}
+		keep = append(keep, t)
+	}
+	f, diags := hclwrite.ParseConfig(keep.Bytes(), "", hcl.InitialPos)
+	if diags.HasErrors() || len(f.Body().Blocks()) != 1 {
+		return b
+	}
+	return f.Body().Blocks()[0]
+}

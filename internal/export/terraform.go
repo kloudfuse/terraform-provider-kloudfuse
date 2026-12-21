@@ -110,9 +110,8 @@ func planDiagnostics(out []byte) (byAddress map[string]string, general []string)
 	return byAddress, general
 }
 
-// verify plans the configuration and returns a problem for every change that
-// isn't an import with, at most, `managed` turning true.
-func (t *terraform) verify(ctx context.Context) ([]Problem, error) {
+// plan plans the configuration and returns the plan.
+func (t *terraform) plan(ctx context.Context) (*tfjson.Plan, error) {
 	planPath := filepath.Join(t.dir, ".kloudfuse-tf-export.plan")
 	defer func() { _ = os.Remove(planPath) }()
 	var stdout bytes.Buffer
@@ -128,11 +127,21 @@ func (t *terraform) verify(ctx context.Context) ([]Problem, error) {
 		if len(msgs) == 0 {
 			msgs = []string{err.Error()}
 		}
-		return nil, fmt.Errorf("terraform plan on the generated configuration: %s", strings.Join(msgs, "; "))
+		return nil, fmt.Errorf("terraform plan: %s", strings.Join(msgs, "; "))
 	}
 	plan, err := t.tf.ShowPlanFile(ctx, planPath)
 	if err != nil {
 		return nil, fmt.Errorf("terraform show: %w", err)
+	}
+	return plan, nil
+}
+
+// verify plans the configuration and returns a problem for every change that
+// isn't an import with, at most, the expected attribute changes.
+func (t *terraform) verify(ctx context.Context) ([]Problem, error) {
+	plan, err := t.plan(ctx)
+	if err != nil {
+		return nil, err
 	}
 	return unexpectedChanges(plan), nil
 }

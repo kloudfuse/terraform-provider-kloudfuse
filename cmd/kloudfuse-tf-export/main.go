@@ -55,6 +55,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		include    = fs.String("include", "", "comma-separated type.name patterns to export, such as 'kloudfuse_dashboard.*' (default: everything)")
 		exclude    = fs.String("exclude", "", "comma-separated type.name patterns to leave out")
 		idsFile    = fs.String("ids-file", "", `file of "<resource type> <import ID>" lines: export exactly these objects`)
+		folder     = fs.String("folder", "", "comma-separated folder uids or title paths (Team/On-call): export only these folders, their subfolders and the objects in them")
 		terraform  = fs.String("terraform", "terraform", "path to the terraform binary")
 		skipVerify = fs.Bool("skip-verify", false, "skip the final terraform plan check")
 		showVer    = fs.Bool("version", false, "print the version and exit")
@@ -109,7 +110,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	filter := export.Filter{Include: splitList(*include), Exclude: splitList(*exclude)}
+	filter := export.Filter{Include: splitList(*include), Exclude: splitList(*exclude), Folders: splitList(*folder)}
 	if *idsFile != "" {
 		f, err := os.Open(*idsFile)
 		if err != nil {
