@@ -133,12 +133,24 @@ func runExport(t *testing.T, f *fakeUMS, args ...string) exportRun {
 `, filepath.Join(bins, "mirror"))), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	tfPath, err := exec.LookPath("terraform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(work, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tfPath, filepath.Join(work, "bin", "terraform")); err != nil {
+		t.Fatal(err)
+	}
 	out := filepath.Join(work, "out")
 	cmd := exec.Command(filepath.Join(bins, "kloudfuse-tf-export"), append([]string{"--output-dir", out}, args...)...)
 	cmd.Dir = work
 	cmd.Env = append(os.Environ(),
 		"KLOUDFUSE_URL="+f.URL(),
-		"KLOUDFUSE_TOKEN=test-token",
+		// A trailing newline, as from a file-backed secret, is trimmed as
+		// the provider trims it.
+		"KLOUDFUSE_TOKEN=test-token\n",
 		"TF_CLI_CONFIG_FILE="+cliConfig,
 		"TF_IN_AUTOMATION=1",
 		"CHECKPOINT_DISABLE=1",
@@ -146,7 +158,7 @@ func runExport(t *testing.T, f *fakeUMS, args ...string) exportRun {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.Stdout = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	code := 0
 	if ee, ok := err.(*exec.ExitError); ok {
 		code = ee.ExitCode()
@@ -178,7 +190,9 @@ func seedExportFixtures(f *fakeUMS) {
 	n := f.notif()
 	n.integrations = append(n.integrations, &client.ContactPointIntegration{
 		UID: "pager-1", Name: "Pager duty", Type: "webhook",
-		Settings: map[string]any{"url": "https://hooks.example.com/pager"},
+		// A nested secret, which Grafana clears on an update.
+		Settings: map[string]any{"url": "https://hooks.example.com/pager",
+			"hmacConfig": map[string]any{"secret": "s3cr3t", "header": "X-Signature"}},
 	})
 }
 
@@ -229,6 +243,8 @@ func TestExport_EndToEnd(t *testing.T) {
 		"| `kloudfuse_contact_point` | Pager duty | Secrets can't be read back",
 		// The fake's contact points have no routes, so applying adds them.
 		"| `kloudfuse_contact_point` | kloudfuse_contact_point.pager_duty | Its route in the notification policy tree is missing",
+		"## Must fix before applying",
+		"| `kloudfuse_contact_point` | Pager duty | Add these secrets to the integration's `secure_settings` before applying: integration 1 (webhook): `hmacConfig.secret`.",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
@@ -244,7 +260,10 @@ func TestExport_Filters(t *testing.T) {
 	seedExportFixtures(f)
 
 	t.Run("include and exclude", func(t *testing.T) {
-		run := runExport(t, f, "--include", "kloudfuse_dashboard.*", "--exclude", "kloudfuse_dashboard.overview")
+		// A relative --terraform path is relative to where the command runs,
+		// not to the output directory Terraform runs in.
+		run := runExport(t, f, "--include", "kloudfuse_dashboard.*", "--exclude", "kloudfuse_dashboard.overview",
+			"--terraform", "./bin/terraform")
 		if run.code != 0 {
 			t.Fatalf("exit %d\n%s", run.code, run.stderr)
 		}

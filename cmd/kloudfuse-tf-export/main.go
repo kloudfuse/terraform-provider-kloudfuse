@@ -81,8 +81,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	url := os.Getenv("KLOUDFUSE_URL")
-	token := os.Getenv("KLOUDFUSE_TOKEN")
+	url := strings.TrimSpace(os.Getenv("KLOUDFUSE_URL"))
+	// The same normalization as the provider's, so a token that works for
+	// Terraform works here.
+	token, err := client.NormalizeToken(os.Getenv("KLOUDFUSE_TOKEN"))
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, "KLOUDFUSE_TOKEN:", err)
+		return 2
+	}
 	if url == "" || token == "" {
 		_, _ = fmt.Fprintln(stderr, "set KLOUDFUSE_URL and KLOUDFUSE_TOKEN to the install's URL and an admin token")
 		return 2
@@ -137,6 +143,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 			total += n
 		}
 		_, _ = fmt.Fprintf(stderr, "Exported %d objects to %s; %d entries in REPORT.md need a look.\n", total, *outDir, len(res.Problems))
+		mustFix := 0
+		for _, p := range res.Problems {
+			if p.Kind == export.MustFix {
+				mustFix++
+			}
+		}
+		if mustFix > 0 {
+			_, _ = fmt.Fprintf(stderr, "Warning: %d objects are under \"Must fix before applying\" in REPORT.md. Applying the configuration as generated would change them.\n", mustFix)
+		}
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "Error:", err)

@@ -215,3 +215,62 @@ func TestWriteProviderFile(t *testing.T) {
 		}
 	}
 }
+
+func TestNestedSecrets(t *testing.T) {
+	settings := map[string]any{
+		"url":      "[REDACTED]", // top level: Grafana keeps it
+		"password": "plain",
+		"http_config": map[string]any{
+			"oauth2": map[string]any{"client_secret": "[REDACTED]", "client_id": "id"},
+		},
+		"tlsConfig": map[string]any{"clientKey": "[REDACTED]"},
+	}
+	got := nestedSecrets(settings, "")
+	want := []string{"http_config.oauth2.client_secret", "tlsConfig.clientKey"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestAttentionNotes(t *testing.T) {
+	objs := []Object{
+		{Type: "kloudfuse_contact_point", Name: "a", Label: "A", MustFix: []string{"integration 1 (webhook): `hmacConfig.secret`"}},
+		{Type: "kloudfuse_contact_point", Name: "b", Label: "B"},
+		{Type: "kloudfuse_contact_point", Name: "c", Label: "C", MustFix: []string{"x"}}, // not exported
+	}
+	got := attentionNotes(objs, map[string]bool{"kloudfuse_contact_point.a": true, "kloudfuse_contact_point.b": true})
+	var kinds []string
+	for _, p := range got {
+		kinds = append(kinds, map[ProblemKind]string{MustFix: "mustfix", NeedsAttention: "attention"}[p.Kind]+" "+p.Object)
+	}
+	if !reflect.DeepEqual(kinds, []string{"mustfix A", "attention A", "attention B"}) {
+		t.Errorf("got %v", kinds)
+	}
+	if !strings.Contains(got[0].Detail, "`hmacConfig.secret`") || !strings.Contains(got[1].Detail, "top-level") {
+		t.Errorf("details: %q / %q", got[0].Detail, got[1].Detail)
+	}
+}
+
+// Skipped objects are named and filtered like the rest, and an ID the
+// patterns leave out isn't reported missing.
+func TestDiscoverSkipAndMissing(t *testing.T) {
+	all := []Object{
+		{Type: "kloudfuse_contact_point", ID: "Pager duty", Label: "Pager duty", Skip: "provisioned"},
+		{Type: "kloudfuse_dashboard", ID: "d1", Label: "Errors"},
+	}
+	assignNames(all)
+	var cp Object
+	for _, o := range all {
+		if o.Type == "kloudfuse_contact_point" {
+			cp = o
+		}
+	}
+	f := Filter{Include: []string{"kloudfuse_contact_point.pager_duty"}}
+	if !f.wants(cp.Type, cp.Name, cp.ID) {
+		t.Errorf("a skipped object matches by its resource name %q", cp.Name)
+	}
+	ids := Filter{IDs: map[string][]string{"kloudfuse_dashboard": {"d1", "gone"}}, Exclude: []string{"kloudfuse_dashboard.errors"}}
+	if got := ids.missingIDs(all); !reflect.DeepEqual(got, [][2]string{{"kloudfuse_dashboard", "gone"}}) {
+		t.Errorf("an excluded ID was found, so only gone is missing: %v", got)
+	}
+}

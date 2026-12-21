@@ -72,6 +72,8 @@ type ProblemKind int
 const (
 	// NotExported: the object exists but isn't in the configuration.
 	NotExported ProblemKind = iota
+	// MustFix: exported, but applying as generated would change the object.
+	MustFix
 	// NeedsAttention: exported, but a human should look before applying.
 	NeedsAttention
 	// PlanChange: the verify plan showed a change besides the import.

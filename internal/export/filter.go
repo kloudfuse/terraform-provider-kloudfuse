@@ -95,11 +95,11 @@ func matchAny(patterns []string, typ, name, id string) bool {
 	return false
 }
 
-// missingIDs returns the [type, id] pairs of the IDs filter that no picked
-// object has.
-func (f Filter) missingIDs(picked []Object) [][2]string {
+// missingIDs returns the [type, id] pairs of the IDs filter that no listed
+// object has. Objects the patterns leave out still count as found.
+func (f Filter) missingIDs(listed []Object) [][2]string {
 	found := map[string]bool{}
-	for _, o := range picked {
+	for _, o := range listed {
 		found[o.Type+"\x00"+o.ID] = true
 	}
 	var out [][2]string

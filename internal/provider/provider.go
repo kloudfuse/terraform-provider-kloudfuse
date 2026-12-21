@@ -4,8 +4,6 @@ import (
 	"context"
 	"os"
 	"strconv"
-	"strings"
-	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -146,19 +144,15 @@ func (p *KloudfuseProvider) Configure(ctx context.Context, req provider.Configur
 	resp.ResourceData = c
 }
 
-// normalizeToken trims surrounding whitespace, so token = file("token.txt")
-// with a trailing newline works, and rejects whitespace or control characters
-// inside the token, which would make every request fail with an invalid
-// header error. It returns a non-empty message when the token is invalid.
+// normalizeToken is client.NormalizeToken with a diagnostic message, empty
+// when the token is valid.
 func normalizeToken(token string) (string, string) {
-	token = strings.TrimSpace(token)
-	for _, r := range token {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return "", "The token contains whitespace or control characters. " +
-				"Check that it was copied whole and, when read from a file, that the file holds only the token."
-		}
+	t, err := client.NormalizeToken(token)
+	if err != nil {
+		return "", "The token contains whitespace or control characters. " +
+			"Check that it was copied whole and, when read from a file, that the file holds only the token."
 	}
-	return token, ""
+	return t, ""
 }
 
 func stringOrEnv(v types.String, env string) string {

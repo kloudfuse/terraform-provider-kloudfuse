@@ -20,6 +20,12 @@ type Object struct {
 	Label string
 	// Name is the resource name in its address, set by assignNames.
 	Name string
+	// Skip, when set, says why the object can't be exported; it goes in the
+	// report instead.
+	Skip string
+	// MustFix lists what has to be done before applying the generated
+	// configuration, or applying changes the object.
+	MustFix []string
 }
 
 func (o Object) address() string { return o.Type + "." + o.Name }
@@ -27,9 +33,8 @@ func (o Object) address() string { return o.Type + "." + o.Name }
 // lister lists every object of one resource type.
 type lister struct {
 	typ string
-	// list returns the objects, and problems for any it found but can't
-	// export.
-	list func(ctx context.Context, c *client.Client) ([]Object, []Problem, error)
+	// list returns every object, with Skip set on those it can't export.
+	list func(ctx context.Context, c *client.Client) ([]Object, error)
 }
 
 // listers covers the resource types the exporter supports, in the order
@@ -49,87 +54,109 @@ func SupportedTypes() []string {
 	return out
 }
 
-func listFolders(ctx context.Context, c *client.Client) ([]Object, []Problem, error) {
+func listFolders(ctx context.Context, c *client.Client) ([]Object, error) {
 	hits, err := c.ListFolders(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	out := make([]Object, 0, len(hits))
 	for _, h := range hits {
 		out = append(out, Object{Type: "kloudfuse_folder", ID: h.UID, Label: h.Title})
 	}
-	return out, nil, nil
+	return out, nil
 }
 
-func listDashboards(ctx context.Context, c *client.Client) ([]Object, []Problem, error) {
+func listDashboards(ctx context.Context, c *client.Client) ([]Object, error) {
 	hits, err := c.ListDashboards(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	out := make([]Object, 0, len(hits))
 	for _, h := range hits {
 		out = append(out, Object{Type: "kloudfuse_dashboard", ID: h.UID, Label: h.Title})
 	}
-	return out, nil, nil
+	return out, nil
 }
 
 // listContactPoints returns one object per contact point name; its
 // integrations share the name. Contact points provisioned from files can't be
-// changed through the API, so they're reported instead.
-func listContactPoints(ctx context.Context, c *client.Client) ([]Object, []Problem, error) {
+// changed through the API, so they're skipped.
+func listContactPoints(ctx context.Context, c *client.Client) ([]Object, error) {
 	all, err := c.ListAllContactPointIntegrations(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var out []Object
-	var problems []Problem
-	seen := map[string]bool{}
+	index := map[string]int{}
+	counts := map[string]int{}
 	for _, ci := range all {
-		if seen[ci.Name] {
-			continue
+		counts[ci.Name]++
+		i, seen := index[ci.Name]
+		if !seen {
+			i = len(out)
+			index[ci.Name] = i
+			out = append(out, Object{Type: "kloudfuse_contact_point", ID: ci.Name, Label: ci.Name})
 		}
-		seen[ci.Name] = true
 		if ci.Provenance == "file" {
-			problems = append(problems, Problem{Kind: NotExported, Type: "kloudfuse_contact_point", Object: ci.Name,
-				Detail: "It's provisioned from a file, so it can't be changed through the API."})
-			continue
+			out[i].Skip = "It's provisioned from a file, so it can't be changed through the API."
 		}
-		out = append(out, Object{Type: "kloudfuse_contact_point", ID: ci.Name, Label: ci.Name})
+		for _, path := range nestedSecrets(ci.Settings, "") {
+			out[i].MustFix = append(out[i].MustFix, fmt.Sprintf("integration %d (%s): `%s`", counts[ci.Name], ci.Type, path))
+		}
 	}
-	return out, problems, nil
+	return out, nil
+}
+
+// nestedSecrets returns the dotted paths of the redacted values inside
+// objects in settings. Grafana keeps a stored secret on an update only when
+// it's a top-level setting.
+func nestedSecrets(settings map[string]any, prefix string) []string {
+	var out []string
+	for _, k := range sortedTypes(settings) {
+		switch v := settings[k].(type) {
+		case string:
+			if prefix != "" && v == client.RedactedValue {
+				out = append(out, prefix+k)
+			}
+		case map[string]any:
+			out = append(out, nestedSecrets(v, prefix+k+".")...)
+		}
+	}
+	return out
 }
 
 // discover runs the listers the filter needs and returns the objects it
-// picks. A lister's error is reported, and the other types still export.
+// picks. Picked objects that can't be exported, and a lister's error, are
+// reported; the other types still export.
 func discover(ctx context.Context, cfg Config, res *Result) []Object {
-	var objs []Object
+	var all []Object
 	for _, l := range listers {
 		if !cfg.Filter.wantsType(l.typ) {
 			continue
 		}
 		logf(cfg, "Listing %s.", l.typ)
-		found, problems, err := l.list(ctx, cfg.Client)
+		found, err := l.list(ctx, cfg.Client)
 		if err != nil {
 			res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: l.typ,
 				Detail: fmt.Sprintf("Listing failed: %v", err)})
 			continue
 		}
-		for _, p := range problems {
-			if cfg.Filter.wants(l.typ, p.Object, p.Object) {
-				res.Problems = append(res.Problems, p)
-			}
-		}
-		objs = append(objs, found...)
+		all = append(all, found...)
 	}
 	// Names first, so the filter can match them.
-	assignNames(objs)
-	picked := objs[:0]
-	for _, o := range objs {
-		if cfg.Filter.wants(o.Type, o.Name, o.ID) {
-			picked = append(picked, o)
+	assignNames(all)
+	var picked []Object
+	for _, o := range all {
+		if !cfg.Filter.wants(o.Type, o.Name, o.ID) {
+			continue
 		}
+		if o.Skip != "" {
+			res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: o.Type, Object: o.Label, Detail: o.Skip})
+			continue
+		}
+		picked = append(picked, o)
 	}
-	for _, missing := range cfg.Filter.missingIDs(picked) {
+	for _, missing := range cfg.Filter.missingIDs(all) {
 		res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: missing[0], Object: missing[1],
 			Detail: "It's in the IDs file, but the install has no such object, or the token can't see it."})
 	}
@@ -201,10 +228,16 @@ func attentionNotes(objs []Object, kept map[string]bool) []Problem {
 		if !kept[o.address()] {
 			continue
 		}
+		if len(o.MustFix) > 0 {
+			out = append(out, Problem{Kind: MustFix, Type: o.Type, Object: o.Label,
+				Detail: "Add these secrets to the integration's `secure_settings` before applying: " +
+					strings.Join(o.MustFix, "; ") + ". Grafana clears a secret inside an object when the contact " +
+					"point is updated, and applying updates it, so without them the secret is lost."})
+		}
 		if o.Type == "kloudfuse_contact_point" {
 			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label,
-				Detail: "Secrets can't be read back, so `secure_settings` is empty. Applying keeps the secrets it has; " +
-					"add `secure_settings` to manage them with Terraform."})
+				Detail: "Secrets can't be read back, so `secure_settings` is empty. Applying keeps the top-level " +
+					"secrets it has, such as a webhook URL or a token; add `secure_settings` to manage them with Terraform."})
 		}
 	}
 	return out

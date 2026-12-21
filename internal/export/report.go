@@ -35,6 +35,7 @@ func writeReport(cfg Config, res *Result) error {
 		lead  string
 	}{
 		{PlanChange, "Plan changes", "`terraform plan` on this configuration changes more than the imports. Fix these before applying."},
+		{MustFix, "Must fix before applying", "Applying the configuration as generated would change these objects."},
 		{NeedsAttention, "Needs attention before applying", ""},
 		{NotExported, "Not exported", "These exist on the install but aren't in this configuration."},
 	}

@@ -38,6 +38,11 @@ func newTerraform(ctx context.Context, cfg Config) (*terraform, error) {
 	if err != nil {
 		return nil, fmt.Errorf("can't find terraform (%s): install Terraform %s or later, or pass --terraform: %w", bin, minTerraform, err)
 	}
+	// Terraform runs in the output directory, so a relative path has to be
+	// made absolute first.
+	if path, err = filepath.Abs(path); err != nil {
+		return nil, err
+	}
 	tf, err := tfexec.NewTerraform(cfg.OutputDir, path)
 	if err != nil {
 		return nil, err
