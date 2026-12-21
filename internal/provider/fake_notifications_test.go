@@ -467,6 +467,12 @@ func (n *fakeNotifications) muteTimingUsed(name string) bool {
 
 func (n *fakeNotifications) serveMuteTimings(w http.ResponseWriter, r *http.Request, seg []string) {
 	switch {
+	case len(seg) == 0 && r.Method == http.MethodGet:
+		out := []client.MuteTiming{}
+		for _, name := range sortedKeys(n.muteTimings) {
+			out = append(out, n.muteTimings[name])
+		}
+		writeJSON(w, http.StatusOK, out)
 	case len(seg) == 0 && r.Method == http.MethodPost:
 		var mt client.MuteTiming
 		if !decodeBody(r, &mt) || mt.Name == "" {

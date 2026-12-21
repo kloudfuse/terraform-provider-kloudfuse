@@ -270,7 +270,7 @@ func TestExport_EndToEnd(t *testing.T) {
 		"| `kloudfuse_dashboard` | 3 |",
 		"| `kloudfuse_folder` | 2 |",
 		"## Needs attention before applying",
-		"| `kloudfuse_contact_point` | Pager duty | Secrets can't be read back",
+		"| `kloudfuse_contact_point` | all 2 | Secrets can't be read back",
 		// The fake's contact points have no routes, so applying adds them.
 		"| `kloudfuse_contact_point` | kloudfuse_contact_point.pager_duty | Its route in the notification policy tree is missing",
 		"## Must fix before applying",
@@ -328,8 +328,9 @@ func TestExport_Filters(t *testing.T) {
 			t.Fatalf("exit %d\n%s", run.code, run.stderr)
 		}
 		imports := run.file(t, "imports.tf")
-		if strings.Count(imports, "import {") != 2 || !strings.Contains(imports, `id = "sre"`) || !strings.Contains(imports, `id = "sre-errors"`) {
-			t.Errorf("want the SRE folder and its dashboard only:\n%s", imports)
+		if strings.Count(imports, "import {") != 3 || !strings.Contains(imports, "to = kloudfuse_folder.sre") ||
+			!strings.Contains(imports, "to = kloudfuse_folder_permission.sre") || !strings.Contains(imports, `id = "sre-errors"`) {
+			t.Errorf("want the SRE folder, its permissions and its dashboard only:\n%s", imports)
 		}
 		// Only folders were requested, so the dashboard references its folder.
 		if d := run.file(t, "dashboards.tf"); !strings.Contains(d, "kloudfuse_folder.sre.uid") {
@@ -380,6 +381,123 @@ func TestExport_ImportFailure(t *testing.T) {
 	}
 	report := run.file(t, "REPORT.md")
 	for _, want := range []string{"| `kloudfuse_dashboard` | 3 |", "## Not exported", "| `kloudfuse_dashboard` | Vanished |"} {
+		if !strings.Contains(report, want) {
+			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
+		}
+	}
+}
+
+// seedAccessAndAlertingFixtures gives the fake one of each access and
+// alerting object: a policy mapped to a team and a user, the team with that
+// user as a member, a service account with a token, query priority rows on
+// the team, a mute timing, a message template, and an alert written by the
+// alert editor (firebird's threshold_basic fixture) in the SRE folder,
+// notifying an "oncall" contact point.
+func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
+	t.Helper()
+	f.setPolicy(client.Policy{Name: "readers", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs"}}}})
+	f.createTeam("payments", "payments@example.com")
+	f.addUser("Ana@example.com")
+	f.addTeamMember("payments", "ana@example.com", "Member")
+	f.addMapping("readers", "payments")
+	f.addUserMapping("readers", "ana@example.com")
+	f.addSA("ci")
+	f.addToken("ci", "deploy", 0)
+	f.mu.Lock()
+	f.qp[client.EntityTypeTeam+"|payments"] = client.QuerySlots{
+		client.QueryClassInteractive: {"*": qslot("high", 60000)},
+	}
+	f.mu.Unlock()
+
+	b, err := os.ReadFile(filepath.Join("..", "alerts", "testdata", "firebird", "threshold_basic.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Expected struct {
+			Main client.AlertRule `json:"main"`
+		} `json:"expected"`
+	}
+	if err := json.Unmarshal(b, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	rule := fixture.Expected.Main
+	rule["uid"], rule["folderUID"], rule["ruleGroup"] = "cpu-alert", "sre", "tf_cpu-alert"
+	f.withNotif(func(n *fakeNotifications) {
+		n.integrations = append(n.integrations, &client.ContactPointIntegration{
+			UID: "oncall-1", Name: "oncall", Type: "email", Settings: map[string]any{"addresses": "oncall@example.com"},
+		})
+		n.muteTimings["Nights"] = client.MuteTiming{Name: "Nights", TimeIntervals: []client.TimeInterval{{
+			Times: []client.TimeRange{{StartTime: "22:00", EndTime: "23:59"}},
+		}}}
+		n.templates["tmpl-footer"] = &client.TemplateGroup{
+			Metadata: client.TemplateMetadata{Name: "tmpl-footer", ResourceVersion: "1"},
+			Spec:     client.TemplateSpec{Title: "footer", Content: `{{ define "footer" }}Kloudfuse{{ end }}`},
+		}
+		n.rules = append(n.rules, rule)
+		n.alerts().intervals[alertGroupKey{"sre", "tf_cpu-alert"}] = 60
+	})
+}
+
+func TestExport_AccessAndAlerting(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	seedAccessAndAlertingFixtures(t, f)
+
+	run := runExport(t, f)
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s\nREPORT.md:\n%s", run.code, run.stderr, run.file(t, "REPORT.md"))
+	}
+	imports := run.file(t, "imports.tf")
+	for _, want := range []string{
+		`id = "readers"`,
+		`id = "payments"`,
+		`id = "ana@example.com"`,
+		`id = "ci"`,
+		`id = "ci/deploy"`,
+		`id = "team/payments"`,
+		`id = "class-defaults"`,
+		"to = kloudfuse_folder_permission.sre",
+		`id = "cpu-alert"`,
+		`id = "Nights"`,
+		`id = "footer"`,
+	} {
+		if !strings.Contains(imports, want) {
+			t.Errorf("imports.tf lacks %q:\n%s", want, imports)
+		}
+	}
+	access := run.file(t, "access.tf")
+	alerting := run.file(t, "alerting.tf")
+	for file, wants := range map[string][]string{
+		access: {
+			"members  = [kloudfuse_user.ana_example_com.email]",
+			"policies = [kloudfuse_policy.readers.name]",
+			"service_account = kloudfuse_service_account.ci.name",
+			"entity_name = kloudfuse_team.payments.name",
+		},
+		alerting: {
+			"folder         = kloudfuse_folder.sre.uid",
+			"contact_points = [kloudfuse_contact_point.oncall.name]",
+			`resource "kloudfuse_mute_timing" "nights"`,
+			`resource "kloudfuse_message_template" "footer"`,
+		},
+		run.file(t, "install.tf"): {`resource "kloudfuse_query_class_defaults" "class_defaults"`},
+		run.file(t, "folders.tf"): {"folder_uid = kloudfuse_folder.sre.uid"},
+	} {
+		for _, want := range wants {
+			if !strings.Contains(file, want) {
+				t.Errorf("lacks %q:\n%s", want, file)
+			}
+		}
+	}
+	report := run.file(t, "REPORT.md")
+	for _, want := range []string{
+		"| `kloudfuse_alert` | 1 |",
+		"| `kloudfuse_query_class_defaults` | class defaults | Install-wide",
+		"| `kloudfuse_team` | all 1 | Applying makes Terraform own each team's `members`",
+		"| `kloudfuse_service_account_token` | all 1 | A token's key can't be read back",
+	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
 		}

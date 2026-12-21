@@ -264,11 +264,18 @@ func TestAttentionNotes(t *testing.T) {
 	for _, p := range got {
 		kinds = append(kinds, map[ProblemKind]string{MustFix: "mustfix", NeedsAttention: "attention"}[p.Kind]+" "+p.Object)
 	}
-	if !reflect.DeepEqual(kinds, []string{"mustfix A", "attention A", "attention B"}) {
+	// Must-fix per object; the type's note once, for both exported objects.
+	if !reflect.DeepEqual(kinds, []string{"mustfix A", "attention all 2"}) {
 		t.Errorf("got %v", kinds)
 	}
 	if !strings.Contains(got[0].Detail, "`hmacConfig.secret`") || !strings.Contains(got[1].Detail, "top-level") {
 		t.Errorf("details: %q / %q", got[0].Detail, got[1].Detail)
+	}
+	// An install-wide resource gets its own note.
+	got = attentionNotes([]Object{{Type: "kloudfuse_query_class_defaults", Name: "class_defaults", Label: "class defaults"}},
+		map[string]bool{"kloudfuse_query_class_defaults.class_defaults": true})
+	if len(got) != 1 || !strings.Contains(got[0].Detail, "exactly one Terraform configuration") {
+		t.Errorf("got %v", got)
 	}
 }
 

@@ -22,6 +22,9 @@ func TestReferencesMatchSchema(t *testing.T) {
 		if !s[r.target].attrs[r.targetAttr] {
 			t.Errorf("%s has no attribute %s", r.target, r.targetAttr)
 		}
+		if r.whenAttr != "" && !s[r.typ].attrs[r.whenAttr] {
+			t.Errorf("%s has no attribute %s", r.typ, r.whenAttr)
+		}
 	}
 	for typ, jf := range jsonFiles {
 		if !s[typ].attrs[jf.attr] {
