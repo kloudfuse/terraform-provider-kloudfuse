@@ -179,20 +179,154 @@ func TestPlanDiagnostics(t *testing.T) {
 
 func TestPrepareDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "out")
-	if _, err := prepareDir(dir, false); err != nil {
+	abs, err := checkDir(dir, false)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(abs); !os.IsNotExist(err) {
+		t.Error("checkDir creates nothing")
+	}
+	if err := prepareDir(abs, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(abs, markerFile)); err != nil {
+		t.Errorf("prepareDir should leave the marker: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "x.tf"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepareDir(dir, false); err == nil || !strings.Contains(err.Error(), "--clobber") {
-		t.Errorf("a non-empty directory needs --clobber: %v", err)
+	// A previous export: replaced only with --clobber.
+	if _, err := checkDir(dir, false); err == nil || !strings.Contains(err.Error(), "--clobber") {
+		t.Errorf("a previous export needs --clobber: %v", err)
 	}
-	if _, err := prepareDir(dir, true); err != nil {
+	if _, err := checkDir(dir, true); err != nil {
 		t.Fatal(err)
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-		t.Errorf("--clobber should empty it: %v", entries)
+	if err := prepareDir(abs, true); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != markerFile {
+		t.Errorf("prepareDir should empty it but for the marker: %v", entries)
+	}
+
+	// Any other non-empty directory is left alone, even with --clobber.
+	other := t.TempDir()
+	if err := os.Mkdir(filepath.Join(other, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, clobber := range []bool{false, true} {
+		if _, err := checkDir(other, clobber); err == nil || !strings.Contains(err.Error(), "isn't a previous export") {
+			t.Errorf("clobber=%v: %v", clobber, err)
+		}
+		if err := prepareDir(other, clobber); err == nil {
+			t.Errorf("clobber=%v: prepareDir emptied a directory that isn't an export", clobber)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(other, ".git")); err != nil {
+		t.Errorf(".git was removed: %v", err)
+	}
+}
+
+func TestKeepStoredStrings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), resourcesFile)
+	src := `resource "kloudfuse_dashboard" "d" {
+  config_json = jsonencode({ schemaVersion = 30, alpha = 0.5 })
+  folder      = "x"
+}
+
+resource "kloudfuse_contact_point" "c" {
+  name = "c"
+  integration {
+    settings = jsonencode({ n = 30 })
+    type     = "webhook"
+  }
+  integration {
+    settings = jsonencode({ ok = true })
+    type     = "email"
+  }
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imp := &tfjson.Importing{ID: "x"}
+	plan := &tfjson.Plan{ResourceChanges: []*tfjson.ResourceChange{
+		{Address: "kloudfuse_dashboard.d", Change: &tfjson.Change{Importing: imp,
+			Before: map[string]any{"config_json": `{"alpha":5e-1,"schemaVersion":3e1}`, "folder": "x"},
+			After:  map[string]any{"config_json": `{"alpha":0.5,"schemaVersion":30}`, "folder": "x"}}},
+		{Address: "kloudfuse_contact_point.c", Change: &tfjson.Change{Importing: imp,
+			Before: map[string]any{"name": "c", "integration": []any{
+				map[string]any{"settings": `{"n":3e1}`}, map[string]any{"settings": `{"ok":true}`}}},
+			After: map[string]any{"name": "c", "integration": []any{
+				map[string]any{"settings": `{"n":30}`}, map[string]any{"settings": `{"ok":true}`}}}}},
+	}}
+	if err := keepStoredStrings(path, plan); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	got := string(b)
+	for _, want := range []string{
+		`config_json = "{\"alpha\":5e-1,\"schemaVersion\":3e1}"`,
+		`settings = "{\"n\":3e1}"`,
+		// Unchanged ones keep Terraform's jsonencode.
+		`settings = jsonencode({ ok = true })`,
+	} {
+		if !strings.Contains(strings.Join(strings.Fields(got), " "), strings.Join(strings.Fields(want), " ")) {
+			t.Errorf("lacks %s:\n%s", want, got)
+		}
+	}
+}
+
+func TestMentionedObject(t *testing.T) {
+	objs := []Object{
+		{Type: "kloudfuse_alert", Name: "legacy", ID: "legacy-alert"},
+		{Type: "kloudfuse_folder", Name: "x", ID: "dup"},
+		{Type: "kloudfuse_contact_point", Name: "y", ID: "dup"},
+	}
+	for msg, want := range map[string]string{
+		`Unsupported alert rule: alert rule "legacy-alert" has no kfuseAlertVersion annotation`: "kloudfuse_alert.legacy",
+		`While attempting to import to "kloudfuse_folder.x", ...`:                               "kloudfuse_folder.x",
+		`"dup" isn't a valid name`: "", // two objects have that ID
+		`something else`:           "",
+	} {
+		if got := mentionedObject(msg, objs); got != want {
+			t.Errorf("%q: got %q, want %q", msg, got, want)
+		}
+	}
+}
+
+func TestTransientError(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"GET /grafana/api/dashboards/uid/x: 401: Unauthorized":       true,
+		"POST /config/graph/api: 503: Service Unavailable":           true,
+		"Get \"https://x\": context deadline exceeded":               true,
+		"Unsupported alert rule: alert rule \"x\" has no annotation": false,
+		"Cannot import non-existent remote object":                   false,
+	} {
+		if got := transientError(nil, []string{msg}) != ""; got != want {
+			t.Errorf("%q: got %v", msg, got)
+		}
+	}
+}
+
+func TestUnmatchedPatternsAndCase(t *testing.T) {
+	objs := []Object{{Type: "kloudfuse_dashboard", Name: "sre_errors", ID: "Sre-Errors"}}
+	f := Filter{Include: []string{"kloudfuse_dashboard.SRE*", "kloudfuse_folder.nope*"}}
+	// Resource names match without regard to case.
+	if !f.wants("kloudfuse_dashboard", "sre_errors", "Sre-Errors") {
+		t.Error("kloudfuse_dashboard.SRE* should match sre_errors")
+	}
+	if got := f.unmatchedPatterns(objs); len(got) != 1 || got[0] != "kloudfuse_folder.nope*" {
+		t.Errorf("got %v", got)
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	if got := redactURL("https://user:secret@kfuse.example.com/x"); got != "https://kfuse.example.com/x" {
+		t.Errorf("got %q", got)
+	}
+	if got := redactURL("https://kfuse.example.com"); got != "https://kfuse.example.com" {
+		t.Errorf("got %q", got)
 	}
 }
 

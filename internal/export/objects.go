@@ -126,10 +126,13 @@ func nestedSecrets(settings map[string]any, prefix string) []string {
 }
 
 // discover runs the listers the filter needs and returns the objects it
-// picks. Picked objects that can't be exported, and a lister's error, are
-// reported; the other types still export.
-func discover(ctx context.Context, cfg Config, res *Result) []Object {
+// picks, and whether any lister failed. Picked objects that can't be
+// exported, and a lister's error, are reported; the other types still
+// export.
+func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool) {
 	var all []Object
+	listed := map[string]bool{}
+	failed := false
 	for _, l := range listers {
 		if !cfg.Filter.wantsType(l.typ) {
 			continue
@@ -137,10 +140,12 @@ func discover(ctx context.Context, cfg Config, res *Result) []Object {
 		logf(cfg, "Listing %s.", l.typ)
 		found, err := l.list(ctx, cfg.Client)
 		if err != nil {
+			failed = true
 			res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: l.typ,
 				Detail: fmt.Sprintf("Listing failed: %v", err)})
 			continue
 		}
+		listed[l.typ] = true
 		all = append(all, found...)
 	}
 	// Names first, so the filter can match them.
@@ -157,10 +162,21 @@ func discover(ctx context.Context, cfg Config, res *Result) []Object {
 		picked = append(picked, o)
 	}
 	for _, missing := range cfg.Filter.missingIDs(all) {
-		res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: missing[0], Object: missing[1],
-			Detail: "It's in the IDs file, but the install has no such object, or the token can't see it."})
+		detail := "It's in the IDs file, but the install has no such object, or the token can't see it."
+		switch {
+		case !cfg.Filter.wantsType(missing[0]):
+			detail = "It's in the IDs file, but --include or --exclude leaves its type out."
+		case !listed[missing[0]]:
+			// The listing failure is reported already.
+			continue
+		}
+		res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: missing[0], Object: missing[1], Detail: detail})
 	}
-	return picked
+	for _, p := range cfg.Filter.unmatchedPatterns(all) {
+		res.Problems = append(res.Problems, Problem{Kind: NeedsAttention, Type: strings.SplitN(p, ".", 2)[0],
+			Object: p, Detail: "This --include pattern matched no object."})
+	}
+	return picked, failed
 }
 
 // assignNames gives each object a resource name made from its label: lower

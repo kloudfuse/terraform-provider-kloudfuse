@@ -33,11 +33,13 @@ import (
 //     ValidateProvenanceRelaxed).
 type fakeNotifications struct {
 	integrations []*client.ContactPointIntegration
-	tree         client.PolicyTree
-	rules        []client.AlertRule
-	muteTimings  map[string]client.MuteTiming
-	templates    map[string]*client.TemplateGroup // uid -> template
-	tmplVersion  int
+	// failContactPointList answers a list of every contact point with a 500.
+	failContactPointList bool
+	tree                 client.PolicyTree
+	rules                []client.AlertRule
+	muteTimings          map[string]client.MuteTiming
+	templates            map[string]*client.TemplateGroup // uid -> template
+	tmplVersion          int
 
 	// dropRouteAfterPut removes that contact point's route right after the
 	// next policy PUT, as a concurrent UI save would.
@@ -271,6 +273,10 @@ func (n *fakeNotifications) serveContactPoints(w http.ResponseWriter, r *http.Re
 	switch {
 	case len(seg) == 0 && r.Method == http.MethodGet:
 		name := r.URL.Query().Get("name")
+		if name == "" && n.failContactPointList {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "list failed"})
+			return
+		}
 		out := []client.ContactPointIntegration{}
 		for _, ci := range n.integrations {
 			if name == "" || ci.Name == name {
