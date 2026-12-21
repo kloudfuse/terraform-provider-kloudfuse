@@ -71,6 +71,14 @@ func init() {
 		}
 		return fakeScheduledViewOut(v), nil
 	})
+	registerLogsOp("getScheduledViews", func(f *fakeUMS, _ map[string]any, _ bool) (any, *configErr) {
+		st := scheduledViewState(f)
+		out := []any{}
+		for _, n := range sortedKeys(st.views) {
+			out = append(out, fakeScheduledViewOut(st.views[n]))
+		}
+		return out, nil
+	})
 	registerLogsOp("createScheduledView", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
 		st := scheduledViewState(f)
 		var in struct {

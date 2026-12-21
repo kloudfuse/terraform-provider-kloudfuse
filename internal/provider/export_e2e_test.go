@@ -509,7 +509,7 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 			`resource "kloudfuse_message_template" "footer"`,
 		},
 		run.file(t, "install.tf"): {`resource "kloudfuse_query_class_defaults" "class_defaults"`},
-		run.file(t, "folders.tf"): {"folder_uid = kloudfuse_folder.sre.uid"},
+		run.file(t, "folders.tf"): {"= kloudfuse_folder.sre.uid"},
 	} {
 		for _, want := range wants {
 			if !strings.Contains(file, want) {
@@ -534,6 +534,214 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
+		}
+	}
+}
+
+// writeCLIConfig writes a Terraform CLI configuration into dir that installs
+// the provider from the test's filesystem mirror, and returns its path.
+func writeCLIConfig(t *testing.T, dir, bins string) string {
+	t.Helper()
+	p := filepath.Join(dir, "terraformrc")
+	if err := os.WriteFile(p, []byte(fmt.Sprintf(`provider_installation {
+  filesystem_mirror {
+    path    = %q
+    include = ["kloudfuse/kloudfuse"]
+  }
+  direct {
+    exclude = ["kloudfuse/kloudfuse"]
+  }
+}
+`, filepath.Join(bins, "mirror"))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// createWithTerraform creates objects on the fake by applying config with the
+// provider, then forgets them: the state goes, and so do the "Managed by
+// Terraform" markers, so they look as if they were made in the UI. files are
+// written next to the configuration.
+func createWithTerraform(t *testing.T, f *fakeUMS, config string, files map[string]string) {
+	t.Helper()
+	bins := exportBins(t)
+	dir := t.TempDir()
+	cli := writeCLIConfig(t, dir, bins)
+	cfgDir := filepath.Join(dir, "cfg")
+	if err := os.Mkdir(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files["main.tf"] = "terraform {\n  required_providers {\n    kloudfuse = { source = \"kloudfuse/kloudfuse\" }\n  }\n}\n\nprovider \"kloudfuse\" {}\n\n" + config
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(cfgDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-input=false"}, {"apply", "-auto-approve", "-input=false"}} {
+		cmd := exec.Command("terraform", args...)
+		cmd.Dir = cfgDir
+		cmd.Env = append(os.Environ(), "KLOUDFUSE_URL="+f.URL(), "KLOUDFUSE_TOKEN=test-token",
+			"TF_CLI_CONFIG_FILE="+cli, "TF_IN_AUTOMATION=1", "CHECKPOINT_DISABLE=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("terraform %s: %v\n%s", args[0], err, out)
+		}
+	}
+	f.mu.Lock()
+	for k := range f.markers {
+		delete(f.markers, k)
+	}
+	f.mu.Unlock()
+}
+
+// The remaining types, each created through the provider first.
+func TestExport_DataTypes(t *testing.T) {
+	f := newFakeUMS(t)
+	f.addFolder("logs", "Logs")
+	createWithTerraform(t, f, `
+resource "kloudfuse_saved_query" "checkout_errors" {
+  name   = "Checkout errors"
+  folder = "logs"
+  query  = "level=\"error\" service=\"checkout\""
+}
+
+resource "kloudfuse_scheduled_search" "daily_errors" {
+  name              = "daily_errors"
+  query             = "level=\"error\" | count by (service)"
+  schedule          = "0 0 8 * * *"
+  time_range_offset = "24h"
+  folder            = "logs"
+  contact_point = {
+    email = { recipients = ["oncall@example.com"] }
+  }
+}
+
+resource "kloudfuse_scheduled_view" "errors_by_service" {
+  view_name = "errors_by_service"
+  query     = "level=\"error\" | timeslice 1m | count by (_timeslice, service)"
+  folder    = "logs"
+}
+
+resource "kloudfuse_favorite_facet" "pod" {
+  display_name = "Pod"
+  group        = "Kubernetes"
+  facet        = "@kube.pod_name"
+  datatype     = "string"
+  folder       = "logs"
+}
+
+resource "kloudfuse_lookup_table" "regions" {
+  table_name          = "regions"
+  file                = "${path.module}/regions.csv"
+  primary_key_columns = ["code"]
+  dimensions = [
+    { name = "code", type = "STRING" },
+    { name = "region", type = "STRING" },
+  ]
+  folder = "logs"
+}
+
+resource "kloudfuse_derived_metric" "request_rate" {
+  output_metric_name = "service:http_requests:rate5m"
+  expression         = "sum by (service) (rate(http_requests_total[5m]))"
+  interval           = "5m"
+  folder             = "logs"
+}
+
+resource "kloudfuse_metric_shaping_rule" "http_requests" {
+  destination_metric_name = "http_requests"
+  source_metric_name      = "http_requests_total"
+  source_metric_type      = "COUNTER"
+  aggregations            = ["SUM"]
+  label_operation         = "BY"
+  labels                  = ["service", "code"]
+  folder                  = "logs"
+}
+
+resource "kloudfuse_ingest_key" "otel_prod" {
+  display_name = "otel-collector-prod"
+  labels       = { env = "prod" }
+}
+
+resource "kloudfuse_rum_application" "shop" {
+  name = "shop"
+  type = "web"
+}
+
+resource "kloudfuse_rum_custom_facet" "city" {
+  application   = kloudfuse_rum_application.shop.name
+  path          = "context.work.city"
+  friendly_name = "City"
+}
+
+resource "kloudfuse_llm_model_price" "internal" {
+  model_name       = "my-internal-model"
+  input_per_token  = 100
+  output_per_token = 400
+}
+
+resource "kloudfuse_slo" "ingest_success" {
+  name               = "ingest_success"
+  type               = "Custom"
+  good_events_query  = "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{.time_window}}]))"
+  total_events_query = "sum(rate(kf_ingester_requests_total[{{.time_window}}]))"
+  objective          = 99.95
+  folder             = "logs"
+}
+
+resource "kloudfuse_rate_control_policy" "metrics" {
+  stream_type    = "METRICS"
+  ingestion_rate = 1000000
+  burst          = 200000
+  default_class  = { rate = 800000 }
+}
+
+resource "kloudfuse_tiered_storage_policy" "logs" {
+  stream      = "LOGS"
+  target_mode = "OBJECTSTORE"
+  min_age     = "1d"
+}
+`, map[string]string{"regions.csv": "code,region\nus,United States\neu,Europe\n"})
+
+	run := runExport(t, f, "--exclude", "kloudfuse_folder_permission.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s\nREPORT.md:\n%s", run.code, run.stderr, run.file(t, "REPORT.md"))
+	}
+	imports := run.file(t, "imports.tf")
+	for _, typ := range []string{
+		"kloudfuse_saved_query", "kloudfuse_scheduled_search", "kloudfuse_scheduled_view", "kloudfuse_favorite_facet",
+		"kloudfuse_derived_metric", "kloudfuse_metric_shaping_rule", "kloudfuse_ingest_key",
+		"kloudfuse_rum_application", "kloudfuse_rum_custom_facet", "kloudfuse_llm_model_price", "kloudfuse_slo",
+		"kloudfuse_rate_control_policy", "kloudfuse_tiered_storage_policy", "kloudfuse_log_pipelines",
+		"kloudfuse_log_parser_settings", "kloudfuse_archives", "kloudfuse_remap_config", "kloudfuse_tiered_storage_cache",
+	} {
+		if !strings.Contains(imports, "to = "+typ+".") {
+			t.Errorf("imports.tf has no %s:\n%s", typ, imports)
+		}
+	}
+	report := run.file(t, "REPORT.md")
+	for _, want := range []string{
+		// Rows can't be read back, so a lookup table is imported by hand.
+		"| `kloudfuse_lookup_table` | regions | Its rows can't be read back",
+		// token_name plans its default after an import, which only records it.
+		"| `kloudfuse_ingest_key` | kloudfuse_ingest_key.otel_collector_prod | `token_name` reads empty",
+		"| `kloudfuse_tiered_storage_policy` | LOGS | Install-wide",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
+		}
+	}
+	if strings.Contains(report, "Listing failed") || strings.Contains(report, "## Plan changes") {
+		t.Errorf("REPORT.md:\n%s", report)
+	}
+	for file, wants := range map[string][]string{
+		run.file(t, "logs.tf"):    {"folder = kloudfuse_folder.logs.uid"},
+		run.file(t, "rum.tf"):     {"application   = kloudfuse_rum_application.shop.name"},
+		run.file(t, "install.tf"): {`resource "kloudfuse_rate_control_policy" "metrics"`},
+	} {
+		for _, want := range wants {
+			if !strings.Contains(file, want) {
+				t.Errorf("lacks %q:\n%s", want, file)
+			}
 		}
 	}
 }

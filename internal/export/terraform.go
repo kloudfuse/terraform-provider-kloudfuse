@@ -151,6 +151,10 @@ func (t *terraform) verify(ctx context.Context) ([]Problem, error) {
 // explained in the report.
 var expectedChanges = map[string]map[string]string{
 	"": {"managed": ""},
+	"kloudfuse_ingest_key": {
+		"token_name": "`token_name` reads empty after an import and plans its default; after an import it's only " +
+			"recorded, so applying doesn't rotate the key's token.",
+	},
 	"kloudfuse_contact_point": {
 		"routed": "Its route in the notification policy tree is missing or differs from the one the Kloudfuse UI " +
 			"writes. Applying writes that route, so alerts that name this contact point reach it.",

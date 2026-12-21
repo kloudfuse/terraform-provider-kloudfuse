@@ -120,6 +120,14 @@ func (f *fakeUMS) serveWorkbooks(w http.ResponseWriter, r *http.Request, rest []
 			}
 		}
 		writeJSON(w, http.StatusOK, wb)
+	case len(rest) == 0 && r.Method == http.MethodGet:
+		out := []*client.SavedQuery{}
+		for _, id := range sortedKeys(b.workbooks) {
+			if !b.hidden[id] {
+				out = append(out, b.workbooks[id])
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	case len(rest) == 1 && r.Method == http.MethodGet:
 		wb := b.workbooks[rest[0]]
 		if wb == nil || b.hidden[rest[0]] {

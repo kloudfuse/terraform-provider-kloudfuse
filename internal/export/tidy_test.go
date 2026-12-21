@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclwrite"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // Every reference names attributes the provider's schema has, so the table
@@ -179,5 +180,32 @@ func TestFolderSet(t *testing.T) {
 	}
 	if set, _ := folderSet(context.Background(), Config{}, listed); set != nil {
 		t.Error("no --folder, no set")
+	}
+}
+
+func TestStripNestedNullsAndEmptyLists(t *testing.T) {
+	f, b := parseBlock(t, `resource "kloudfuse_scheduled_search" "s" {
+  contact_point = {
+    email = {
+      recipients = ["a@example.com"]
+    }
+    lookup_table = null
+  }
+  filters = [
+  ]
+  labels = ["x", null]
+}
+`)
+	stripDefaults(b.Body(), resourceSchema{defaults: map[string]cty.Value{}}, "")
+	got := string(hclwrite.Format(f.Bytes()))
+	if strings.Contains(got, "lookup_table") || !strings.Contains(got, `recipients = ["a@example.com"]`) {
+		t.Errorf("nested null should go, the rest stay:\n%s", got)
+	}
+	if !strings.Contains(got, "filters = []") {
+		t.Errorf("an empty list should print as []:\n%s", got)
+	}
+	// A null list element keeps its place.
+	if !strings.Contains(got, `["x", null]`) {
+		t.Errorf("got:\n%s", got)
 	}
 }

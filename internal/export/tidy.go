@@ -39,6 +39,18 @@ var references = []reference{
 	{typ: "kloudfuse_user", attr: "policies", target: "kloudfuse_policy", targetAttr: "name"},
 	{typ: "kloudfuse_service_account", attr: "policies", target: "kloudfuse_policy", targetAttr: "name"},
 	{typ: "kloudfuse_service_account_token", attr: "service_account", target: "kloudfuse_service_account", targetAttr: "name"},
+	{typ: "kloudfuse_slo", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_slo", attr: "alert_folder_uid", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_slo", attr: "contact_points", target: "kloudfuse_contact_point", targetAttr: "name"},
+	{typ: "kloudfuse_saved_query", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_scheduled_search", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_scheduled_search", attr: "contact_point", target: "kloudfuse_contact_point", targetAttr: "name"},
+	{typ: "kloudfuse_scheduled_view", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_favorite_facet", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_lookup_table", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_derived_metric", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_metric_shaping_rule", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_rum_custom_facet", attr: "application", target: "kloudfuse_rum_application", targetAttr: "name"},
 	{typ: "kloudfuse_query_priority", attr: "entity_name", target: "kloudfuse_team", targetAttr: "name",
 		whenAttr: "entity_type", whenVal: "team"},
 	{typ: "kloudfuse_query_priority", attr: "entity_name", target: "kloudfuse_user", targetAttr: "email",
@@ -167,6 +179,14 @@ func stripDefaults(body *hclwrite.Body, rs resourceSchema, prefix string) {
 		}
 		if d, ok := rs.defaults[prefix+name]; ok && sameValue(v, d) {
 			body.RemoveAttribute(name)
+			continue
+		}
+		// Rewrite a literal that holds null object attributes, or is an
+		// empty list Terraform printed over two lines.
+		if cleaned, changed := withoutNulls(v); changed {
+			body.SetAttributeValue(name, cleaned)
+		} else if isEmptyCollection(v) && strings.Contains(string(a.Expr().BuildTokens(nil).Bytes()), "\n") {
+			body.SetAttributeValue(name, cty.EmptyTupleVal)
 		}
 	}
 	for _, nb := range body.Blocks() {
@@ -302,4 +322,60 @@ func withoutGeneratedComment(b *hclwrite.Block) *hclwrite.Block {
 		return b
 	}
 	return f.Body().Blocks()[0]
+}
+
+// withoutNulls drops the null attributes of the objects in v, at any depth,
+// and says whether it dropped any. Tuple and list elements stay, null or not:
+// their positions matter.
+func withoutNulls(v cty.Value) (cty.Value, bool) {
+	if v.IsNull() || !v.IsKnown() {
+		return v, false
+	}
+	t := v.Type()
+	switch {
+	case t.IsObjectType() || t.IsMapType():
+		attrs := map[string]cty.Value{}
+		changed := false
+		for it := v.ElementIterator(); it.Next(); {
+			k, e := it.Element()
+			if e.IsNull() {
+				changed = true
+				continue
+			}
+			ce, c := withoutNulls(e)
+			changed = changed || c
+			attrs[k.AsString()] = ce
+		}
+		if !changed {
+			return v, false
+		}
+		return cty.ObjectVal(attrs), true
+	case t.IsTupleType() || t.IsListType() || t.IsSetType():
+		var elems []cty.Value
+		changed := false
+		for it := v.ElementIterator(); it.Next(); {
+			_, e := it.Element()
+			ce, c := withoutNulls(e)
+			changed = changed || c
+			elems = append(elems, ce)
+		}
+		if !changed {
+			return v, false
+		}
+		if len(elems) == 0 {
+			return cty.EmptyTupleVal, true
+		}
+		return cty.TupleVal(elems), true
+	}
+	return v, false
+}
+
+// isEmptyCollection says whether v is an empty tuple, list, set, object or
+// map.
+func isEmptyCollection(v cty.Value) bool {
+	t := v.Type()
+	if !t.IsTupleType() && !t.IsListType() && !t.IsSetType() || v.IsNull() || !v.IsKnown() {
+		return false
+	}
+	return v.LengthInt() == 0
 }
