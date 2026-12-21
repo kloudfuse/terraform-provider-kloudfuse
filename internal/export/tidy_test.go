@@ -130,7 +130,7 @@ func TestMoveJSONToFile(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "dashboards", "d.json")); !os.IsNotExist(err) {
 		t.Error("nothing is in place before commit")
 	}
-	if err := staged.commit(); err != nil {
+	if err := staged.commit(func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	// Byte for byte as stored: Terraform plans an update for anything else.
@@ -156,6 +156,57 @@ func TestStagedFilesDiscard(t *testing.T) {
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Errorf("left behind: %v", entries)
 	}
+}
+
+// A commit that fails part way, or whose finish fails, puts back the
+// directory as it was: no mix of the generated and the tidied files.
+func TestStagedFilesCommitRollsBack(t *testing.T) {
+	stage := func(t *testing.T, dir string) *stagedFiles {
+		t.Helper()
+		staged := &stagedFiles{dir: dir}
+		for _, n := range []string{"access.tf", filepath.Join("dashboards", "d.json"), "folders.tf"} {
+			if err := staged.write(n, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return staged
+	}
+	keep := func(t *testing.T, dir string, names ...string) {
+		t.Helper()
+		var got []string
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		if strings.Join(got, ",") != strings.Join(names, ",") {
+			t.Errorf("left %v, want %v", got, names)
+		}
+	}
+
+	t.Run("rename", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "resources.tf"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		staged := stage(t, dir)
+		// folders.tf can't be installed: a directory is in its place.
+		if err := os.Mkdir(filepath.Join(dir, "folders.tf"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := staged.commit(func() error { t.Error("finish ran"); return nil }); err == nil {
+			t.Fatal("want an error")
+		}
+		keep(t, dir, "folders.tf", "resources.tf")
+	})
+
+	t.Run("finish", func(t *testing.T) {
+		dir := t.TempDir()
+		staged := stage(t, dir)
+		if err := staged.commit(func() error { return os.ErrPermission }); err == nil {
+			t.Fatal("want an error")
+		}
+		keep(t, dir)
+	})
 }
 
 func TestWithoutGeneratedComment(t *testing.T) {
