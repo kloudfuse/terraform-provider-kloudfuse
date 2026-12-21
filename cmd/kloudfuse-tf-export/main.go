@@ -139,12 +139,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Version:    version,
 		Log:        stderr,
 	})
-	if res != nil {
+	switch {
+	case res != nil && res.Report != "":
 		total := 0
 		for _, n := range res.Exported {
 			total += n
 		}
-		_, _ = fmt.Fprintf(stderr, "Exported %d objects to %s; %d entries in REPORT.md need a look.\n", total, *outDir, len(res.Problems))
+		_, _ = fmt.Fprintf(stderr, "Exported %d objects to %s; %d entries in %s need a look.\n", total, *outDir, len(res.Problems), res.Report)
 		mustFix := 0
 		for _, p := range res.Problems {
 			if p.Kind == export.MustFix {
@@ -152,11 +153,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		if mustFix > 0 {
-			_, _ = fmt.Fprintf(stderr, "Warning: %d objects are under \"Must fix before applying\" in REPORT.md. Applying the configuration as generated would change them.\n", mustFix)
+			_, _ = fmt.Fprintf(stderr, "Warning: %d objects are under \"Must fix before applying\" in %s. Applying the configuration as generated would change them.\n", mustFix, res.Report)
 		}
+	case res != nil:
+		// The problems were logged above; the output directory wasn't touched.
+		_, _ = fmt.Fprintf(stderr, "Nothing was exported, and %s was left as it was.\n", *outDir)
 	}
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, "Error:", err)
+		if res != nil && res.Report != "" {
+			_, _ = fmt.Fprintf(stderr, "Error: %v; see %s\n", err, res.Report)
+		} else {
+			_, _ = fmt.Fprintln(stderr, "Error:", err)
+		}
 		return 1
 	}
 	return 0
