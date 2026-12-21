@@ -27,7 +27,9 @@ func writeProviderFile(fpath, version string) error {
 	tf := f.Body().AppendNewBlock("terraform", nil)
 	rp := tf.Body().AppendNewBlock("required_providers", nil)
 	attrs := map[string]cty.Value{"source": cty.StringVal("kloudfuse/kloudfuse")}
-	if v := strings.TrimPrefix(version, "v"); v != "" && v != "dev" {
+	// A development or snapshot build pins nothing: no release has its
+	// version.
+	if v := strings.TrimPrefix(version, "v"); v != "" && v != "dev" && !strings.Contains(v, "SNAPSHOT") {
 		attrs["version"] = cty.StringVal(v)
 	}
 	rp.Body().SetAttributeValue("kloudfuse", cty.ObjectVal(attrs))

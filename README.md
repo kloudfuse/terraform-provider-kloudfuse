@@ -65,6 +65,14 @@ cd kloudfuse && terraform plan   # only the imports
 `kloudfuse-tf-export --help` lists the options. See the Kloudfuse documentation,
 "Migrate existing objects to Terraform".
 
+It pins `provider.tf` to its own version and runs `terraform init`, which
+installs that version from the Terraform Registry. Where the Registry isn't
+reachable, or to try a local build, install the provider from a filesystem
+mirror (a `filesystem_mirror` block in the CLI configuration, with the provider
+under `registry.terraform.io/kloudfuse/kloudfuse/<version>/<os>_<arch>/`). The
+dev override below doesn't work here: `terraform init` refuses it for a
+provider the Registry doesn't have.
+
 ## Requirements
 
 - [Go](https://go.dev/doc/install) (version in `go.mod`)

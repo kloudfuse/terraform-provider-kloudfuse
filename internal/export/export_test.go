@@ -333,8 +333,10 @@ func TestRedactURL(t *testing.T) {
 func TestWriteProviderFile(t *testing.T) {
 	dir := t.TempDir()
 	for version, want := range map[string]string{
-		"v1.2.0": `version = "1.2.0"`,
-		"dev":    "",
+		"v1.2.0":                 `version = "1.2.0"`,
+		"dev":                    "",
+		"1.0.0-SNAPSHOT-d286fbb": "",
+		"1.1.0-rc1":              `version = "1.1.0-rc1"`,
 	} {
 		p := filepath.Join(dir, version+".tf")
 		if err := writeProviderFile(p, version); err != nil {
