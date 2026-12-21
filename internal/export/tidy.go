@@ -103,10 +103,9 @@ func tidy(dir string, objs []Object, kept map[string]bool, plan *tfjson.Plan) er
 			return err
 		}
 	}
-	if err := staged.commit(); err != nil {
-		return err
-	}
-	return os.Remove(filepath.Join(dir, resourcesFile))
+	// The tidied files replace resources.tf: either they're all installed and
+	// it's gone, or the directory is left as generate wrote it.
+	return staged.commit(func() error { return os.Remove(filepath.Join(dir, resourcesFile)) })
 }
 
 // stagedFiles writes files under temporary names, to rename them all at once.
@@ -145,12 +144,32 @@ func (s *stagedFiles) discard() {
 	}
 }
 
-func (s *stagedFiles) commit() error {
+// commit renames the staged files into place, then runs finish. If a rename
+// or finish fails, the files already installed are removed again, with the
+// rest of the staged files, so the directory is as it was before staging.
+// The staged names are new files: tidy writes into a directory holding only
+// the generated configuration.
+func (s *stagedFiles) commit(finish func() error) error {
+	var installed []string
+	rollback := func(err error) error {
+		for _, full := range installed {
+			_ = os.Remove(full)
+		}
+		s.discard()
+		return err
+	}
 	for _, n := range s.names {
 		full := filepath.Join(s.dir, n)
-		if err := os.Rename(full+stagedSuffix, full); err != nil {
-			return err
+		if _, err := os.Lstat(full); err == nil {
+			return rollback(fmt.Errorf("%s already exists", n))
 		}
+		if err := os.Rename(full+stagedSuffix, full); err != nil {
+			return rollback(err)
+		}
+		installed = append(installed, full)
+	}
+	if err := finish(); err != nil {
+		return rollback(err)
 	}
 	return nil
 }
