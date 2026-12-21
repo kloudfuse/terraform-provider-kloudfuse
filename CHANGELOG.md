@@ -1,3 +1,9 @@
+## Unreleased
+
+FEATURES:
+
+* **New command:** `kloudfuse-tf-export` writes Terraform configuration for the objects that already exist on an install, so they can be moved under Terraform. It lists every object of the 33 resource types (or those `--include`, `--exclude`, `--folder` or `--ids-file` pick), writes an `import` block for each, has Terraform generate the resource blocks, and tidies them: no null or default attributes, references between the exported objects instead of their IDs, dashboard JSON in files, one file per area and install-wide settings in `install.tf`. It then checks that `terraform plan` shows nothing but the imports, and writes `REPORT.md`: what was exported, what wasn't and why (lookup tables, alerts not written by the alert editor, file-provisioned objects, ...), and what needs a look before applying, such as contact point secrets inside objects, which applying would clear. It ships in each release as `kloudfuse-tf-export_<version>_<os>_<arch>.zip`, for the provider version it matches. Needs Terraform 1.5 or later.
+
 ## 1.0.0 (December 17, 2026)
 
 First release. Requires Kloudfuse 4.4.1 or later, which includes the "Managed by Terraform" support in user-mgmt-service and the owning services; every run checks this and stops on an install without it.

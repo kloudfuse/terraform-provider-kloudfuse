@@ -57,6 +57,9 @@ creates a **draft** GitHub release; a person checks it and publishes it.
 4. **Check the draft** (`gh release view vX.Y.Z`). It must be titled `vX.Y.Z`
    with no "UNSIGNED" in the title, and carry:
    - `terraform-provider-kloudfuse_X.Y.Z_<os>_<arch>.zip`, one per platform
+   - `kloudfuse-tf-export_X.Y.Z_<os>_<arch>.zip`, the exporter, for Linux,
+     macOS and Windows on amd64 and arm64. They're listed in the same
+     `SHA256SUMS`, which the Registry ignores beyond the provider's zips.
    - `terraform-provider-kloudfuse_X.Y.Z_SHA256SUMS`
    - `terraform-provider-kloudfuse_X.Y.Z_SHA256SUMS.sig`
    - `terraform-provider-kloudfuse_X.Y.Z_manifest.json`
