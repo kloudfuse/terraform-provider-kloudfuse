@@ -155,6 +155,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if mustFix > 0 {
 			_, _ = fmt.Fprintf(stderr, "Warning: %d objects are under \"Must fix before applying\" in %s. Applying the configuration as generated would change them.\n", mustFix, res.Report)
 		}
+	case res != nil && res.Touched:
+		// The directory was prepared, but REPORT.md couldn't be written.
+		_, _ = fmt.Fprintf(stderr, "No report was written; %s may hold a partial export.\n", *outDir)
 	case res != nil:
 		// The problems were logged above; the output directory wasn't touched.
 		_, _ = fmt.Fprintf(stderr, "Nothing was exported, and %s was left as it was.\n", *outDir)
