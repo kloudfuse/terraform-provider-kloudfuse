@@ -71,9 +71,12 @@ type Result struct {
 	Exported map[string]int
 	// Problems are the objects left out, and anything else that needs a human.
 	Problems []Problem
-	// Report is the path of the REPORT.md written, or "" when the run stopped
-	// before writing anything, as it does when there's nothing to export.
+	// Report is the path of the REPORT.md written, or "" when none was.
 	Report string
+	// Touched says the output directory was prepared (created, or emptied for
+	// --clobber), so it no longer holds what it did before the run. A run
+	// with nothing to export returns before that.
+	Touched bool
 }
 
 // Problem is one entry of the report.
@@ -147,12 +150,17 @@ func Run(ctx context.Context, cfg Config) (res *Result, err error) {
 		return res, nil
 	}
 
+	res.Touched = true
 	if err := prepareDir(dir, cfg.Clobber); err != nil {
-		return nil, err
+		return res, err
 	}
 	defer func() {
-		if werr := writeReport(cfg, res); werr != nil && err == nil {
-			err = werr
+		if werr := writeReport(cfg, res); werr != nil {
+			if err == nil {
+				err = werr
+			} else {
+				logf(cfg, "Writing %s: %v", reportFile, werr)
+			}
 		}
 		if err == nil && listingFailed {
 			err = ErrListing
