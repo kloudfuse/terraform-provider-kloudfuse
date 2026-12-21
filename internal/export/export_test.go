@@ -186,7 +186,7 @@ func TestPrepareDir(t *testing.T) {
 	if _, err := os.Stat(abs); !os.IsNotExist(err) {
 		t.Error("checkDir creates nothing")
 	}
-	if err := prepareDir(abs); err != nil {
+	if err := prepareDir(abs, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "x.tf"), nil, 0o644); err != nil {
@@ -201,7 +201,15 @@ func TestPrepareDir(t *testing.T) {
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
 		t.Errorf("checkDir with --clobber still removes nothing: %v", entries)
 	}
-	if err := prepareDir(abs); err != nil {
+	// A file that appeared after checkDir is refused without --clobber,
+	// and kept.
+	if err := prepareDir(abs, false); err == nil {
+		t.Error("prepareDir without clobber should refuse a non-empty directory")
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("prepareDir without clobber removed files: %v", entries)
+	}
+	if err := prepareDir(abs, true); err != nil {
 		t.Fatal(err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {

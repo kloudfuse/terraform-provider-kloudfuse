@@ -108,7 +108,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := prepareDir(dir); err != nil {
+	if err := prepareDir(dir, cfg.Clobber); err != nil {
 		return nil, err
 	}
 	if len(objs) == 0 {
@@ -208,15 +208,19 @@ func checkDir(dir string, clobber bool) (string, error) {
 	return abs, nil
 }
 
-// prepareDir makes the absolute path dir an empty directory, removing what
-// it holds.
-func prepareDir(dir string) error {
+// prepareDir makes the absolute path dir an empty directory. It checks
+// again, since files can appear during discovery: without clobber a
+// non-empty directory is refused, and only with it is anything removed.
+func prepareDir(dir string, clobber bool) error {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return os.MkdirAll(dir, 0o755)
 	}
 	if err != nil {
 		return err
+	}
+	if len(entries) > 0 && !clobber {
+		return fmt.Errorf("output directory %s isn't empty; pass --clobber to empty it first", dir)
 	}
 	for _, e := range entries {
 		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
