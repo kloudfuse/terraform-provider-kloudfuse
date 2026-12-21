@@ -26,12 +26,16 @@ var (
 	exportBinsErr  error
 )
 
-// TestMain removes the binaries exportBins built.
+// TestMain makes the directory exportBins builds into, and removes it.
 func TestMain(m *testing.M) {
-	code := m.Run()
-	if exportBinsDir != "" {
-		_ = os.RemoveAll(exportBinsDir)
+	dir, err := os.MkdirTemp("", "kloudfuse-tf-export-bins")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
+	exportBinsDir = dir
+	code := m.Run()
+	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }
 
@@ -45,12 +49,7 @@ func exportBins(t *testing.T) string {
 		t.Skip("builds binaries; skipped with -short")
 	}
 	exportBinsOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "kloudfuse-tf-export-bins")
-		if err != nil {
-			exportBinsErr = err
-			return
-		}
-		exportBinsDir = dir
+		dir := exportBinsDir
 		// The provider goes into a filesystem mirror in the unpacked layout,
 		// so terraform init installs it as it would from the Registry.
 		// The provider is built for Terraform's platform, which can differ
@@ -92,7 +91,10 @@ func terraformPlatform() (string, error) {
 	var v struct {
 		Platform string `json:"platform"`
 	}
-	if err := json.Unmarshal(out, &v); err != nil || v.Platform == "" {
+	if err := json.Unmarshal(out, &v); err != nil {
+		return "", fmt.Errorf("terraform version -json: %w", err)
+	}
+	if v.Platform == "" {
 		return runtime.GOOS + "_" + runtime.GOARCH, nil
 	}
 	return v.Platform, nil
