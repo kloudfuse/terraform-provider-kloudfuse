@@ -48,15 +48,15 @@ type Config struct {
 
 // ErrVerify is returned when the generated configuration plans changes other
 // than the imports. The files and the report are written anyway.
-var ErrVerify = errors.New("the generated configuration doesn't plan cleanly; see REPORT.md")
+var ErrVerify = errors.New("the generated configuration doesn't plan cleanly")
 
 // ErrListing is returned when a resource type couldn't be listed: what could
 // be exported was, and REPORT.md says which types are missing.
-var ErrListing = errors.New("some resource types couldn't be listed; see REPORT.md")
+var ErrListing = errors.New("some resource types couldn't be listed")
 
 // ErrNothingExported is returned when objects were found but none could be
 // imported: every import failed.
-var ErrNothingExported = errors.New("no object could be imported; see REPORT.md")
+var ErrNothingExported = errors.New("no object could be imported")
 
 // ErrNothingMatched is returned when the filters picked no object.
 var ErrNothingMatched = errors.New("no object matches the filters")
@@ -68,6 +68,9 @@ type Result struct {
 	Exported map[string]int
 	// Problems are the objects left out, and anything else that needs a human.
 	Problems []Problem
+	// Report is the path of the REPORT.md written, or "" when the run stopped
+	// before writing anything, as it does when there's nothing to export.
+	Report string
 }
 
 // Problem is one entry of the report.
@@ -125,8 +128,9 @@ func Run(ctx context.Context, cfg Config) (res *Result, err error) {
 		return nil, err
 	}
 	if len(objs) == 0 {
-		// Nothing to write: the directory stays as it was, and the problems
-		// go to the log.
+		// Nothing to write: the directory stays as it was (a previous export
+		// isn't replaced by an empty one), and the problems go to the log
+		// rather than to a report.
 		for _, p := range res.Problems {
 			logf(cfg, "%s %s: %s", p.Type, p.Object, p.Detail)
 		}
@@ -421,8 +425,11 @@ func mentionedObject(msg string, objs []Object) string {
 
 // transientPattern matches the errors that come from the install or the
 // connection rather than from one object.
+// Go's HTTP client reports a connection the install dropped mid-response as
+// EOF or unexpected EOF.
 var transientPattern = regexp.MustCompile(`: (401|403|407|408|429|5\d\d)\b|(?i)unauthori[sz]ed|forbidden|too many requests|` +
-	`context deadline exceeded|i/o timeout|connection refused|connection reset|no such host|TLS handshake`)
+	`context deadline exceeded|i/o timeout|connection refused|connection reset|no such host|TLS handshake|` +
+	`unexpected EOF|: EOF\b|broken pipe|network is unreachable|no route to host|server closed idle connection`)
 
 // transientError returns the first diagnostic that looks like the install or
 // the connection failing, or "".

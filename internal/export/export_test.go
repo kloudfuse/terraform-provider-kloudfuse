@@ -300,12 +300,27 @@ func TestTransientError(t *testing.T) {
 		"GET /grafana/api/dashboards/uid/x: 401: Unauthorized":       true,
 		"POST /config/graph/api: 503: Service Unavailable":           true,
 		"Get \"https://x\": context deadline exceeded":               true,
+		"reading response: unexpected EOF":                           true,
+		"Get \"https://x/api\": EOF":                                 true,
+		"write tcp 10.0.0.1:443: write: broken pipe":                 true,
 		"Unsupported alert rule: alert rule \"x\" has no annotation": false,
 		"Cannot import non-existent remote object":                   false,
 	} {
 		if got := transientError(nil, []string{msg}) != ""; got != want {
 			t.Errorf("%q: got %v", msg, got)
 		}
+	}
+}
+
+// A dropped connection on one object's read fails the run rather than
+// dropping the object as if it couldn't be imported.
+func TestTransientErrorByAddress(t *testing.T) {
+	byAddr := map[string]string{
+		"kloudfuse_dashboard.a": "Unsupported dashboard",
+		"kloudfuse_dashboard.b": "reading response: unexpected EOF",
+	}
+	if got := transientError(byAddr, nil); got != "kloudfuse_dashboard.b: reading response: unexpected EOF" {
+		t.Errorf("got %q", got)
 	}
 }
 
