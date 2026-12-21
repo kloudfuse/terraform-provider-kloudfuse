@@ -438,7 +438,8 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 		}
 		mainUID, _ := fx.Expected.Main["uid"].(string)
 		for _, r := range rules {
-			r["uid"] = strings.Replace(r["uid"].(string), mainUID, uid, 1)
+			ruleUID, _ := r["uid"].(string)
+			r["uid"] = strings.Replace(ruleUID, mainUID, uid, 1)
 			r["folderUID"], r["ruleGroup"] = "sre", "tf_"+uid
 			if a := r.Annotations(); a != nil && a["parentRuleUid"] != nil {
 				a["parentRuleUid"] = uid
