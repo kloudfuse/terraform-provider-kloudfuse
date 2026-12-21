@@ -87,23 +87,28 @@ func (c *Client) ListDerivedMetrics(ctx context.Context) ([]DerivedMetric, error
 	return out.Items, nil
 }
 
-// ListMetricShapingRules returns every metric shaping rule, paging through
-// the list as findMetricShapingRule does.
+// ListMetricShapingRules returns every metric shaping rule, paging by
+// metricShapingRulePageSize until it has the total the API reports. A page
+// shorter than asked for doesn't end the listing; an empty one before the
+// total is an error rather than a partial list.
 func (c *Client) ListMetricShapingRules(ctx context.Context) ([]MetricShapingRule, error) {
 	q := `query($limit: Int, $offset: Int) { listMetricShapingRules(limit: $limit, offset: $offset) { items { ` + metricShapingRuleFields + ` } total } }`
 	var all []MetricShapingRule
-	for offset := 0; ; offset += metricShapingRulePageSize {
+	for {
 		var page struct {
 			Items []MetricShapingRule `json:"items"`
 			Total int                 `json:"total"`
 		}
-		vars := map[string]any{"limit": metricShapingRulePageSize, "offset": offset}
+		vars := map[string]any{"limit": metricShapingRulePageSize, "offset": len(all)}
 		if err := c.ConfigGraphQL(ctx, q, vars, "listMetricShapingRules", &page); err != nil {
 			return nil, err
 		}
 		all = append(all, page.Items...)
-		if len(page.Items) < metricShapingRulePageSize || offset+len(page.Items) >= page.Total {
+		if len(all) >= page.Total {
 			return all, nil
+		}
+		if len(page.Items) == 0 {
+			return nil, fmt.Errorf("listMetricShapingRules returned %d of %d rules", len(all), page.Total)
 		}
 	}
 }

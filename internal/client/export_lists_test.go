@@ -24,6 +24,9 @@ func TestListMetricShapingRulesPages(t *testing.T) {
 		}
 		limit, offset := body.Variables["limit"], body.Variables["offset"]
 		offsets = append(offsets, offset)
+		if offset == 200 {
+			limit = 50 // a short page in the middle doesn't end the listing
+		}
 		var items []map[string]any
 		for i := offset; i < min(offset+limit, total); i++ {
 			items = append(items, map[string]any{"id": fmt.Sprint(i), "destinationMetricName": fmt.Sprintf("m%d", i)})
@@ -39,7 +42,7 @@ func TestListMetricShapingRulesPages(t *testing.T) {
 	if len(rules) != total || rules[total-1].ID != fmt.Sprint(total-1) {
 		t.Errorf("got %d rules", len(rules))
 	}
-	if fmt.Sprint(offsets) != "[0 200 400]" {
+	if fmt.Sprint(offsets) != "[0 200 250]" {
 		t.Errorf("offsets = %v", offsets)
 	}
 }
@@ -52,6 +55,26 @@ func TestListDerivedMetricsIncomplete(t *testing.T) {
 	}))
 	defer srv.Close()
 	if _, err := newTestClient(t, srv, 0).ListDerivedMetrics(context.Background()); err == nil || !strings.Contains(err.Error(), "1 of 3") {
+		t.Errorf("want an incomplete-list error, got %v", err)
+	}
+}
+
+// A listing that stops short of the total is an error, not a partial list.
+func TestListMetricShapingRulesShort(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Variables map[string]int `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		items := []map[string]any{}
+		if body.Variables["offset"] == 0 {
+			items = append(items, map[string]any{"id": "0"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"listMetricShapingRules": map[string]any{"items": items, "total": 5}}})
+	}))
+	defer srv.Close()
+	if _, err := newTestClient(t, srv, 0).ListMetricShapingRules(context.Background()); err == nil || !strings.Contains(err.Error(), "1 of 5") {
 		t.Errorf("want an incomplete-list error, got %v", err)
 	}
 }
