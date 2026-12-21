@@ -1,0 +1,57 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// ListMetricShapingRules pages by 200 until it has every rule.
+func TestListMetricShapingRulesPages(t *testing.T) {
+	const total = 450
+	var offsets []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]int `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.Contains(body.Query, "listMetricShapingRules") {
+			t.Errorf("unexpected request %q: %v", body.Query, err)
+		}
+		limit, offset := body.Variables["limit"], body.Variables["offset"]
+		offsets = append(offsets, offset)
+		var items []map[string]any
+		for i := offset; i < min(offset+limit, total); i++ {
+			items = append(items, map[string]any{"id": fmt.Sprint(i), "destinationMetricName": fmt.Sprintf("m%d", i)})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"listMetricShapingRules": map[string]any{"items": items, "total": total}}})
+	}))
+	defer srv.Close()
+	rules, err := newTestClient(t, srv, 0).ListMetricShapingRules(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != total || rules[total-1].ID != fmt.Sprint(total-1) {
+		t.Errorf("got %d rules", len(rules))
+	}
+	if fmt.Sprint(offsets) != "[0 200 400]" {
+		t.Errorf("offsets = %v", offsets)
+	}
+}
+
+// ListDerivedMetrics fails rather than return part of the list.
+func TestListDerivedMetricsIncomplete(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"listDerivedMetrics": map[string]any{"items": []map[string]any{{"outputMetricName": "a"}}, "total": 3}}})
+	}))
+	defer srv.Close()
+	if _, err := newTestClient(t, srv, 0).ListDerivedMetrics(context.Background()); err == nil || !strings.Contains(err.Error(), "1 of 3") {
+		t.Errorf("want an incomplete-list error, got %v", err)
+	}
+}

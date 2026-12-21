@@ -59,6 +59,11 @@ func listFavoriteFacets(ctx context.Context, c *client.Client) ([]Object, error)
 	}
 	out := make([]Object, 0, len(fs))
 	for _, f := range fs {
+		// Kloudfuse fills and prunes the Recents group itself; the resource
+		// refuses it.
+		if f.Group == client.FavoriteFacetRecentsGroup {
+			continue
+		}
 		out = append(out, Object{Type: "kloudfuse_favorite_facet", ID: f.DisplayName + "::" + f.Group,
 			Label: f.Group + " " + f.DisplayName, Folder: strOr(f.FolderUID)})
 	}
@@ -88,7 +93,7 @@ func listDerivedMetrics(ctx context.Context, c *client.Client) ([]Object, error)
 	}
 	out := make([]Object, 0, len(ms))
 	for _, m := range ms {
-		out = append(out, Object{Type: "kloudfuse_derived_metric", ID: m.OutputMetricName, Label: m.OutputMetricName})
+		out = append(out, Object{Type: "kloudfuse_derived_metric", ID: m.OutputMetricName, Label: m.OutputMetricName, Folder: m.FolderID})
 	}
 	return out, nil
 }
@@ -100,7 +105,7 @@ func listMetricShapingRules(ctx context.Context, c *client.Client) ([]Object, er
 	}
 	out := make([]Object, 0, len(rs))
 	for _, r := range rs {
-		out = append(out, Object{Type: "kloudfuse_metric_shaping_rule", ID: r.ID, Label: r.DestinationMetricName})
+		out = append(out, Object{Type: "kloudfuse_metric_shaping_rule", ID: r.ID, Label: r.DestinationMetricName, Folder: r.FolderID})
 	}
 	return out, nil
 }

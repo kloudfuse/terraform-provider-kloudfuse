@@ -69,28 +69,43 @@ func (c *Client) ListLookupTables(ctx context.Context) ([]LookupTable, error) {
 	return out, nil
 }
 
-// ListDerivedMetrics returns every derived metric.
+// ListDerivedMetrics returns every derived metric. It fails rather than
+// return part of the list, should the API ever answer with fewer items than
+// its total.
 func (c *Client) ListDerivedMetrics(ctx context.Context) ([]DerivedMetric, error) {
 	var out struct {
 		Items []DerivedMetric `json:"items"`
+		Total int             `json:"total"`
 	}
 	q := `query { listDerivedMetrics { items { ` + derivedMetricFields + ` } total } }`
 	if err := c.ConfigGraphQL(ctx, q, nil, "listDerivedMetrics", &out); err != nil {
 		return nil, err
 	}
+	if out.Total > len(out.Items) {
+		return nil, fmt.Errorf("listDerivedMetrics returned %d of %d derived metrics", len(out.Items), out.Total)
+	}
 	return out.Items, nil
 }
 
-// ListMetricShapingRules returns every metric shaping rule.
+// ListMetricShapingRules returns every metric shaping rule, paging through
+// the list as findMetricShapingRule does.
 func (c *Client) ListMetricShapingRules(ctx context.Context) ([]MetricShapingRule, error) {
-	var out struct {
-		Items []MetricShapingRule `json:"items"`
+	q := `query($limit: Int, $offset: Int) { listMetricShapingRules(limit: $limit, offset: $offset) { items { ` + metricShapingRuleFields + ` } total } }`
+	var all []MetricShapingRule
+	for offset := 0; ; offset += metricShapingRulePageSize {
+		var page struct {
+			Items []MetricShapingRule `json:"items"`
+			Total int                 `json:"total"`
+		}
+		vars := map[string]any{"limit": metricShapingRulePageSize, "offset": offset}
+		if err := c.ConfigGraphQL(ctx, q, vars, "listMetricShapingRules", &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+		if len(page.Items) < metricShapingRulePageSize || offset+len(page.Items) >= page.Total {
+			return all, nil
+		}
 	}
-	q := `query { listMetricShapingRules { items { ` + metricShapingRuleFields + ` } total } }`
-	if err := c.ConfigGraphQL(ctx, q, nil, "listMetricShapingRules", &out); err != nil {
-		return nil, err
-	}
-	return out.Items, nil
 }
 
 // ingestKeyListLimit is the page firebird lists ingest keys by.

@@ -701,6 +701,11 @@ resource "kloudfuse_tiered_storage_policy" "logs" {
   min_age     = "1d"
 }
 `, map[string]string{"regions.csv": "code,region\nus,United States\neu,Europe\n"})
+	// Kloudfuse fills the Recents group itself: not something to export.
+	f.withFavoriteFacets(func(s *fakeFavoriteFacets) {
+		r := &client.FavoriteFacet{Name: "@host", DataType: "string", Group: client.FavoriteFacetRecentsGroup, DisplayName: "host"}
+		s.facets[client.FavoriteFacetKey(r.DisplayName, r.Group)] = r
+	})
 
 	run := runExport(t, f, "--exclude", "kloudfuse_folder_permission.*")
 	if run.code != 0 {
@@ -732,6 +737,19 @@ resource "kloudfuse_tiered_storage_policy" "logs" {
 	}
 	if strings.Contains(report, "Listing failed") || strings.Contains(report, "## Plan changes") {
 		t.Errorf("REPORT.md:\n%s", report)
+	}
+	if strings.Contains(imports, "Recents") {
+		t.Errorf("the Recents group was exported:\n%s", imports)
+	}
+
+	// --folder picks the derived metric and shaping rule by their folder too.
+	frun := runExport(t, f, "--folder", "Logs", "--include", "kloudfuse_derived_metric.*,kloudfuse_metric_shaping_rule.*")
+	if frun.code != 0 {
+		t.Fatalf("exit %d\n%s", frun.code, frun.stderr)
+	}
+	if fimports := frun.file(t, "imports.tf"); !strings.Contains(fimports, "to = kloudfuse_derived_metric.") ||
+		!strings.Contains(fimports, "to = kloudfuse_metric_shaping_rule.") {
+		t.Errorf("--folder Logs should include the metrics in it:\n%s", fimports)
 	}
 	for file, wants := range map[string][]string{
 		run.file(t, "logs.tf"):    {"folder = kloudfuse_folder.logs.uid"},
