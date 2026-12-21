@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -106,14 +107,23 @@ type exportRun struct {
 	dir    string
 }
 
+// file returns a file of the export. In .tf files, runs of spaces are one
+// space, so checks don't depend on how Terraform aligns a block, which
+// differs between versions (1.5 writes JSON as a one-line string where 1.14
+// writes jsonencode).
 func (r exportRun) file(t *testing.T, name string) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(r.dir, name))
 	if err != nil {
 		t.Fatalf("%s: %v\nexporter output:\n%s", name, err, r.stderr)
 	}
+	if strings.HasSuffix(name, ".tf") {
+		return spaceRuns.ReplaceAllString(string(b), "$1 ")
+	}
 	return string(b)
 }
+
+var spaceRuns = regexp.MustCompile(`(\S) {2,}`)
 
 // runExport runs kloudfuse-tf-export against the fake into a new directory.
 func runExport(t *testing.T, f *fakeUMS, args ...string) exportRun {
@@ -123,7 +133,7 @@ func runExport(t *testing.T, f *fakeUMS, args ...string) exportRun {
 	cliConfig := filepath.Join(work, "terraformrc")
 	if err := os.WriteFile(cliConfig, []byte(fmt.Sprintf(`provider_installation {
   filesystem_mirror {
-    path    = %q
+    path = %q
     include = ["kloudfuse/kloudfuse"]
   }
   direct {
@@ -182,7 +192,7 @@ func seedExportFixtures(f *fakeUMS) {
 		"overview":        {"Overview", ""},
 	} {
 		f.dashboards[uid] = &fakeDashboard{
-			model:     map[string]any{"uid": uid, "title": d.title, "panels": []any{}, "schemaVersion": 39},
+			model:     map[string]any{"uid": uid, "title": d.title, "panels": []any{}, "schemaVersion": 30, "alpha": 0.5},
 			folderUID: d.folder,
 			version:   1,
 		}
@@ -239,10 +249,10 @@ func TestExport_EndToEnd(t *testing.T) {
 		dashboards: {
 			`resource "kloudfuse_dashboard" "errors_2" {`,
 			`config_json = file("${path.module}/dashboards/errors_2.json")`,
-			"folder      = kloudfuse_folder.sre.uid",
-			"folder      = kloudfuse_folder.payments.uid",
+			"folder = kloudfuse_folder.sre.uid",
+			"folder = kloudfuse_folder.payments.uid",
 		},
-		alerting: {`resource "kloudfuse_contact_point" "pager_duty" {`, `uid  = "pager-1"`},
+		alerting: {`resource "kloudfuse_contact_point" "pager_duty" {`, `uid = "pager-1"`},
 	} {
 		for _, want := range wants {
 			if !strings.Contains(file, want) {
@@ -357,10 +367,79 @@ func TestExport_Filters(t *testing.T) {
 		cmd := exec.Command(filepath.Join(exportBins(t), "kloudfuse-tf-export"), "--output-dir", run.dir)
 		cmd.Env = append(os.Environ(), "KLOUDFUSE_URL="+f.URL(), "KLOUDFUSE_TOKEN=test-token")
 		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "isn't empty; pass --clobber") {
+		if err == nil || !strings.Contains(string(out), "holds a previous export; pass --clobber") {
 			t.Errorf("want a refusal, got %v:\n%s", err, out)
 		}
+		// A directory that isn't an export is left alone even with --clobber.
+		other := t.TempDir()
+		if err := os.WriteFile(filepath.Join(other, "keep.txt"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd = exec.Command(filepath.Join(exportBins(t), "kloudfuse-tf-export"), "--output-dir", other, "--clobber")
+		cmd.Env = append(os.Environ(), "KLOUDFUSE_URL="+f.URL(), "KLOUDFUSE_TOKEN=test-token")
+		out, err = cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "isn't a previous export") {
+			t.Errorf("want a refusal, got %v:\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(other, "keep.txt")); err != nil {
+			t.Errorf("the directory was emptied: %v", err)
+		}
 	})
+
+	t.Run("nothing matches", func(t *testing.T) {
+		run := runExport(t, f, "--include", "kloudfuse_dashboard.nope*")
+		if run.code == 0 || !strings.Contains(run.stderr, "no object matches the filters") {
+			t.Errorf("want a failure, got %d:\n%s", run.code, run.stderr)
+		}
+	})
+}
+
+// A type that can't be listed fails the run, after exporting the others.
+func TestExport_ListingFailure(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	f.withNotif(func(n *fakeNotifications) { n.failContactPointList = true })
+	run := runExport(t, f)
+	if run.code == 0 || !strings.Contains(run.stderr, "couldn't be listed") {
+		t.Fatalf("want exit 1, got %d:\n%s", run.code, run.stderr)
+	}
+	report := run.file(t, "REPORT.md")
+	if !strings.Contains(report, "| `kloudfuse_contact_point` | (all) | Listing failed") || !strings.Contains(report, "| `kloudfuse_dashboard` | 3 |") {
+		t.Errorf("REPORT.md:\n%s", report)
+	}
+}
+
+// Import errors that can't be put down to one object by their text are
+// isolated by halving the imports, and the run goes on without those objects.
+func TestExport_IsolateFailure(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	// Two objects share the ID "a/b", which neither import accepts: the
+	// contact point's error quotes the ID both have, and the folder's (a
+	// schema check) quotes nothing.
+	f.addFolder("a/b", "Slashed")
+	f.withNotif(func(n *fakeNotifications) {
+		n.integrations = append(n.integrations, &client.ContactPointIntegration{
+			UID: "slash-1", Name: "a/b", Type: "email", Settings: map[string]any{"addresses": "x@example.com"},
+		})
+	})
+	run := runExport(t, f, "--include", "kloudfuse_folder.*,kloudfuse_contact_point.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", run.code, run.stderr, run.file(t, "REPORT.md"))
+	}
+	imports := run.file(t, "imports.tf")
+	if strings.Contains(imports, `"a/b"`) || strings.Count(imports, "import {") != 4 {
+		t.Errorf("want the two folders and two contact points that import, and neither a/b:\n%s", imports)
+	}
+	report := run.file(t, "REPORT.md")
+	for _, want := range []string{
+		"| `kloudfuse_folder` | Slashed | Invalid Attribute Value Match",
+		"| `kloudfuse_contact_point` | a/b | Invalid import ID",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
+		}
+	}
 }
 
 // An object whose import fails is reported, and the others still export.
@@ -497,13 +576,13 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 	alerting := run.file(t, "alerting.tf")
 	for file, wants := range map[string][]string{
 		access: {
-			"members  = [kloudfuse_user.ana_example_com.email]",
+			"members = [kloudfuse_user.ana_example_com.email]",
 			"policies = [kloudfuse_policy.readers.name]",
 			"service_account = kloudfuse_service_account.aci.name",
 			"entity_name = kloudfuse_team.payments.name",
 		},
 		alerting: {
-			"folder         = kloudfuse_folder.sre.uid",
+			"folder = kloudfuse_folder.sre.uid",
 			"contact_points = [kloudfuse_contact_point.oncall.name]",
 			`resource "kloudfuse_mute_timing" "nights"`,
 			`resource "kloudfuse_message_template" "footer"`,
@@ -535,5 +614,38 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
 		}
+	}
+}
+
+// A nested folder refers to its parent; a reference whose target isn't
+// exported stays a literal; --folder combines with --include.
+func TestExport_FolderReferences(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	f.addFolder("sre-oncall", "On-call")
+	f.mu.Lock()
+	f.folders["sre-oncall"].ParentUID = "sre"
+	f.mu.Unlock()
+
+	run := runExport(t, f, "--include", "kloudfuse_folder.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s", run.code, run.stderr)
+	}
+	if folders := run.file(t, "folders.tf"); !strings.Contains(folders, "parent_folder_uid = kloudfuse_folder.sre.uid") {
+		t.Errorf("the nested folder should refer to its parent:\n%s", folders)
+	}
+
+	// Only SRE's dashboards: the folder isn't exported, so the dashboard
+	// keeps its folder uid as a literal.
+	run = runExport(t, f, "--folder", "sre", "--include", "kloudfuse_dashboard.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s", run.code, run.stderr)
+	}
+	imports := run.file(t, "imports.tf")
+	if strings.Count(imports, "import {") != 1 || !strings.Contains(imports, `id = "sre-errors"`) {
+		t.Errorf("want SRE's one dashboard:\n%s", imports)
+	}
+	if d := run.file(t, "dashboards.tf"); !strings.Contains(d, `folder = "sre"`) {
+		t.Errorf("the unexported folder should stay a literal:\n%s", d)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -49,6 +50,17 @@ type Config struct {
 // than the imports. The files and the report are written anyway.
 var ErrVerify = errors.New("the generated configuration doesn't plan cleanly; see REPORT.md")
 
+// ErrListing is returned when a resource type couldn't be listed: what could
+// be exported was, and REPORT.md says which types are missing.
+var ErrListing = errors.New("some resource types couldn't be listed; see REPORT.md")
+
+// ErrNothingExported is returned when objects were found but none could be
+// imported: every import failed.
+var ErrNothingExported = errors.New("no object could be imported; see REPORT.md")
+
+// ErrNothingMatched is returned when the filters picked no object.
+var ErrNothingMatched = errors.New("no object matches the filters")
+
 // Result says what a run exported and what it couldn't.
 type Result struct {
 	// Exported counts the objects in the generated configuration, by resource
@@ -80,8 +92,9 @@ const (
 	PlanChange
 )
 
-// Run exports the objects cfg.Filter picks into cfg.OutputDir.
-func Run(ctx context.Context, cfg Config) (*Result, error) {
+// Run exports the objects cfg.Filter picks into cfg.OutputDir. Once the
+// output directory is prepared, REPORT.md is written whatever happens next.
+func Run(ctx context.Context, cfg Config) (res *Result, err error) {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
@@ -94,52 +107,71 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if err := cfg.Filter.validate(); err != nil {
 		return nil, err
 	}
-	// The directory is checked first, so a non-empty one is refused before
-	// the listing, but emptied (--clobber) only once discovery has
-	// succeeded: a bad --folder or a failed listing leaves it as it was.
+	// Everything that can fail without the install is checked before the
+	// listing, and nothing is removed until the listing has succeeded.
 	dir, err := checkDir(cfg.OutputDir, cfg.Clobber)
 	if err != nil {
 		return nil, err
 	}
 	cfg.OutputDir = dir
-	res := &Result{Exported: map[string]int{}}
-
-	objs, err := discover(ctx, cfg, res)
+	tfPath, err := findTerraform(ctx, cfg.Terraform)
 	if err != nil {
 		return nil, err
 	}
-	if err := prepareDir(dir, cfg.Clobber); err != nil {
+	res = &Result{Exported: map[string]int{}}
+
+	objs, listingFailed, err := discover(ctx, cfg, res)
+	if err != nil {
 		return nil, err
 	}
 	if len(objs) == 0 {
+		// Nothing to write: the directory stays as it was, and the problems
+		// go to the log.
+		for _, p := range res.Problems {
+			logf(cfg, "%s %s: %s", p.Type, p.Object, p.Detail)
+		}
+		switch {
+		case listingFailed:
+			return res, ErrListing
+		case cfg.Filter.narrows():
+			return res, ErrNothingMatched
+		}
 		logf(cfg, "No objects to export.")
-		return res, writeReport(cfg, res)
+		return res, nil
 	}
+
+	if err := prepareDir(dir, cfg.Clobber); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if werr := writeReport(cfg, res); werr != nil && err == nil {
+			err = werr
+		}
+		if err == nil && listingFailed {
+			err = ErrListing
+		}
+	}()
 
 	if err := writeProviderFile(filepath.Join(dir, providerFile), cfg.Version); err != nil {
-		return nil, err
+		return res, err
 	}
-	if err := writeImportsFile(filepath.Join(dir, importsFile), objs); err != nil {
-		return nil, err
-	}
-
-	tf, err := newTerraform(ctx, cfg)
+	tf, err := newTerraform(dir, tfPath, cfg)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	logf(cfg, "Running terraform init.")
 	if err := tf.init(ctx); err != nil {
-		return nil, err
+		return res, err
 	}
 
 	logf(cfg, "Generating configuration for %d objects.", len(objs))
 	failed, err := generate(ctx, tf, objs, filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	kept, err := dropImportsWithoutResources(filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	for _, o := range objs {
 		addr := o.address()
@@ -154,40 +186,49 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: o.Type, Object: o.Label, Detail: detail})
 	}
 	res.Problems = append(res.Problems, attentionNotes(objs, kept)...)
-
-	if len(kept) > 0 {
-		logf(cfg, "Tidying the configuration.")
-		planned, err := tf.plan(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("reading the imported values: %w", err)
-		}
-		if err := tidy(dir, objs, kept, planned); err != nil {
-			return nil, fmt.Errorf("tidying the configuration: %w", err)
-		}
+	if len(kept) == 0 {
+		return res, ErrNothingExported
 	}
 
-	var verifyErr error
-	if len(kept) > 0 && !cfg.SkipVerify {
+	// Terraform generates JSON attributes as jsonencode(...), which can spell
+	// a value differently from the stored string (30 for 3e1), and plans
+	// compare strings byte for byte: such attributes keep the stored string.
+	logf(cfg, "Reading the imported values.")
+	planned, err := tf.plan(ctx)
+	if err != nil {
+		return res, fmt.Errorf("reading the imported values: %w", err)
+	}
+	if err := keepStoredStrings(filepath.Join(dir, resourcesFile), planned); err != nil {
+		return res, err
+	}
+
+	logf(cfg, "Tidying the configuration.")
+	if err := tidy(dir, objs, kept, planned); err != nil {
+		return res, fmt.Errorf("tidying the configuration: %w", err)
+	}
+
+	if !cfg.SkipVerify {
 		logf(cfg, "Checking that the configuration plans only the imports.")
 		changes, err := tf.verify(ctx)
 		if err != nil {
-			return nil, err
+			return res, err
 		}
 		res.Problems = append(res.Problems, changes...)
 		for _, c := range changes {
 			if c.Kind == PlanChange {
-				verifyErr = ErrVerify
+				return res, ErrVerify
 			}
 		}
 	}
-	if err := writeReport(cfg, res); err != nil {
-		return nil, err
-	}
-	return res, verifyErr
+	return res, nil
 }
 
-// checkDir returns dir's absolute path, refusing a directory that isn't
-// empty unless clobber is set. It changes nothing.
+// markerFile marks a directory the exporter wrote, which --clobber may empty.
+const markerFile = ".kloudfuse-tf-export"
+
+// checkDir returns dir's absolute path. It refuses a directory that isn't
+// empty, unless it holds a previous export (markerFile) and clobber is set.
+// It changes nothing.
 func checkDir(dir string, clobber bool) (string, error) {
 	if dir == "" {
 		return "", errors.New("no output directory")
@@ -198,36 +239,43 @@ func checkDir(dir string, clobber bool) (string, error) {
 	}
 	entries, err := os.ReadDir(abs)
 	switch {
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, os.ErrNotExist), err == nil && len(entries) == 0:
 		return abs, nil
 	case err != nil:
 		return "", err
-	case len(entries) > 0 && !clobber:
-		return "", fmt.Errorf("output directory %s isn't empty; pass --clobber to empty it first", abs)
+	}
+	if _, err := os.Stat(filepath.Join(abs, markerFile)); err != nil {
+		return "", fmt.Errorf("output directory %s isn't empty and isn't a previous export (it has no %s file), "+
+			"so it's left alone, even with --clobber: choose an empty or new directory", abs, markerFile)
+	}
+	if !clobber {
+		return "", fmt.Errorf("output directory %s holds a previous export; pass --clobber to replace it", abs)
 	}
 	return abs, nil
 }
 
-// prepareDir makes the absolute path dir an empty directory. It checks
-// again, since files can appear during discovery: without clobber a
-// non-empty directory is refused, and only with it is anything removed.
+// prepareDir makes the absolute path dir an empty directory holding
+// markerFile. It checks again, since files can appear while the objects are
+// listed: only a previous export, with clobber set, is emptied.
 func prepareDir(dir string, clobber bool) error {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return os.MkdirAll(dir, 0o755)
-	}
-	if err != nil {
+	if _, err := checkDir(dir, clobber); err != nil {
 		return err
 	}
-	if len(entries) > 0 && !clobber {
-		return fmt.Errorf("output directory %s isn't empty; pass --clobber to empty it first", dir)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
 	}
 	for _, e := range entries {
 		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
 			return err
 		}
 	}
-	return nil
+	return os.WriteFile(filepath.Join(dir, markerFile),
+		[]byte("Written by kloudfuse-tf-export. --clobber empties only a directory holding this file.\n"), 0o644)
 }
 
 func logf(cfg Config, format string, args ...any) {
@@ -246,53 +294,147 @@ func sortedTypes[V any](m map[string]V) []string {
 
 // generate has Terraform generate the resource blocks. An import that fails
 // fails the whole plan, so each failed import is dropped, with its error kept
-// for the report, and the plan runs again, until it succeeds. An error that
-// names no import fails the run.
+// for the report, and the plan runs again, until it succeeds.
+//
+// A failure is put down to an object when its diagnostic carries the object's
+// address, or quotes the import ID of exactly one object; failing that, the
+// imports are halved until the failing ones are found. An error that looks
+// like the install or the token rather than one object (401, 403, 429, 5xx,
+// a timeout) fails the run instead: dropping objects for it would shrink the
+// export quietly.
 func generate(ctx context.Context, tf *terraform, objs []Object, importsPath, resourcesPath string) (map[string]string, error) {
 	failed := map[string]string{}
-	for attempt := 0; attempt <= len(objs); attempt++ {
-		// -generate-config-out refuses to overwrite a file.
-		if err := os.Remove(resourcesPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	remaining := append([]Object(nil), objs...)
+	for len(remaining) > 0 {
+		if err := writeImportsFile(importsPath, remaining); err != nil {
 			return nil, err
 		}
 		byAddr, general, err := tf.generate(ctx, resourcesPath)
 		if err == nil {
 			return failed, nil
 		}
-		dropped := map[string]bool{}
+		if msg := transientError(byAddr, general); msg != "" {
+			return nil, fmt.Errorf("terraform plan -generate-config-out failed on what looks like the install, not "+
+				"one object; nothing was left out. Check the URL and token and try again: %s", msg)
+		}
+		dropped := map[string]string{}
 		for a, msg := range byAddr {
-			failed[a], dropped[a] = msg, true
+			dropped[a] = msg
 		}
 		var unattributed []string
 		for _, msg := range general {
-			if a := mentionedAddress(msg, objs); a != "" && !dropped[a] {
-				failed[a], dropped[a] = msg, true
+			if a := mentionedObject(msg, remaining); a != "" {
+				dropped[a] = strings.TrimSpace(dropped[a] + " " + msg)
 				continue
 			}
 			unattributed = append(unattributed, msg)
 		}
+		if len(unattributed) > 0 {
+			logf(tf.cfg, "Finding the imports that fail: %s", strings.Join(unattributed, "; "))
+			found, err := isolateFailures(ctx, tf, remaining, importsPath, resourcesPath)
+			if err != nil {
+				return nil, err
+			}
+			for a, msg := range found {
+				dropped[a] = msg
+			}
+		}
 		if len(dropped) == 0 {
-			if len(unattributed) == 0 {
+			if len(general) == 0 {
 				return nil, fmt.Errorf("terraform plan -generate-config-out: %w", err)
 			}
-			return nil, fmt.Errorf("terraform plan -generate-config-out: %s", strings.Join(unattributed, "; "))
+			return nil, fmt.Errorf("terraform plan -generate-config-out: %s", strings.Join(general, "; "))
 		}
-		for a := range dropped {
-			logf(tf.cfg, "Leaving out %s: %s", a, failed[a])
+		var next []Object
+		for _, o := range remaining {
+			if msg, ok := dropped[o.address()]; ok {
+				failed[o.address()] = msg
+				logf(tf.cfg, "Leaving out %s: %s", o.address(), msg)
+				continue
+			}
+			next = append(next, o)
 		}
-		if err := removeImports(importsPath, dropped); err != nil {
-			return nil, err
+		if len(next) == len(remaining) {
+			return nil, fmt.Errorf("terraform plan -generate-config-out failed on objects that aren't being exported: %v", dropped)
 		}
+		remaining = next
 	}
-	return nil, errors.New("terraform plan -generate-config-out kept failing")
+	// Every import failed: leave an empty imports.tf.
+	return failed, writeImportsFile(importsPath, nil)
 }
 
-// mentionedAddress returns the address of the object that msg names in
-// quotes, as Terraform's import errors do, or "".
-func mentionedAddress(msg string, objs []Object) string {
+// isolateFailures finds the objects whose import fails on its own, by
+// generating the configuration for halves of objs until each failing half is
+// one object. It returns their errors by address. The generated files are
+// scratch; generate writes the real ones afterwards.
+func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsPath, resourcesPath string) (map[string]string, error) {
+	out := map[string]string{}
+	var walk func(set []Object) error
+	walk = func(set []Object) error {
+		if err := writeImportsFile(importsPath, set); err != nil {
+			return err
+		}
+		byAddr, general, err := tf.generate(ctx, resourcesPath)
+		if err == nil {
+			return nil
+		}
+		if msg := transientError(byAddr, general); msg != "" {
+			return fmt.Errorf("terraform plan -generate-config-out failed on what looks like the install, not one object: %s", msg)
+		}
+		if len(set) == 1 {
+			msgs := append([]string(nil), general...)
+			for _, m := range byAddr {
+				msgs = append(msgs, m)
+			}
+			out[set[0].address()] = strings.Join(msgs, " ")
+			return nil
+		}
+		half := len(set) / 2
+		if err := walk(set[:half]); err != nil {
+			return err
+		}
+		return walk(set[half:])
+	}
+	return out, walk(objs)
+}
+
+// mentionedObject returns the address of the object a message names: in
+// quotes by its address, as Terraform's own import errors do, or else by its
+// import ID, as the provider's do, when exactly one object has that ID.
+func mentionedObject(msg string, objs []Object) string {
 	for _, o := range objs {
 		if strings.Contains(msg, `"`+o.address()+`"`) {
 			return o.address()
+		}
+	}
+	found := ""
+	for _, o := range objs {
+		if strings.Contains(msg, `"`+o.ID+`"`) {
+			if found != "" {
+				return ""
+			}
+			found = o.address()
+		}
+	}
+	return found
+}
+
+// transientPattern matches the errors that come from the install or the
+// connection rather than from one object.
+var transientPattern = regexp.MustCompile(`: (401|403|407|408|429|5\d\d)\b|(?i)unauthori[sz]ed|forbidden|too many requests|` +
+	`context deadline exceeded|i/o timeout|connection refused|connection reset|no such host|TLS handshake`)
+
+// transientError returns the first diagnostic that looks like the install or
+// the connection failing, or "".
+func transientError(byAddr map[string]string, general []string) string {
+	for _, m := range general {
+		if transientPattern.MatchString(m) {
+			return m
+		}
+	}
+	for _, a := range sortedTypes(byAddr) {
+		if transientPattern.MatchString(byAddr[a]) {
+			return a + ": " + byAddr[a]
 		}
 	}
 	return ""

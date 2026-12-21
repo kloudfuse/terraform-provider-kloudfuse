@@ -143,10 +143,13 @@ func nestedSecrets(settings map[string]any, prefix string) []string {
 }
 
 // discover runs the listers the filter needs and returns the objects it
-// picks. Picked objects that can't be exported, and a lister's error, are
-// reported; the other types still export.
-func discover(ctx context.Context, cfg Config, res *Result) ([]Object, error) {
+// picks, and whether any lister failed. Picked objects that can't be
+// exported, and a lister's error, are reported; the other types still
+// export. A --folder that can't be resolved is an error.
+func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool, error) {
 	var all []Object
+	listed := map[string]bool{}
+	failed := false
 	for _, l := range listers {
 		if !cfg.Filter.wantsType(l.typ) {
 			continue
@@ -154,17 +157,19 @@ func discover(ctx context.Context, cfg Config, res *Result) ([]Object, error) {
 		logf(cfg, "Listing %s.", l.typ)
 		found, err := l.list(ctx, cfg.Client)
 		if err != nil {
+			failed = true
 			res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: l.typ,
 				Detail: fmt.Sprintf("Listing failed: %v", err)})
 			continue
 		}
+		listed[l.typ] = true
 		all = append(all, found...)
 	}
 	// Names first, so the filter can match them.
 	assignNames(all)
 	inFolders, err := folderSet(ctx, cfg, all)
 	if err != nil {
-		return nil, fmt.Errorf("--folder: %w", err)
+		return nil, failed, fmt.Errorf("--folder: %w", err)
 	}
 	var picked []Object
 	for _, o := range all {
@@ -181,10 +186,21 @@ func discover(ctx context.Context, cfg Config, res *Result) ([]Object, error) {
 		picked = append(picked, o)
 	}
 	for _, missing := range cfg.Filter.missingIDs(all) {
-		res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: missing[0], Object: missing[1],
-			Detail: "It's in the IDs file, but the install has no such object, or the token can't see it."})
+		detail := "It's in the IDs file, but the install has no such object, or the token can't see it."
+		switch {
+		case !cfg.Filter.wantsType(missing[0]):
+			detail = "It's in the IDs file, but --include or --exclude leaves its type out."
+		case !listed[missing[0]]:
+			// The listing failure is reported already.
+			continue
+		}
+		res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: missing[0], Object: missing[1], Detail: detail})
 	}
-	return picked, nil
+	for _, p := range cfg.Filter.unmatchedPatterns(all) {
+		res.Problems = append(res.Problems, Problem{Kind: NeedsAttention, Type: strings.SplitN(p, ".", 2)[0],
+			Object: p, Detail: "This --include pattern matched no object."})
+	}
+	return picked, failed, nil
 }
 
 // assignNames gives each object a resource name made from its label: lower
@@ -329,10 +345,12 @@ func folderSet(ctx context.Context, cfg Config, listed []Object) (folders, error
 			all = append(all, o)
 		}
 	}
-	if !cfg.Filter.wantsType("kloudfuse_folder") {
+	// List them here when they weren't, or their listing failed, so a
+	// failure shows the API's error, not "no folder".
+	if !cfg.Filter.wantsType("kloudfuse_folder") || len(all) == 0 {
 		var err error
 		if all, err = listFolders(ctx, cfg.Client); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("listing folders: %w", err)
 		}
 	}
 	byUID := map[string]Object{}
@@ -361,16 +379,30 @@ func folderSet(ctx context.Context, cfg Config, listed []Object) (folders, error
 		}
 	}
 	for _, want := range cfg.Filter.Folders {
-		want = strings.Trim(strings.TrimSpace(want), "/")
-		found := false
+		want = strings.TrimSpace(want)
+		// A uid, exactly, names one folder.
+		if _, ok := byUID[want]; ok {
+			add(want)
+			continue
+		}
+		// Otherwise a title path, without regard to case. Titles can contain
+		// "/", so a path can name more than one folder: that's an error.
+		trimmed := strings.Trim(want, "/")
+		var matches []string
 		for _, o := range all {
-			if o.ID == want || path(o.ID) == want {
-				add(o.ID)
-				found = true
+			if strings.EqualFold(path(o.ID), trimmed) {
+				matches = append(matches, o.ID)
 			}
 		}
-		if !found {
+		switch len(matches) {
+		case 0:
 			return nil, fmt.Errorf("no folder has the uid or path %q", want)
+		case 1:
+			add(matches[0])
+		default:
+			sort.Strings(matches)
+			return nil, fmt.Errorf("the path %q names more than one folder (uids %s): pass a uid instead",
+				want, strings.Join(matches, ", "))
 		}
 	}
 	return out, nil

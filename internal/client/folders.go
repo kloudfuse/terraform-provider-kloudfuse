@@ -50,6 +50,7 @@ const (
 // /api/search.
 func (c *Client) SearchAll(ctx context.Context, typ string) ([]SearchHit, error) {
 	var all []SearchHit
+	seen := map[string]bool{}
 	for page := 1; page <= searchMaxPages; page++ {
 		q := url.Values{}
 		q.Set("type", typ)
@@ -59,7 +60,14 @@ func (c *Client) SearchAll(ctx context.Context, typ string) ([]SearchHit, error)
 		if err := c.Get(ctx, "/grafana/api/search", q, &hits); err != nil {
 			return nil, err
 		}
-		all = append(all, hits...)
+		// A hit can repeat across pages when objects are added while
+		// paging; keep each uid once.
+		for _, h := range hits {
+			if !seen[h.UID] {
+				seen[h.UID] = true
+				all = append(all, h)
+			}
+		}
 		if len(hits) < searchPageSize {
 			return all, nil
 		}
