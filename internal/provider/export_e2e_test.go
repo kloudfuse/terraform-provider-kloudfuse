@@ -1,0 +1,310 @@
+package provider
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
+)
+
+// The exporter's end-to-end tests run the real kloudfuse-tf-export and
+// terraform binaries against the fake install, with Terraform using a
+// provider built from this checkout (dev_overrides). They need terraform on
+// PATH, as the other tests here do.
+
+var (
+	exportBinsOnce sync.Once
+	exportBinsDir  string
+	exportBinsErr  error
+)
+
+// TestMain removes the binaries exportBins built.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if exportBinsDir != "" {
+		_ = os.RemoveAll(exportBinsDir)
+	}
+	os.Exit(code)
+}
+
+// exportBins builds the provider and the exporter once per test run.
+func exportBins(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("terraform"); err != nil {
+		t.Skip("terraform isn't on PATH")
+	}
+	if testing.Short() {
+		t.Skip("builds binaries; skipped with -short")
+	}
+	exportBinsOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "kloudfuse-tf-export-bins")
+		if err != nil {
+			exportBinsErr = err
+			return
+		}
+		exportBinsDir = dir
+		// The provider goes into a filesystem mirror in the unpacked layout,
+		// so terraform init installs it as it would from the Registry.
+		// The provider is built for Terraform's platform, which can differ
+		// from Go's (an x86 Go on an arm64 Mac).
+		platform, err := terraformPlatform()
+		if err != nil {
+			exportBinsErr = err
+			return
+		}
+		goos, goarch, _ := strings.Cut(platform, "_")
+		provider := filepath.Join("mirror", "registry.terraform.io", "kloudfuse", "kloudfuse", "0.0.1",
+			platform, "terraform-provider-kloudfuse_v0.0.1")
+		for pkg, out := range map[string]string{
+			"github.com/kloudfuse/terraform-provider-kloudfuse":                         provider,
+			"github.com/kloudfuse/terraform-provider-kloudfuse/cmd/kloudfuse-tf-export": "kloudfuse-tf-export",
+		} {
+			cmd := exec.Command("go", "build", "-o", filepath.Join(dir, out), pkg)
+			if out == provider {
+				cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch)
+			}
+			if b, err := cmd.CombinedOutput(); err != nil {
+				exportBinsErr = fmt.Errorf("go build %s: %v\n%s", pkg, err, b)
+				return
+			}
+		}
+	})
+	if exportBinsErr != nil {
+		t.Fatal(exportBinsErr)
+	}
+	return exportBinsDir
+}
+
+// terraformPlatform returns the os_arch of the terraform on PATH.
+func terraformPlatform() (string, error) {
+	out, err := exec.Command("terraform", "version", "-json").Output()
+	if err != nil {
+		return "", fmt.Errorf("terraform version -json: %w", err)
+	}
+	var v struct {
+		Platform string `json:"platform"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil || v.Platform == "" {
+		return runtime.GOOS + "_" + runtime.GOARCH, nil
+	}
+	return v.Platform, nil
+}
+
+type exportRun struct {
+	code   int
+	stderr string
+	dir    string
+}
+
+func (r exportRun) file(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(r.dir, name))
+	if err != nil {
+		t.Fatalf("%s: %v\nexporter output:\n%s", name, err, r.stderr)
+	}
+	return string(b)
+}
+
+// runExport runs kloudfuse-tf-export against the fake into a new directory.
+func runExport(t *testing.T, f *fakeUMS, args ...string) exportRun {
+	t.Helper()
+	bins := exportBins(t)
+	work := t.TempDir()
+	cliConfig := filepath.Join(work, "terraformrc")
+	if err := os.WriteFile(cliConfig, []byte(fmt.Sprintf(`provider_installation {
+  filesystem_mirror {
+    path    = %q
+    include = ["kloudfuse/kloudfuse"]
+  }
+  direct {
+    exclude = ["kloudfuse/kloudfuse"]
+  }
+}
+`, filepath.Join(bins, "mirror"))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(work, "out")
+	cmd := exec.Command(filepath.Join(bins, "kloudfuse-tf-export"), append([]string{"--output-dir", out}, args...)...)
+	cmd.Dir = work
+	cmd.Env = append(os.Environ(),
+		"KLOUDFUSE_URL="+f.URL(),
+		"KLOUDFUSE_TOKEN=test-token",
+		"TF_CLI_CONFIG_FILE="+cliConfig,
+		"TF_IN_AUTOMATION=1",
+		"CHECKPOINT_DISABLE=1",
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.Stdout = &stderr
+	err := cmd.Run()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return exportRun{code: code, stderr: stderr.String(), dir: out}
+}
+
+// seedExportFixtures gives the fake two folders, three dashboards (two titled
+// alike, in different folders) and a second contact point next to the
+// default one.
+func seedExportFixtures(f *fakeUMS) {
+	f.addFolder("sre", "SRE")
+	f.addFolder("payments", "Payments")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for uid, d := range map[string]struct{ title, folder string }{
+		"sre-errors":      {"Errors", "sre"},
+		"payments-errors": {"Errors", "payments"},
+		"overview":        {"Overview", ""},
+	} {
+		f.dashboards[uid] = &fakeDashboard{
+			model:     map[string]any{"uid": uid, "title": d.title, "panels": []any{}, "schemaVersion": 39},
+			folderUID: d.folder,
+			version:   1,
+		}
+	}
+	n := f.notif()
+	n.integrations = append(n.integrations, &client.ContactPointIntegration{
+		UID: "pager-1", Name: "Pager duty", Type: "webhook",
+		Settings: map[string]any{"url": "https://hooks.example.com/pager"},
+	})
+}
+
+func TestExport_EndToEnd(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+
+	run := runExport(t, f)
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s\nREPORT.md:\n%s", run.code, run.stderr, run.file(t, "REPORT.md"))
+	}
+
+	imports := run.file(t, "imports.tf")
+	for _, want := range []string{
+		"to = kloudfuse_folder.payments",
+		"to = kloudfuse_folder.sre",
+		// Same title: named in import ID order.
+		"to = kloudfuse_dashboard.errors\n  id = \"payments-errors\"",
+		"to = kloudfuse_dashboard.errors_2\n  id = \"sre-errors\"",
+		"to = kloudfuse_dashboard.overview",
+		"to = kloudfuse_contact_point.default_email",
+		"to = kloudfuse_contact_point.pager_duty\n  id = \"Pager duty\"",
+	} {
+		if !strings.Contains(imports, want) {
+			t.Errorf("imports.tf lacks %q:\n%s", want, imports)
+		}
+	}
+	resources := run.file(t, "resources.tf")
+	for _, want := range []string{
+		`resource "kloudfuse_folder" "sre"`,
+		`resource "kloudfuse_dashboard" "errors_2"`,
+		`resource "kloudfuse_contact_point" "pager_duty"`,
+	} {
+		if !strings.Contains(resources, want) {
+			t.Errorf("resources.tf lacks %q:\n%s", want, resources)
+		}
+	}
+	provider := run.file(t, "provider.tf")
+	if !strings.Contains(provider, `source = "kloudfuse/kloudfuse"`) || strings.Contains(provider, "version") {
+		t.Errorf("provider.tf: a dev build pins no version:\n%s", provider)
+	}
+	report := run.file(t, "REPORT.md")
+	for _, want := range []string{
+		"| `kloudfuse_contact_point` | 2 |",
+		"| `kloudfuse_dashboard` | 3 |",
+		"| `kloudfuse_folder` | 2 |",
+		"## Needs attention before applying",
+		"| `kloudfuse_contact_point` | Pager duty | Secrets can't be read back",
+		// The fake's contact points have no routes, so applying adds them.
+		"| `kloudfuse_contact_point` | kloudfuse_contact_point.pager_duty | Its route in the notification policy tree is missing",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
+		}
+	}
+	if strings.Contains(report, "## Plan changes") {
+		t.Errorf("the verify plan found changes:\n%s", report)
+	}
+}
+
+func TestExport_Filters(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+
+	t.Run("include and exclude", func(t *testing.T) {
+		run := runExport(t, f, "--include", "kloudfuse_dashboard.*", "--exclude", "kloudfuse_dashboard.overview")
+		if run.code != 0 {
+			t.Fatalf("exit %d\n%s", run.code, run.stderr)
+		}
+		imports := run.file(t, "imports.tf")
+		if strings.Count(imports, "import {") != 2 || strings.Contains(imports, "overview") || strings.Contains(imports, "kloudfuse_folder") {
+			t.Errorf("want the two Errors dashboards only:\n%s", imports)
+		}
+	})
+
+	t.Run("IDs file", func(t *testing.T) {
+		ids := filepath.Join(t.TempDir(), "ids.txt")
+		if err := os.WriteFile(ids, []byte("# objects to move\nkloudfuse_dashboard overview\nkloudfuse_contact_point Pager duty\nkloudfuse_folder gone\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run := runExport(t, f, "--ids-file", ids)
+		if run.code != 0 {
+			t.Fatalf("exit %d\n%s", run.code, run.stderr)
+		}
+		imports := run.file(t, "imports.tf")
+		if strings.Count(imports, "import {") != 2 || !strings.Contains(imports, `id = "overview"`) || !strings.Contains(imports, `id = "Pager duty"`) {
+			t.Errorf("want exactly the overview dashboard and the Pager duty contact point:\n%s", imports)
+		}
+		if report := run.file(t, "REPORT.md"); !strings.Contains(report, "| `kloudfuse_folder` | gone | It's in the IDs file") {
+			t.Errorf("REPORT.md should report the missing folder:\n%s", report)
+		}
+	})
+
+	t.Run("not empty", func(t *testing.T) {
+		run := runExport(t, f, "--include", "kloudfuse_folder.*")
+		if run.code != 0 {
+			t.Fatalf("exit %d\n%s", run.code, run.stderr)
+		}
+		// A second run into the same directory is refused without --clobber.
+		cmd := exec.Command(filepath.Join(exportBins(t), "kloudfuse-tf-export"), "--output-dir", run.dir)
+		cmd.Env = append(os.Environ(), "KLOUDFUSE_URL="+f.URL(), "KLOUDFUSE_TOKEN=test-token")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "isn't empty; pass --clobber") {
+			t.Errorf("want a refusal, got %v:\n%s", err, out)
+		}
+	})
+}
+
+// An object whose import fails is reported, and the others still export.
+func TestExport_ImportFailure(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	f.mu.Lock()
+	f.extraSearchHits = []client.SearchHit{{UID: "vanished", Title: "Vanished", Type: "dash-db"}}
+	f.mu.Unlock()
+
+	run := runExport(t, f, "--include", "kloudfuse_dashboard.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s", run.code, run.stderr)
+	}
+	imports := run.file(t, "imports.tf")
+	if strings.Contains(imports, "vanished") || strings.Count(imports, "import {") != 3 {
+		t.Errorf("want the three readable dashboards only:\n%s", imports)
+	}
+	report := run.file(t, "REPORT.md")
+	for _, want := range []string{"| `kloudfuse_dashboard` | 3 |", "## Not exported", "| `kloudfuse_dashboard` | Vanished |"} {
+		if !strings.Contains(report, want) {
+			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
+		}
+	}
+}
