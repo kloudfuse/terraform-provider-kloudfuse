@@ -42,9 +42,14 @@ const generatedComment = "__generated__ by Terraform"
 
 // tidy rewrites the generated resources.tf into one file per area: it drops
 // null and default attributes, writes references to the other exported
-// objects instead of their IDs, and moves dashboard JSON into files. planned
-// holds the imported values, which the references and JSON come from.
-func tidy(dir string, objs []Object, kept map[string]bool, planned *tfjson.Plan) error {
+// objects instead of their IDs, and moves dashboard JSON into files. The
+// references and the JSON come from the imported values, the plan's prior
+// state: that is what Kloudfuse stores, byte for byte.
+//
+// Every file is written under a temporary name first and renamed once all are
+// written, so a failure part way leaves resources.tf as it was and no other
+// new file.
+func tidy(dir string, objs []Object, kept map[string]bool, plan *tfjson.Plan) error {
 	src, err := os.ReadFile(filepath.Join(dir, resourcesFile))
 	if err != nil {
 		return err
@@ -53,7 +58,7 @@ func tidy(dir string, objs []Object, kept map[string]bool, planned *tfjson.Plan)
 	if diags.HasErrors() {
 		return fmt.Errorf("reading %s: %s", resourcesFile, diags.Error())
 	}
-	values := plannedValues(planned)
+	values := priorValues(plan)
 	refIndex := referenceIndex(values)
 	blocks := map[string]*hclwrite.Block{}
 	for _, b := range f.Body().Blocks() {
@@ -63,6 +68,7 @@ func tidy(dir string, objs []Object, kept map[string]bool, planned *tfjson.Plan)
 	}
 	schemas := providerSchemas()
 
+	staged := &stagedFiles{dir: dir}
 	files := map[string]*hclwrite.File{}
 	var order []string
 	for _, o := range objs {
@@ -75,7 +81,8 @@ func tidy(dir string, objs []Object, kept map[string]bool, planned *tfjson.Plan)
 		stripDefaults(b.Body(), rs, "")
 		writeReferences(b.Body(), o.Type, refIndex)
 		if jf, ok := jsonFiles[o.Type]; ok {
-			if err := moveJSONToFile(dir, b.Body(), jf.attr, jf.dir, o.Name, values[addr][jf.attr]); err != nil {
+			if err := moveJSONToFile(staged, b.Body(), jf.attr, jf.dir, o.Name, values[addr][jf.attr]); err != nil {
+				staged.discard()
 				return fmt.Errorf("%s: %w", addr, err)
 			}
 		}
@@ -91,21 +98,77 @@ func tidy(dir string, objs []Object, kept map[string]bool, planned *tfjson.Plan)
 		out.Body().AppendBlock(withoutGeneratedComment(b))
 	}
 	for _, name := range order {
-		if err := os.WriteFile(filepath.Join(dir, name), hclwrite.Format(files[name].Bytes()), 0o644); err != nil {
+		if err := staged.write(name, hclwrite.Format(files[name].Bytes())); err != nil {
+			staged.discard()
 			return err
 		}
+	}
+	if err := staged.commit(); err != nil {
+		return err
 	}
 	return os.Remove(filepath.Join(dir, resourcesFile))
 }
 
-// plannedValues returns each resource's planned attribute values by address.
-func plannedValues(plan *tfjson.Plan) map[string]map[string]any {
+// stagedFiles writes files under temporary names, to rename them all at once.
+type stagedFiles struct {
+	dir   string
+	names []string
+	dirs  []string
+}
+
+const stagedSuffix = ".kloudfuse-tf-export-tmp"
+
+func (s *stagedFiles) write(name string, content []byte) error {
+	full := filepath.Join(s.dir, name)
+	if sub := filepath.Dir(full); sub != s.dir {
+		if _, err := os.Stat(sub); os.IsNotExist(err) {
+			if err := os.MkdirAll(sub, 0o755); err != nil {
+				return err
+			}
+			s.dirs = append(s.dirs, sub)
+		}
+	}
+	if err := os.WriteFile(full+stagedSuffix, content, 0o644); err != nil {
+		return err
+	}
+	s.names = append(s.names, name)
+	return nil
+}
+
+// discard removes the staged files and the directories made for them.
+func (s *stagedFiles) discard() {
+	for _, n := range s.names {
+		_ = os.Remove(filepath.Join(s.dir, n) + stagedSuffix)
+	}
+	for _, d := range s.dirs {
+		_ = os.Remove(d)
+	}
+}
+
+func (s *stagedFiles) commit() error {
+	for _, n := range s.names {
+		full := filepath.Join(s.dir, n)
+		if err := os.Rename(full+stagedSuffix, full); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// priorValues returns each imported resource's values as Kloudfuse stores
+// them, by address.
+func priorValues(plan *tfjson.Plan) map[string]map[string]any {
 	out := map[string]map[string]any{}
-	if plan == nil || plan.PlannedValues == nil || plan.PlannedValues.RootModule == nil {
+	if plan == nil {
 		return out
 	}
-	for _, r := range plan.PlannedValues.RootModule.Resources {
-		out[r.Address] = r.AttributeValues
+	for _, rc := range plan.ResourceChanges {
+		if rc.Change == nil {
+			continue
+		}
+		if before, ok := rc.Change.Before.(map[string]any); ok {
+			out[rc.Address] = before
+		}
 	}
 	return out
 }
@@ -230,24 +293,21 @@ func writeReferences(body *hclwrite.Body, typ string, index map[string]map[strin
 	}
 }
 
-// moveJSONToFile writes the attribute's planned JSON to <subdir>/<name>.json
+// moveJSONToFile stages the attribute's stored JSON as <subdir>/<name>.json
 // and loads it with file() instead. The file holds the JSON exactly as
 // Kloudfuse stores it, not indented: Terraform compares the configured
 // string with the state byte for byte when planning, so reformatted JSON
 // would plan an update of each object (the provider's semantic equality
 // applies only when it reads or applies).
-func moveJSONToFile(dir string, body *hclwrite.Body, attr, subdir, name string, planned any) error {
-	s, ok := planned.(string)
+func moveJSONToFile(staged *stagedFiles, body *hclwrite.Body, attr, subdir, name string, stored any) error {
+	s, ok := stored.(string)
 	if !ok || body.GetAttribute(attr) == nil {
 		return nil
 	}
 	if !json.Valid([]byte(s)) {
 		return fmt.Errorf("%s isn't JSON", attr)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, subdir), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(dir, subdir, name+".json"), []byte(s), 0o644); err != nil {
+	if err := staged.write(filepath.Join(subdir, name+".json"), []byte(s)); err != nil {
 		return err
 	}
 	body.SetAttributeRaw(attr, exprTokens(fmt.Sprintf(`file("${path.module}/%s/%s.json")`, subdir, name)))

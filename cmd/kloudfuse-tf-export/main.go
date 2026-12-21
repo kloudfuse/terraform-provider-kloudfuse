@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/export"
@@ -125,7 +126,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	res, err := export.Run(ctx, export.Config{
 		Client:     c,
