@@ -299,6 +299,18 @@ const installFile = "install.tf"
 
 // typeNotes are the report's notes on every exported object of a type, said
 // once per type.
+// destroyDeletes are the install-wide resources whose destroy deletes what
+// they hold, not just their lock: tidy gives them
+// lifecycle { prevent_destroy = true }, and the report says what destroy
+// would delete.
+var destroyDeletes = map[string]string{
+	"kloudfuse_log_pipelines":       "every log parser pipeline, so logs aren't parsed by them",
+	"kloudfuse_log_parser_settings": "every parser setting, so the built-in defaults apply",
+	"kloudfuse_remap_config":        "every remap rule",
+	"kloudfuse_archives":            "every archive it holds (logs already archived stay in the bucket)",
+	"kloudfuse_rate_control_policy": "the stream's policy and its label rules",
+}
+
 var typeNotes = map[string]string{
 	"kloudfuse_contact_point": "Secrets can't be read back, so `secure_settings` is empty. Applying keeps the top-level " +
 		"secrets they have, such as a webhook URL or a token; add `secure_settings` to manage them with Terraform.",
@@ -334,9 +346,14 @@ func attentionNotes(objs []Object, kept map[string]bool) []Problem {
 			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label, Detail: n})
 		}
 		if areaFile(o.Type) == installFile {
-			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label,
-				Detail: "Install-wide: keep it in exactly one Terraform configuration. It's in " + installFile +
-					", so leaving it out of this one means deleting that file's block and its import."})
+			detail := "Install-wide: keep it in exactly one Terraform configuration. It's in " + installFile +
+				", so leaving it out of this one means deleting that file's block and its import."
+			if what, ok := destroyDeletes[o.Type]; ok {
+				detail += " Destroying it deletes " + what + ": its block has `lifecycle { prevent_destroy = true }`, " +
+					"which stops `terraform destroy`, but deleting the block still destroys it. To stop managing it " +
+					"without that, use `terraform state rm` and detach it in the UI."
+			}
+			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label, Detail: detail})
 		}
 	}
 	for _, typ := range sortedTypes(counts) {

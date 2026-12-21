@@ -39,16 +39,6 @@ func (c *Client) ListScheduledSearches(ctx context.Context) ([]ScheduledSearch, 
 	return out, nil
 }
 
-// ListScheduledViews returns every scheduled view.
-func (c *Client) ListScheduledViews(ctx context.Context) ([]ScheduledView, error) {
-	var out []ScheduledView
-	q := `query { getScheduledViews { ` + scheduledViewFields + ` } }`
-	if err := c.LogsGraphQL(ctx, q, nil, "getScheduledViews", &out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 // ListFavoriteFacets returns every favorite facet, in every group.
 func (c *Client) ListFavoriteFacets(ctx context.Context) ([]FavoriteFacet, error) {
 	var out []FavoriteFacet
@@ -67,70 +57,6 @@ func (c *Client) ListLookupTables(ctx context.Context) ([]LookupTable, error) {
 		return nil, err
 	}
 	return out, nil
-}
-
-// ListDerivedMetrics returns every derived metric. It fails rather than
-// return part of the list, should the API ever answer with fewer items than
-// its total.
-func (c *Client) ListDerivedMetrics(ctx context.Context) ([]DerivedMetric, error) {
-	var out struct {
-		Items []DerivedMetric `json:"items"`
-		Total int             `json:"total"`
-	}
-	q := `query { listDerivedMetrics { items { ` + derivedMetricFields + ` } total } }`
-	if err := c.ConfigGraphQL(ctx, q, nil, "listDerivedMetrics", &out); err != nil {
-		return nil, err
-	}
-	if out.Total > len(out.Items) {
-		return nil, fmt.Errorf("listDerivedMetrics returned %d of %d derived metrics", len(out.Items), out.Total)
-	}
-	return out.Items, nil
-}
-
-// ListMetricShapingRules returns every metric shaping rule, paging by
-// metricShapingRulePageSize until it has the total the API reports. A page
-// shorter than asked for doesn't end the listing; an empty one before the
-// total is an error rather than a partial list.
-func (c *Client) ListMetricShapingRules(ctx context.Context) ([]MetricShapingRule, error) {
-	q := `query($limit: Int, $offset: Int) { listMetricShapingRules(limit: $limit, offset: $offset) { items { ` + metricShapingRuleFields + ` } total } }`
-	var all []MetricShapingRule
-	for {
-		var page struct {
-			Items []MetricShapingRule `json:"items"`
-			Total int                 `json:"total"`
-		}
-		vars := map[string]any{"limit": metricShapingRulePageSize, "offset": len(all)}
-		if err := c.ConfigGraphQL(ctx, q, vars, "listMetricShapingRules", &page); err != nil {
-			return nil, err
-		}
-		all = append(all, page.Items...)
-		if len(all) >= page.Total {
-			return all, nil
-		}
-		if len(page.Items) == 0 {
-			return nil, fmt.Errorf("listMetricShapingRules returned %d of %d rules", len(all), page.Total)
-		}
-	}
-}
-
-// ingestKeyListLimit is the page firebird lists ingest keys by.
-const ingestKeyListLimit = 1000
-
-// ListIngestKeys returns every ingest key, those from the Helm values
-// (source "yaml") included.
-func (c *Client) ListIngestKeys(ctx context.Context) ([]IngestKey, error) {
-	var out struct {
-		Items []IngestKey `json:"items"`
-		Total int         `json:"total"`
-	}
-	q := fmt.Sprintf(`query { listAuthKeyLabels(limit: %d) { items { %s } total } }`, ingestKeyListLimit, ingestKeyFields)
-	if err := c.ConfigGraphQL(ctx, q, nil, "listAuthKeyLabels", &out); err != nil {
-		return nil, err
-	}
-	if out.Total > len(out.Items) {
-		return nil, fmt.Errorf("the install has %d ingest keys, more than the %d one list returns", out.Total, len(out.Items))
-	}
-	return out.Items, nil
 }
 
 // ListRumCustomFacets returns the custom facets of the application named
@@ -172,4 +98,69 @@ func (c *Client) ListRateControlPolicies(ctx context.Context) ([]RateControlPoli
 		}
 	}
 	return ps, nil
+}
+
+// configListPage is config-mgmt-service's largest list page
+// (maxRequestLimit); a larger limit is cut to it.
+const configListPage = 200
+
+// pageConfigList reads every item of a config-mgmt-service list query that
+// takes limit and offset and answers { items total }, a page at a time, until
+// it has the total. An empty page before the total is an error rather than a
+// partial list. extraArgs are more arguments, written into the query as is.
+func pageConfigList[T any](ctx context.Context, c *Client, field, fields, extraArgs string) ([]T, error) {
+	q := fmt.Sprintf(`query($limit: Int, $offset: Int) { %s(limit: $limit, offset: $offset%s) { items { %s } total } }`,
+		field, extraArgs, fields)
+	var all []T
+	for {
+		var page struct {
+			Items []T `json:"items"`
+			Total int `json:"total"`
+		}
+		vars := map[string]any{"limit": configListPage, "offset": len(all)}
+		if err := c.ConfigGraphQL(ctx, q, vars, field, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+		if len(all) >= page.Total {
+			return all, nil
+		}
+		if len(page.Items) == 0 {
+			return nil, fmt.Errorf("%s returned %d of %d items", field, len(all), page.Total)
+		}
+	}
+}
+
+// ListDerivedMetrics returns every derived metric.
+func (c *Client) ListDerivedMetrics(ctx context.Context) ([]DerivedMetric, error) {
+	return pageConfigList[DerivedMetric](ctx, c, "listDerivedMetrics", derivedMetricFields, "")
+}
+
+// ListMetricShapingRules returns every metric shaping rule.
+func (c *Client) ListMetricShapingRules(ctx context.Context) ([]MetricShapingRule, error) {
+	return pageConfigList[MetricShapingRule](ctx, c, "listMetricShapingRules", metricShapingRuleFields, "")
+}
+
+// ListIngestKeys returns every ingest key, those from the Helm values
+// (source "yaml") included.
+func (c *Client) ListIngestKeys(ctx context.Context) ([]IngestKey, error) {
+	return pageConfigList[IngestKey](ctx, c, "listAuthKeyLabels", ingestKeyFields, "")
+}
+
+// scheduledViewListLimit is asked of getScheduledViews, which has no offset
+// and otherwise stops at 200 (logs-query-service's PaginationLimit).
+const scheduledViewListLimit = 10000
+
+// ListScheduledViews returns every scheduled view. A full answer means there
+// may be more than it can list, which is an error rather than a partial list.
+func (c *Client) ListScheduledViews(ctx context.Context) ([]ScheduledView, error) {
+	var out []ScheduledView
+	q := fmt.Sprintf(`query { getScheduledViews(limit: %d) { %s } }`, scheduledViewListLimit, scheduledViewFields)
+	if err := c.LogsGraphQL(ctx, q, nil, "getScheduledViews", &out); err != nil {
+		return nil, err
+	}
+	if len(out) >= scheduledViewListLimit {
+		return nil, fmt.Errorf("getScheduledViews returned %d views, its limit: there may be more", len(out))
+	}
+	return out, nil
 }

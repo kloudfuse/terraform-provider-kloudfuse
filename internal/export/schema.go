@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/defaults"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/zclconf/go-cty/cty"
 
@@ -22,6 +23,9 @@ import (
 type resourceSchema struct {
 	attrs    map[string]bool
 	defaults map[string]cty.Value
+	// names are the attributes that can hold an object's name or ID: a
+	// string, or a list or set of strings.
+	names map[string]bool
 }
 
 var (
@@ -44,7 +48,7 @@ func providerSchemas() map[string]resourceSchema {
 			r.Metadata(ctx, resource.MetadataRequest{ProviderTypeName: pmeta.TypeName}, &meta)
 			var resp resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &resp)
-			rs := resourceSchema{attrs: map[string]bool{}, defaults: map[string]cty.Value{}}
+			rs := resourceSchema{attrs: map[string]bool{}, defaults: map[string]cty.Value{}, names: map[string]bool{}}
 			collectSchema(ctx, rs, "", resp.Schema.Attributes, resp.Schema.Blocks)
 			schemas[meta.TypeName] = rs
 		}
@@ -55,6 +59,14 @@ func providerSchemas() map[string]resourceSchema {
 func collectSchema(ctx context.Context, rs resourceSchema, prefix string, attrs map[string]schema.Attribute, blocks map[string]schema.Block) {
 	for name, a := range attrs {
 		rs.attrs[prefix+name] = true
+		switch a := a.(type) {
+		case schema.StringAttribute:
+			rs.names[prefix+name] = true
+		case schema.ListAttribute:
+			rs.names[prefix+name] = a.ElementType == types.StringType
+		case schema.SetAttribute:
+			rs.names[prefix+name] = a.ElementType == types.StringType
+		}
 		if v, ok := attributeDefault(ctx, a); ok {
 			rs.defaults[prefix+name] = v
 		}

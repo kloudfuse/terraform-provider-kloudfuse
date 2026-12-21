@@ -817,6 +817,19 @@ resource "kloudfuse_tiered_storage_policy" "logs" {
   min_age = "1d"
 }
 `, map[string]string{"regions.csv": "code,region\nus,United States\neu,Europe\n"})
+	// Objects the provider can't import, each of which used to abort the
+	// whole export: a workbook in an old format, a pipeline the UI made
+	// read-only (which fails the strict log pipelines read), and a price
+	// named with a "/". And what isn't exported at all: a key from the Helm
+	// values, and the built-in prices.
+	f.addWorkbook(client.SavedQuery{ID: "legacy-wb", Name: "Legacy", LogsState: "{not a logs state"})
+	f.mu.Lock()
+	f.pipelinesState().list = append(f.pipelinesState().list, &fakePipeline{ID: "ro", Name: "read-only", Editable: false, Enabled: true})
+	f.prices().user["openai/gpt-4o"] = fakePriceRow{pattern: "openai/gpt-4o", rates: [4]int64{1, 2, 0, 0}}
+	f.ingestKeys().yaml[client.IngestKeyYAMLIDPrefix+"helm"] = &client.IngestKey{ID: client.IngestKeyYAMLIDPrefix + "helm",
+		DisplayName: "helm", Source: client.IngestKeySourceYAML, Enabled: true}
+	f.mu.Unlock()
+
 	// Kloudfuse fills the Recents group itself: not something to export.
 	f.withFavoriteFacets(func(s *fakeFavoriteFacets) {
 		r := &client.FavoriteFacet{Name: "@host", DataType: "string", Group: client.FavoriteFacetRecentsGroup, DisplayName: "host"}
@@ -832,7 +845,7 @@ resource "kloudfuse_tiered_storage_policy" "logs" {
 		"kloudfuse_saved_query", "kloudfuse_scheduled_search", "kloudfuse_scheduled_view", "kloudfuse_favorite_facet",
 		"kloudfuse_derived_metric", "kloudfuse_metric_shaping_rule", "kloudfuse_ingest_key",
 		"kloudfuse_rum_application", "kloudfuse_rum_custom_facet", "kloudfuse_llm_model_price", "kloudfuse_slo",
-		"kloudfuse_rate_control_policy", "kloudfuse_tiered_storage_policy", "kloudfuse_log_pipelines",
+		"kloudfuse_rate_control_policy", "kloudfuse_tiered_storage_policy",
 		"kloudfuse_log_parser_settings", "kloudfuse_archives", "kloudfuse_remap_config", "kloudfuse_tiered_storage_cache",
 	} {
 		if !strings.Contains(imports, "to = "+typ+".") {
@@ -846,6 +859,11 @@ resource "kloudfuse_tiered_storage_policy" "logs" {
 		// token_name plans its default after an import, which only records it.
 		"| `kloudfuse_ingest_key` | kloudfuse_ingest_key.otel_collector_prod | `token_name` reads empty",
 		"| `kloudfuse_tiered_storage_policy` | LOGS | Install-wide",
+		"| `kloudfuse_saved_query` | Legacy | Unsupported saved query",
+		"| `kloudfuse_log_pipelines` | log pipelines |",
+		"| `kloudfuse_llm_model_price` | openai/gpt-4o |",
+		"| `kloudfuse_ingest_key` | helm | It comes from the Helm values",
+		"| `kloudfuse_remap_config` | remap config | Install-wide: keep it in exactly one Terraform configuration. It's in install.tf, so leaving it out of this one means deleting that file's block and its import. Destroying it deletes every remap rule",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
@@ -853,6 +871,13 @@ resource "kloudfuse_tiered_storage_policy" "logs" {
 	}
 	if strings.Contains(report, "Listing failed") || strings.Contains(report, "## Plan changes") {
 		t.Errorf("REPORT.md:\n%s", report)
+	}
+	// Only the price an admin added is exported, not the built-in ones.
+	if strings.Contains(imports, `id = "gpt-4o"`) || strings.Contains(imports, `id = "claude-sonnet-4"`) {
+		t.Errorf("built-in prices were exported:\n%s", imports)
+	}
+	if install := run.file(t, "install.tf"); !strings.Contains(install, "prevent_destroy = true") {
+		t.Errorf("install.tf should protect the destructive singletons:\n%s", install)
 	}
 	if strings.Contains(imports, "Recents") {
 		t.Errorf("the Recents group was exported:\n%s", imports)

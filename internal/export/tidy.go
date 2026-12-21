@@ -44,7 +44,6 @@ var references = []reference{
 	{typ: "kloudfuse_slo", attr: "contact_points", target: "kloudfuse_contact_point", targetAttr: "name"},
 	{typ: "kloudfuse_saved_query", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
 	{typ: "kloudfuse_scheduled_search", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
-	{typ: "kloudfuse_scheduled_search", attr: "contact_point", target: "kloudfuse_contact_point", targetAttr: "name"},
 	{typ: "kloudfuse_scheduled_view", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
 	{typ: "kloudfuse_favorite_facet", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
 	{typ: "kloudfuse_lookup_table", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
@@ -107,6 +106,10 @@ func tidy(dir string, objs []Object, kept map[string]bool, plan *tfjson.Plan) er
 		rs := schemas[o.Type]
 		stripDefaults(b.Body(), rs, "")
 		writeReferences(b.Body(), o.Type, refIndex)
+		if _, ok := destroyDeletes[o.Type]; ok {
+			lc := b.Body().AppendNewBlock("lifecycle", nil)
+			lc.Body().SetAttributeValue("prevent_destroy", cty.True)
+		}
 		if jf, ok := jsonFiles[o.Type]; ok {
 			if err := moveJSONToFile(staged, b.Body(), jf.attr, jf.dir, o.Name, values[addr][jf.attr]); err != nil {
 				staged.discard()
@@ -204,28 +207,45 @@ func priorValues(plan *tfjson.Plan) map[string]map[string]any {
 // refers to it: "kloudfuse_folder" → "sre" → kloudfuse_folder.sre.uid.
 func referenceIndex(values map[string]map[string]any) map[string]map[string]hcl.Traversal {
 	out := map[string]map[string]hcl.Traversal{}
+	ambiguous := map[string]map[string]bool{}
 	for _, ref := range references {
-		for addr, attrs := range values {
+		key := ref.target + "." + ref.targetAttr
+		for _, addr := range sortedTypes(values) {
 			typ, name, ok := strings.Cut(addr, ".")
 			if !ok || typ != ref.target {
 				continue
 			}
-			v, ok := attrs[ref.targetAttr].(string)
+			v, ok := values[addr][ref.targetAttr].(string)
 			if !ok || v == "" {
 				continue
 			}
-			key := ref.target + "." + ref.targetAttr
 			if out[key] == nil {
 				out[key] = map[string]hcl.Traversal{}
+				ambiguous[key] = map[string]bool{}
 			}
-			out[key][v] = hcl.Traversal{
+			t := hcl.Traversal{
 				hcl.TraverseRoot{Name: typ},
 				hcl.TraverseAttr{Name: name},
 				hcl.TraverseAttr{Name: ref.targetAttr},
 			}
+			// Two targets with the value (two RUM applications of one name):
+			// a reference couldn't tell which, so the value stays a literal.
+			if prev, ok := out[key][v]; ok && !sameTraversal(prev, t) {
+				ambiguous[key][v] = true
+			}
+			out[key][v] = t
+		}
+	}
+	for key, vals := range ambiguous {
+		for v := range vals {
+			delete(out[key], v)
 		}
 	}
 	return out
+}
+
+func sameTraversal(a, b hcl.Traversal) bool {
+	return string(hclwrite.TokensForTraversal(a).Bytes()) == string(hclwrite.TokensForTraversal(b).Bytes())
 }
 
 // stripDefaults removes the attributes that are null or hold the schema's

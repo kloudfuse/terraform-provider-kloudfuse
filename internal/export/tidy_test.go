@@ -17,11 +17,12 @@ import (
 func TestReferencesMatchSchema(t *testing.T) {
 	s := providerSchemas()
 	for _, r := range references {
-		if !s[r.typ].attrs[r.attr] {
-			t.Errorf("%s has no attribute %s", r.typ, r.attr)
+		// Both ends hold names: a string, or a list or set of strings.
+		if !s[r.typ].names[r.attr] {
+			t.Errorf("%s.%s isn't a string or a list of strings", r.typ, r.attr)
 		}
-		if !s[r.target].attrs[r.targetAttr] {
-			t.Errorf("%s has no attribute %s", r.target, r.targetAttr)
+		if !s[r.target].names[r.targetAttr] {
+			t.Errorf("%s.%s isn't a string or a list of strings", r.target, r.targetAttr)
 		}
 		if r.whenAttr != "" && !s[r.typ].attrs[r.whenAttr] {
 			t.Errorf("%s has no attribute %s", r.typ, r.whenAttr)
@@ -245,5 +246,21 @@ func TestStripNestedNullsAndEmptyLists(t *testing.T) {
 	// A null list element keeps its place.
 	if !strings.Contains(got, `["x", null]`) {
 		t.Errorf("got:\n%s", got)
+	}
+}
+
+// A value two targets share stays a literal.
+func TestReferenceIndexAmbiguous(t *testing.T) {
+	index := referenceIndex(map[string]map[string]any{
+		"kloudfuse_rum_application.mobile":   {"name": "mobile"},
+		"kloudfuse_rum_application.mobile_2": {"name": "mobile"},
+		"kloudfuse_rum_application.web":      {"name": "web"},
+	})
+	got := index["kloudfuse_rum_application.name"]
+	if _, ok := got["mobile"]; ok {
+		t.Error("an ambiguous name should have no reference")
+	}
+	if _, ok := got["web"]; !ok {
+		t.Error("a unique name should have one")
 	}
 }
