@@ -335,8 +335,15 @@ func TestExport_Filters(t *testing.T) {
 		if d := run.file(t, "dashboards.tf"); !strings.Contains(d, "kloudfuse_folder.sre.uid") {
 			t.Errorf("dashboards.tf:\n%s", d)
 		}
-		if bad := runExport(t, f, "--folder", "Nope"); bad.code == 0 || !strings.Contains(bad.stderr, `no folder has the uid or path "Nope"`) {
-			t.Errorf("an unknown folder should fail, got %d:\n%s", bad.code, bad.stderr)
+		// An unknown folder fails before --clobber empties the directory.
+		cmd := exec.Command(filepath.Join(exportBins(t), "kloudfuse-tf-export"), "--output-dir", run.dir, "--clobber", "--folder", "Nope")
+		cmd.Env = append(os.Environ(), "KLOUDFUSE_URL="+f.URL(), "KLOUDFUSE_TOKEN=test-token")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), `no folder has the uid or path "Nope"`) {
+			t.Errorf("an unknown folder should fail, got %v:\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(run.dir, "imports.tf")); err != nil {
+			t.Errorf("the failed run emptied the output directory: %v", err)
 		}
 	})
 

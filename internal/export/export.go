@@ -94,7 +94,10 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if err := cfg.Filter.validate(); err != nil {
 		return nil, err
 	}
-	dir, err := prepareDir(cfg.OutputDir, cfg.Clobber)
+	// The directory is checked first, so a non-empty one is refused before
+	// the listing, but emptied (--clobber) only once discovery has
+	// succeeded: a bad --folder or a failed listing leaves it as it was.
+	dir, err := checkDir(cfg.OutputDir, cfg.Clobber)
 	if err != nil {
 		return nil, err
 	}
@@ -103,6 +106,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 
 	objs, err := discover(ctx, cfg, res)
 	if err != nil {
+		return nil, err
+	}
+	if err := prepareDir(dir); err != nil {
 		return nil, err
 	}
 	if len(objs) == 0 {
@@ -180,8 +186,9 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	return res, verifyErr
 }
 
-// prepareDir makes dir an empty directory and returns its absolute path.
-func prepareDir(dir string, clobber bool) (string, error) {
+// checkDir returns dir's absolute path, refusing a directory that isn't
+// empty unless clobber is set. It changes nothing.
+func checkDir(dir string, clobber bool) (string, error) {
 	if dir == "" {
 		return "", errors.New("no output directory")
 	}
@@ -192,20 +199,31 @@ func prepareDir(dir string, clobber bool) (string, error) {
 	entries, err := os.ReadDir(abs)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return abs, os.MkdirAll(abs, 0o755)
+		return abs, nil
 	case err != nil:
 		return "", err
-	case len(entries) == 0:
-		return abs, nil
-	case !clobber:
+	case len(entries) > 0 && !clobber:
 		return "", fmt.Errorf("output directory %s isn't empty; pass --clobber to empty it first", abs)
 	}
+	return abs, nil
+}
+
+// prepareDir makes the absolute path dir an empty directory, removing what
+// it holds.
+func prepareDir(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.MkdirAll(dir, 0o755)
+	}
+	if err != nil {
+		return err
+	}
 	for _, e := range entries {
-		if err := os.RemoveAll(filepath.Join(abs, e.Name())); err != nil {
-			return "", err
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
 		}
 	}
-	return abs, nil
+	return nil
 }
 
 func logf(cfg Config, format string, args ...any) {

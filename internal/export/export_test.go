@@ -179,20 +179,33 @@ func TestPlanDiagnostics(t *testing.T) {
 
 func TestPrepareDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "out")
-	if _, err := prepareDir(dir, false); err != nil {
+	abs, err := checkDir(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(abs); !os.IsNotExist(err) {
+		t.Error("checkDir creates nothing")
+	}
+	if err := prepareDir(abs); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "x.tf"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepareDir(dir, false); err == nil || !strings.Contains(err.Error(), "--clobber") {
+	if _, err := checkDir(dir, false); err == nil || !strings.Contains(err.Error(), "--clobber") {
 		t.Errorf("a non-empty directory needs --clobber: %v", err)
 	}
-	if _, err := prepareDir(dir, true); err != nil {
+	if _, err := checkDir(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("checkDir with --clobber still removes nothing: %v", entries)
+	}
+	if err := prepareDir(abs); err != nil {
 		t.Fatal(err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-		t.Errorf("--clobber should empty it: %v", entries)
+		t.Errorf("prepareDir should empty it: %v", entries)
 	}
 }
 
