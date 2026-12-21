@@ -1235,9 +1235,14 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 			EntityType string            `json:"entity_type"`
 			EntityName string            `json:"entity_name"`
 			Slots      client.QuerySlots `json:"slots"`
-		}{entityType, name, f.qp[key]}
-		if out.Slots == nil {
-			out.Slots = client.QuerySlots{}
+		}{entityType, name, client.QuerySlots{}}
+		// Like user-mgmt-service's GetEntitySlots: every class, an empty map
+		// for a class without rows.
+		for _, class := range []string{client.QueryClassInteractive, client.QueryClassMachine, client.QueryClassScheduled} {
+			out.Slots[class] = map[string]client.QuerySlot{}
+			for stream, slot := range f.qp[key][class] {
+				out.Slots[class][stream] = slot
+			}
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	case http.MethodPut:

@@ -47,15 +47,51 @@ func TestListMetricShapingRulesPages(t *testing.T) {
 	}
 }
 
-// ListDerivedMetrics fails rather than return part of the list.
-func TestListDerivedMetricsIncomplete(t *testing.T) {
+// Derived metrics and ingest keys page like shaping rules: config-mgmt-service
+// answers at most 200 per request.
+func TestPageConfigLists(t *testing.T) {
+	const total = 230
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
-			"listDerivedMetrics": map[string]any{"items": []map[string]any{{"outputMetricName": "a"}}, "total": 3}}})
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]int `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		field := "listDerivedMetrics"
+		if strings.Contains(body.Query, "listAuthKeyLabels") {
+			field = "listAuthKeyLabels"
+		}
+		offset := body.Variables["offset"]
+		var items []map[string]any
+		for i := offset; i < min(offset+min(body.Variables["limit"], 200), total); i++ {
+			items = append(items, map[string]any{"outputMetricName": fmt.Sprint(i), "id": fmt.Sprint(i)})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{field: map[string]any{"items": items, "total": total}}})
 	}))
 	defer srv.Close()
-	if _, err := newTestClient(t, srv, 0).ListDerivedMetrics(context.Background()); err == nil || !strings.Contains(err.Error(), "1 of 3") {
-		t.Errorf("want an incomplete-list error, got %v", err)
+	c := newTestClient(t, srv, 0)
+	dms, err := c.ListDerivedMetrics(context.Background())
+	if err != nil || len(dms) != total {
+		t.Errorf("derived metrics: %d, %v", len(dms), err)
+	}
+	keys, err := c.ListIngestKeys(context.Background())
+	if err != nil || len(keys) != total || keys[total-1].ID != fmt.Sprint(total-1) {
+		t.Errorf("ingest keys: %d, %v", len(keys), err)
+	}
+}
+
+// getScheduledViews has no offset: a full answer is an error, not a cut list.
+func TestListScheduledViewsFull(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		views := make([]map[string]any, scheduledViewListLimit)
+		for i := range views {
+			views[i] = map[string]any{"Name": fmt.Sprint(i)}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"getScheduledViews": views}})
+	}))
+	defer srv.Close()
+	if _, err := newTestClient(t, srv, 0).ListScheduledViews(context.Background()); err == nil {
+		t.Error("want an error for a full answer")
 	}
 }
 

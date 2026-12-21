@@ -8,6 +8,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclwrite"
+	tfjson "github.com/hashicorp/terraform-json"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -112,7 +113,75 @@ func editImports(importsPath string, keep func(addr string) bool) error {
 	return os.WriteFile(importsPath, bytes.TrimLeft(out, "\n"), 0o644)
 }
 
-// removeImports removes the import blocks for addrs.
-func removeImports(importsPath string, addrs map[string]bool) error {
-	return editImports(importsPath, func(addr string) bool { return !addrs[addr] })
+// keepStoredStrings rewrites, in the generated resourcesPath, every
+// jsonencode(...) attribute whose planned value differs from the imported
+// one into the imported string. Terraform renders jsonencode with its own
+// spelling (30 where Kloudfuse stores 3e1), and a plan compares strings byte
+// for byte, so the generated expression would plan an update. Attributes of
+// nested blocks are matched by position.
+func keepStoredStrings(resourcesPath string, plan *tfjson.Plan) error {
+	src, err := os.ReadFile(resourcesPath)
+	if err != nil {
+		return err
+	}
+	f, diags := hclwrite.ParseConfig(src, resourcesPath, hcl.InitialPos)
+	if diags.HasErrors() {
+		return fmt.Errorf("reading %s: %s", resourcesPath, diags.Error())
+	}
+	blocks := map[string]*hclwrite.Block{}
+	for _, b := range f.Body().Blocks() {
+		if b.Type() == "resource" && len(b.Labels()) == 2 {
+			blocks[b.Labels()[0]+"."+b.Labels()[1]] = b
+		}
+	}
+	changed := false
+	for _, rc := range plan.ResourceChanges {
+		if rc.Change == nil || rc.Change.Importing == nil {
+			continue
+		}
+		b, ok := blocks[rc.Address]
+		if !ok {
+			continue
+		}
+		before, _ := rc.Change.Before.(map[string]any)
+		after, _ := rc.Change.After.(map[string]any)
+		if pinStoredStrings(b.Body(), before, after) {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return os.WriteFile(resourcesPath, hclwrite.Format(f.Bytes()), 0o644)
+}
+
+func pinStoredStrings(body *hclwrite.Body, before, after map[string]any) bool {
+	changed := false
+	for name, a := range body.Attributes() {
+		was, ok := before[name].(string)
+		if !ok || was == after[name] {
+			continue
+		}
+		if !strings.HasPrefix(strings.TrimSpace(string(a.Expr().BuildTokens(nil).Bytes())), "jsonencode(") {
+			continue
+		}
+		body.SetAttributeValue(name, cty.StringVal(was))
+		changed = true
+	}
+	index := map[string]int{}
+	for _, nb := range body.Blocks() {
+		i := index[nb.Type()]
+		index[nb.Type()]++
+		bl, _ := before[nb.Type()].([]any)
+		al, _ := after[nb.Type()].([]any)
+		if i >= len(bl) || i >= len(al) {
+			continue
+		}
+		bm, _ := bl[i].(map[string]any)
+		am, _ := al[i].(map[string]any)
+		if pinStoredStrings(nb.Body(), bm, am) {
+			changed = true
+		}
+	}
+	return changed
 }

@@ -17,11 +17,12 @@ import (
 func TestReferencesMatchSchema(t *testing.T) {
 	s := providerSchemas()
 	for _, r := range references {
-		if !s[r.typ].attrs[r.attr] {
-			t.Errorf("%s has no attribute %s", r.typ, r.attr)
+		// Both ends hold names: a string, or a list or set of strings.
+		if !s[r.typ].names[r.attr] {
+			t.Errorf("%s.%s isn't a string or a list of strings", r.typ, r.attr)
 		}
-		if !s[r.target].attrs[r.targetAttr] {
-			t.Errorf("%s has no attribute %s", r.target, r.targetAttr)
+		if !s[r.target].names[r.targetAttr] {
+			t.Errorf("%s.%s isn't a string or a list of strings", r.target, r.targetAttr)
 		}
 		if r.whenAttr != "" && !s[r.typ].attrs[r.whenAttr] {
 			t.Errorf("%s has no attribute %s", r.typ, r.whenAttr)
@@ -118,19 +119,42 @@ func TestMoveJSONToFile(t *testing.T) {
   config_json = jsonencode({ title = "T" })
 }
 `)
-	stored := `{"title":"T","uid":"d"}`
-	if err := moveJSONToFile(dir, b.Body(), "config_json", "dashboards", "d", stored); err != nil {
+	staged := &stagedFiles{dir: dir}
+	stored := `{"schemaVersion":3e1,"title":"T","uid":"d"}`
+	if err := moveJSONToFile(staged, b.Body(), "config_json", "dashboards", "d", stored); err != nil {
 		t.Fatal(err)
 	}
 	if got := string(f.Bytes()); !strings.Contains(got, `config_json = file("${path.module}/dashboards/d.json")`) {
 		t.Errorf("got:\n%s", got)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "dashboards", "d.json")); !os.IsNotExist(err) {
+		t.Error("nothing is in place before commit")
+	}
+	if err := staged.commit(); err != nil {
+		t.Fatal(err)
+	}
 	// Byte for byte as stored: Terraform plans an update for anything else.
 	if b, _ := os.ReadFile(filepath.Join(dir, "dashboards", "d.json")); string(b) != stored {
 		t.Errorf("file = %q", b)
 	}
-	if err := moveJSONToFile(dir, b.Body(), "config_json", "dashboards", "d", "{not json"); err == nil {
+	if err := moveJSONToFile(staged, b.Body(), "config_json", "dashboards", "d", "{not json"); err == nil {
 		t.Error("invalid JSON should fail")
+	}
+}
+
+// A failure part way leaves no new file behind.
+func TestStagedFilesDiscard(t *testing.T) {
+	dir := t.TempDir()
+	staged := &stagedFiles{dir: dir}
+	if err := staged.write("folders.tf", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := staged.write(filepath.Join("dashboards", "d.json"), []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	staged.discard()
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("left behind: %v", entries)
 	}
 }
 
@@ -178,6 +202,21 @@ func TestFolderSet(t *testing.T) {
 	if _, err := folderSet(context.Background(), Config{Filter: Filter{Folders: []string{"Nope"}}}, listed); err == nil {
 		t.Error("an unknown folder should fail")
 	}
+	// Paths match without regard to case.
+	set, err := folderSet(context.Background(), Config{Filter: Filter{Folders: []string{"team/ON-CALL"}}}, listed)
+	if err != nil || !set["oncall"] || set["team"] {
+		t.Errorf("got %v, %v", set, err)
+	}
+	// A top-level folder titled "Team/On-call" makes that path name two
+	// folders; its uid still names it alone.
+	clash := append(append([]Object(nil), listed...), Object{Type: "kloudfuse_folder", ID: "slashed", Label: "Team/On-call"})
+	if _, err := folderSet(context.Background(), Config{Filter: Filter{Folders: []string{"Team/On-call"}}}, clash); err == nil ||
+		!strings.Contains(err.Error(), "more than one folder") {
+		t.Errorf("want an ambiguity error, got %v", err)
+	}
+	if set, err := folderSet(context.Background(), Config{Filter: Filter{Folders: []string{"slashed"}}}, clash); err != nil || !set["slashed"] || set["oncall"] {
+		t.Errorf("got %v, %v", set, err)
+	}
 	if set, _ := folderSet(context.Background(), Config{}, listed); set != nil {
 		t.Error("no --folder, no set")
 	}
@@ -207,5 +246,21 @@ func TestStripNestedNullsAndEmptyLists(t *testing.T) {
 	// A null list element keeps its place.
 	if !strings.Contains(got, `["x", null]`) {
 		t.Errorf("got:\n%s", got)
+	}
+}
+
+// A value two targets share stays a literal.
+func TestReferenceIndexAmbiguous(t *testing.T) {
+	index := referenceIndex(map[string]map[string]any{
+		"kloudfuse_rum_application.mobile":   {"name": "mobile"},
+		"kloudfuse_rum_application.mobile_2": {"name": "mobile"},
+		"kloudfuse_rum_application.web":      {"name": "web"},
+	})
+	got := index["kloudfuse_rum_application.name"]
+	if _, ok := got["mobile"]; ok {
+		t.Error("an ambiguous name should have no reference")
+	}
+	if _, ok := got["web"]; !ok {
+		t.Error("a unique name should have one")
 	}
 }
