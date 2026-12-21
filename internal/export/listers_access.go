@@ -2,6 +2,8 @@ package export
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
@@ -85,6 +87,18 @@ func listServiceAccountTokens(ctx context.Context, c *client.Client) ([]Object, 
 	}
 	var out []Object
 	for _, sa := range sas {
+		// The tokens endpoint finds the account by name with Grafana's
+		// substring search (kloudfuse/bugzilla#1831): check it reaches this
+		// account before trusting the tokens it returns, as the token
+		// resource does.
+		if err := c.CheckResolves(ctx, &sa); err != nil {
+			if !errors.Is(err, client.ErrNameResolvesElsewhere) {
+				return nil, err
+			}
+			out = append(out, Object{Type: "kloudfuse_service_account_token", ID: sa.Name + "/*", Label: sa.Name + " (tokens)",
+				Skip: "Its tokens can't be listed safely: " + err.Error() + "."})
+			continue
+		}
 		tokens, err := c.ListServiceAccountTokens(ctx, sa.Name)
 		if err != nil {
 			return nil, err
@@ -166,12 +180,28 @@ func listAlerts(ctx context.Context, c *client.Client) ([]Object, error) {
 	if err != nil {
 		return nil, err
 	}
+	uids := map[string]bool{}
+	for _, r := range rules {
+		if uid, _ := r["uid"].(string); uid != "" {
+			uids[uid] = true
+		}
+	}
 	out := make([]Object, 0, len(rules))
 	for _, r := range rules {
 		uid, _ := r["uid"].(string)
 		title, _ := r["title"].(string)
 		folder, _ := r["folderUID"].(string)
 		if uid == "" {
+			continue
+		}
+		// A warning rule is part of its main alert, exported in that
+		// resource's warning block: a resource of its own would fight the
+		// main one over the rule.
+		if parent, _ := r.Annotations()["parentRuleUid"].(string); parent != "" {
+			if !uids[parent] {
+				out = append(out, Object{Type: "kloudfuse_alert", ID: uid, Label: title, Folder: folder,
+					Skip: fmt.Sprintf("It's the warning rule of alert %q, which no longer exists.", parent)})
+			}
 			continue
 		}
 		o := Object{Type: "kloudfuse_alert", ID: uid, Label: title, Folder: folder}

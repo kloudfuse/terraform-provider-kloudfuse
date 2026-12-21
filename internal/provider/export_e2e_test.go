@@ -402,28 +402,51 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 	f.addTeamMember("payments", "ana@example.com", "Member")
 	f.addMapping("readers", "payments")
 	f.addUserMapping("readers", "ana@example.com")
-	f.addSA("ci")
-	f.addToken("ci", "deploy", 0)
 	f.mu.Lock()
 	f.qp[client.EntityTypeTeam+"|payments"] = client.QuerySlots{
 		client.QueryClassInteractive: {"*": qslot("high", 60000)},
 	}
 	f.mu.Unlock()
 
-	b, err := os.ReadFile(filepath.Join("..", "alerts", "testdata", "firebird", "threshold_basic.json"))
-	if err != nil {
-		t.Fatal(err)
+	// "aci" is listed before "ci", so UMS's by-name substring search
+	// resolves "ci" to it (kloudfuse/bugzilla#1831): ci's tokens can't be
+	// listed safely, while aci's can.
+	f.mu.Lock()
+	f.sas = nil
+	f.mu.Unlock()
+	f.addSA("aci")
+	f.addSA("ci")
+	f.addToken("aci", "build", 0)
+
+	alert := func(fixture, uid string) []client.AlertRule {
+		b, err := os.ReadFile(filepath.Join("..", "alerts", "testdata", "firebird", fixture))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fx struct {
+			Expected struct {
+				Main    client.AlertRule `json:"main"`
+				Warning client.AlertRule `json:"warning"`
+			} `json:"expected"`
+		}
+		if err := json.Unmarshal(b, &fx); err != nil {
+			t.Fatal(err)
+		}
+		rules := []client.AlertRule{fx.Expected.Main}
+		if fx.Expected.Warning != nil {
+			rules = append(rules, fx.Expected.Warning)
+		}
+		mainUID, _ := fx.Expected.Main["uid"].(string)
+		for _, r := range rules {
+			r["uid"] = strings.Replace(r["uid"].(string), mainUID, uid, 1)
+			r["folderUID"], r["ruleGroup"] = "sre", "tf_"+uid
+			if a := r.Annotations(); a != nil && a["parentRuleUid"] != nil {
+				a["parentRuleUid"] = uid
+			}
+		}
+		return rules
 	}
-	var fixture struct {
-		Expected struct {
-			Main client.AlertRule `json:"main"`
-		} `json:"expected"`
-	}
-	if err := json.Unmarshal(b, &fixture); err != nil {
-		t.Fatal(err)
-	}
-	rule := fixture.Expected.Main
-	rule["uid"], rule["folderUID"], rule["ruleGroup"] = "cpu-alert", "sre", "tf_cpu-alert"
+	rules := append(alert("threshold_basic.json", "cpu-alert"), alert("apm_warning.json", "apm-alert")...)
 	f.withNotif(func(n *fakeNotifications) {
 		n.integrations = append(n.integrations, &client.ContactPointIntegration{
 			UID: "oncall-1", Name: "oncall", Type: "email", Settings: map[string]any{"addresses": "oncall@example.com"},
@@ -435,8 +458,9 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 			Metadata: client.TemplateMetadata{Name: "tmpl-footer", ResourceVersion: "1"},
 			Spec:     client.TemplateSpec{Title: "footer", Content: `{{ define "footer" }}Kloudfuse{{ end }}`},
 		}
-		n.rules = append(n.rules, rule)
+		n.rules = append(n.rules, rules...)
 		n.alerts().intervals[alertGroupKey{"sre", "tf_cpu-alert"}] = 60
+		n.alerts().intervals[alertGroupKey{"sre", "tf_apm-alert"}] = 60
 	})
 }
 
@@ -455,7 +479,8 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 		`id = "payments"`,
 		`id = "ana@example.com"`,
 		`id = "ci"`,
-		`id = "ci/deploy"`,
+		`id = "aci/build"`,
+		`id = "apm-alert"`,
 		`id = "team/payments"`,
 		`id = "class-defaults"`,
 		"to = kloudfuse_folder_permission.sre",
@@ -473,7 +498,7 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 		access: {
 			"members  = [kloudfuse_user.ana_example_com.email]",
 			"policies = [kloudfuse_policy.readers.name]",
-			"service_account = kloudfuse_service_account.ci.name",
+			"service_account = kloudfuse_service_account.aci.name",
 			"entity_name = kloudfuse_team.payments.name",
 		},
 		alerting: {
@@ -491,9 +516,17 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 			}
 		}
 	}
+	// A warning rule goes with its main alert, not as an alert of its own.
+	if strings.Contains(imports, `id = "apm-alert-w"`) {
+		t.Errorf("the warning rule was exported as an alert:\n%s", imports)
+	}
+	if !strings.Contains(alerting, "warning {") {
+		t.Errorf("the APM alert should carry its warning block:\n%s", alerting)
+	}
 	report := run.file(t, "REPORT.md")
 	for _, want := range []string{
-		"| `kloudfuse_alert` | 1 |",
+		"| `kloudfuse_alert` | 2 |",
+		"| `kloudfuse_service_account_token` | ci (tokens) | Its tokens can't be listed safely",
 		"| `kloudfuse_query_class_defaults` | class defaults | Install-wide",
 		"| `kloudfuse_team` | all 1 | Applying makes Terraform own each team's `members`",
 		"| `kloudfuse_service_account_token` | all 1 | A token's key can't be read back",
