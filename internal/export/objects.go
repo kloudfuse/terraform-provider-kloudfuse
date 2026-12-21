@@ -88,9 +88,7 @@ func listContactPoints(ctx context.Context, c *client.Client) ([]Object, error) 
 	}
 	var out []Object
 	index := map[string]int{}
-	counts := map[string]int{}
 	for _, ci := range all {
-		counts[ci.Name]++
 		i, seen := index[ci.Name]
 		if !seen {
 			i = len(out)
@@ -100,8 +98,10 @@ func listContactPoints(ctx context.Context, c *client.Client) ([]Object, error) 
 		if ci.Provenance == "file" {
 			out[i].Skip = "It's provisioned from a file, so it can't be changed through the API."
 		}
+		// By UID: the generated blocks are sorted by type and UID, not in
+		// the API's order, so a position could name the wrong block.
 		for _, path := range nestedSecrets(ci.Settings, "") {
-			out[i].MustFix = append(out[i].MustFix, fmt.Sprintf("integration %d (%s): `%s`", counts[ci.Name], ci.Type, path))
+			out[i].MustFix = append(out[i].MustFix, fmt.Sprintf("`%s` in the %s integration with `uid = %q`", path, ci.Type, ci.UID))
 		}
 	}
 	return out, nil

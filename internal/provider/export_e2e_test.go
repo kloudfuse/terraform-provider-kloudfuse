@@ -188,7 +188,13 @@ func seedExportFixtures(f *fakeUMS) {
 		}
 	}
 	n := f.notif()
+	// Two webhooks, in an API order other than the generated blocks' (type,
+	// then UID): the report names each by UID.
 	n.integrations = append(n.integrations, &client.ContactPointIntegration{
+		UID: "pager-2", Name: "Pager duty", Type: "webhook",
+		Settings: map[string]any{"url": "https://hooks.example.com/pager-backup",
+			"tlsConfig": map[string]any{"clientKey": "key", "insecureSkipVerify": false}},
+	}, &client.ContactPointIntegration{
 		UID: "pager-1", Name: "Pager duty", Type: "webhook",
 		// A nested secret, which Grafana clears on an update.
 		Settings: map[string]any{"url": "https://hooks.example.com/pager",
@@ -244,7 +250,8 @@ func TestExport_EndToEnd(t *testing.T) {
 		// The fake's contact points have no routes, so applying adds them.
 		"| `kloudfuse_contact_point` | kloudfuse_contact_point.pager_duty | Its route in the notification policy tree is missing",
 		"## Must fix before applying",
-		"| `kloudfuse_contact_point` | Pager duty | Add these secrets to the integration's `secure_settings` before applying: integration 1 (webhook): `hmacConfig.secret`.",
+		"| `kloudfuse_contact_point` | Pager duty | Add these secrets to the integration's `secure_settings` before applying: " +
+			"`tlsConfig.clientKey` in the webhook integration with `uid = \"pager-2\"`; `hmacConfig.secret` in the webhook integration with `uid = \"pager-1\"`.",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)

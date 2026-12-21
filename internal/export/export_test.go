@@ -234,7 +234,7 @@ func TestNestedSecrets(t *testing.T) {
 
 func TestAttentionNotes(t *testing.T) {
 	objs := []Object{
-		{Type: "kloudfuse_contact_point", Name: "a", Label: "A", MustFix: []string{"integration 1 (webhook): `hmacConfig.secret`"}},
+		{Type: "kloudfuse_contact_point", Name: "a", Label: "A", MustFix: []string{"`hmacConfig.secret` in the webhook integration with `uid = \"w1\"`"}},
 		{Type: "kloudfuse_contact_point", Name: "b", Label: "B"},
 		{Type: "kloudfuse_contact_point", Name: "c", Label: "C", MustFix: []string{"x"}}, // not exported
 	}
