@@ -527,6 +527,22 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 		return rules
 	}
 	rules := append(alert("threshold_basic.json", "cpu-alert"), alert("apm_warning.json", "apm-alert")...)
+	// One the alert editor didn't write (no kfuseAlertVersion), which the
+	// provider refuses to import, and one provisioned from a file.
+	legacy := alert("threshold_basic.json", "legacy-alert")[0]
+	delete(legacy.Annotations(), "kfuseAlertVersion")
+	legacy["title"] = "Legacy CPU"
+	provisioned := alert("threshold_basic.json", "file-alert")[0]
+	provisioned["title"], provisioned["provenance"] = "From a file", "file"
+	rules = append(rules, legacy, provisioned)
+
+	// Query priority rows on a user and a service account too; the other
+	// entities have none (user-mgmt-service answers every class, empty).
+	f.addUser("admin@example.com")
+	f.mu.Lock()
+	f.qp[client.EntityTypeUser+"|ana@example.com"] = client.QuerySlots{client.QueryClassInteractive: {"*": qslot("low", 30000)}}
+	f.qp[client.EntityTypeServiceAccount+"|aci"] = client.QuerySlots{client.QueryClassMachine: {"*": qslot("medium", 30000)}}
+	f.mu.Unlock()
 	f.withNotif(func(n *fakeNotifications) {
 		n.integrations = append(n.integrations, &client.ContactPointIntegration{
 			UID: "oncall-1", Name: "oncall", Type: "email", Settings: map[string]any{"addresses": "oncall@example.com"},
@@ -538,9 +554,19 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 			Metadata: client.TemplateMetadata{Name: "tmpl-footer", ResourceVersion: "1"},
 			Spec:     client.TemplateSpec{Title: "footer", Content: `{{ define "footer" }}Kloudfuse{{ end }}`},
 		}
+		n.templates["tmpl-file"] = &client.TemplateGroup{
+			Metadata: client.TemplateMetadata{Name: "tmpl-file", ResourceVersion: "1",
+				Annotations: map[string]string{"grafana.com/provenance": "file"}},
+			Spec: client.TemplateSpec{Title: "from_file", Content: `{{ define "from_file" }}x{{ end }}`},
+		}
+		n.muteTimings["Provisioned"] = client.MuteTiming{Name: "Provisioned", Provenance: "file", TimeIntervals: []client.TimeInterval{{
+			Weekdays: []string{"saturday"},
+		}}}
 		n.rules = append(n.rules, rules...)
 		n.alerts().intervals[alertGroupKey{"sre", "tf_cpu-alert"}] = 60
 		n.alerts().intervals[alertGroupKey{"sre", "tf_apm-alert"}] = 60
+		n.alerts().intervals[alertGroupKey{"sre", "tf_legacy-alert"}] = 60
+		n.alerts().intervals[alertGroupKey{"sre", "tf_file-alert"}] = 60
 	})
 }
 
@@ -562,6 +588,8 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 		`id = "aci/build"`,
 		`id = "apm-alert"`,
 		`id = "team/payments"`,
+		`id = "user/ana@example.com"`,
+		`id = "service_account/aci"`,
 		`id = "class-defaults"`,
 		"to = kloudfuse_folder_permission.sre",
 		`id = "cpu-alert"`,
@@ -580,6 +608,8 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 			"policies = [kloudfuse_policy.readers.name]",
 			"service_account = kloudfuse_service_account.aci.name",
 			"entity_name = kloudfuse_team.payments.name",
+			"entity_name = kloudfuse_user.ana_example_com.email",
+			"entity_name = kloudfuse_service_account.aci.name",
 		},
 		alerting: {
 			"folder = kloudfuse_folder.sre.uid",
@@ -610,6 +640,13 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 		"| `kloudfuse_query_class_defaults` | class defaults | Install-wide",
 		"| `kloudfuse_team` | all 1 | Applying makes Terraform own each team's `members`",
 		"| `kloudfuse_service_account_token` | all 1 | A token's key can't be read back",
+		// The provider refuses the legacy alert, quoting its uid: reported,
+		// and the rest still export.
+		"| `kloudfuse_alert` | Legacy CPU | Unsupported alert rule",
+		"| `kloudfuse_alert` | From a file | It's provisioned from a file",
+		"| `kloudfuse_mute_timing` | Provisioned | It's provisioned from a file",
+		"| `kloudfuse_message_template` | from_file | It's provisioned from a file",
+		"| `kloudfuse_user` | admin@example.com | It's the built-in admin user",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)

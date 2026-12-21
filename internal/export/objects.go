@@ -30,6 +30,9 @@ type Object struct {
 	// MustFix lists what has to be done before applying the generated
 	// configuration, or applying changes the object.
 	MustFix []string
+	// Notes are said about this object in the report, under "Needs
+	// attention".
+	Notes []string
 }
 
 func (o Object) address() string { return o.Type + "." + o.Name }
@@ -147,6 +150,7 @@ func nestedSecrets(settings map[string]any, prefix string) []string {
 // exported, and a lister's error, are reported; the other types still
 // export. A --folder that can't be resolved is an error.
 func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool, error) {
+	ctx = withListCache(ctx)
 	var all []Object
 	listed := map[string]bool{}
 	failed := false
@@ -282,11 +286,12 @@ var typeNotes = map[string]string{
 	"kloudfuse_team": "Applying makes Terraform own each team's `members` and `policies`. If your identity provider " +
 		"manages team membership, delete `members`.",
 	"kloudfuse_user": "Applying makes Terraform own each user's `role` and `policies`. If your identity provider assigns " +
-		"roles, delete `role`.",
+		"roles, delete `role`. Destroying one (or removing its block) unassigns its policies; the user stays.",
 	"kloudfuse_service_account_token": "A token's key can't be read back, so `key` stays empty: keep the key you " +
 		"already have. A changed token configuration replaces the token, with a new key.",
 	"kloudfuse_folder_permission": "Applying makes Terraform own each folder's whole permission list, so grants " +
-		"added in the UI afterwards are removed on the next apply.",
+		"added in the UI afterwards are removed on the next apply. Destroying one (or removing its block) resets the " +
+		"folder to the default permissions.",
 }
 
 // attentionNotes are the report's notes on exported objects that need a
@@ -305,6 +310,9 @@ func attentionNotes(objs []Object, kept map[string]bool) []Problem {
 				Detail: "Add these secrets to the integration's `secure_settings` before applying: " +
 					strings.Join(o.MustFix, "; ") + ". Grafana clears a secret inside an object when the contact " +
 					"point is updated, and applying updates it, so without them the secret is lost."})
+		}
+		for _, n := range o.Notes {
+			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label, Detail: n})
 		}
 		if areaFile(o.Type) == installFile {
 			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label,
