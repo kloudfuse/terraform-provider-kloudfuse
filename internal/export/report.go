@@ -70,7 +70,12 @@ func writeReport(cfg Config, res *Result) error {
 	b.WriteString("2. Run `terraform plan`. It should list each object as imported and show no other changes, apart from `managed` turning `true`.\n")
 	b.WriteString("3. Run `terraform apply`. It imports the objects and locks them: the Kloudfuse UI then refuses changes to them until they're detached from Terraform.\n\n")
 	b.WriteString("Resource names come from titles, made unique in import ID order. A later export of a changed install can name objects differently, for example when a new dashboard has the same title as one exported before, so move its blocks into an existing configuration by import ID, not by name.\n")
-	return os.WriteFile(filepath.Join(cfg.OutputDir, reportFile), []byte(b.String()), 0o644)
+	path := filepath.Join(cfg.OutputDir, reportFile)
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return err
+	}
+	res.Report = path
+	return nil
 }
 
 // cell makes s safe for a Markdown table cell.
