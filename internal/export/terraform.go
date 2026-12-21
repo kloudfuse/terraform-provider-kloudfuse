@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -28,33 +29,42 @@ type terraform struct {
 	cfg Config
 }
 
-// newTerraform finds the terraform binary and checks its version.
-func newTerraform(ctx context.Context, cfg Config) (*terraform, error) {
-	bin := cfg.Terraform
+// findTerraform returns the absolute path of the terraform binary, after
+// checking its version.
+func findTerraform(ctx context.Context, bin string) (string, error) {
 	if bin == "" {
 		bin = "terraform"
 	}
 	path, err := exec.LookPath(bin)
 	if err != nil {
-		return nil, fmt.Errorf("can't find terraform (%s): install Terraform %s or later, or pass --terraform: %w", bin, minTerraform, err)
+		return "", fmt.Errorf("can't find terraform (%s): install Terraform %s or later, or pass --terraform: %w", bin, minTerraform, err)
 	}
 	// Terraform runs in the output directory, so a relative path has to be
 	// made absolute first.
 	if path, err = filepath.Abs(path); err != nil {
-		return nil, err
+		return "", err
 	}
-	tf, err := tfexec.NewTerraform(cfg.OutputDir, path)
+	tf, err := tfexec.NewTerraform(os.TempDir(), path)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	v, _, err := tf.Version(ctx, true)
 	if err != nil {
-		return nil, fmt.Errorf("checking the terraform version: %w", err)
+		return "", fmt.Errorf("checking the terraform version: %w", err)
 	}
 	if v.LessThan(minTerraform) {
-		return nil, fmt.Errorf("terraform %s is too old: the exporter needs %s or later for import blocks and -generate-config-out", v, minTerraform)
+		return "", fmt.Errorf("terraform %s is too old: the exporter needs %s or later for import blocks and -generate-config-out", v, minTerraform)
 	}
-	return &terraform{tf: tf, dir: cfg.OutputDir, cfg: cfg}, nil
+	return path, nil
+}
+
+// newTerraform runs the terraform binary at path in dir.
+func newTerraform(dir, path string, cfg Config) (*terraform, error) {
+	tf, err := tfexec.NewTerraform(dir, path)
+	if err != nil {
+		return nil, err
+	}
+	return &terraform{tf: tf, dir: dir, cfg: cfg}, nil
 }
 
 func (t *terraform) init(ctx context.Context) error {
@@ -68,6 +78,10 @@ func (t *terraform) init(ctx context.Context) error {
 // fails, it returns its error diagnostics: those tied to a resource address,
 // and the rest.
 func (t *terraform) generate(ctx context.Context, out string) (failed map[string]string, general []string, err error) {
+	// -generate-config-out refuses to overwrite a file.
+	if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, err
+	}
 	var stdout bytes.Buffer
 	_, err = t.tf.PlanJSON(ctx, &stdout, tfexec.GenerateConfigOut(out))
 	t.tf.SetStdout(nil)

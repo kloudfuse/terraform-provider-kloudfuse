@@ -88,14 +88,45 @@ func (f Filter) wants(typ, name, id string) bool {
 
 func matchAny(patterns []string, typ, name, id string) bool {
 	for _, p := range patterns {
-		if ok, _ := path.Match(p, typ+"."+name); ok {
-			return true
-		}
-		if ok, _ := path.Match(p, typ+"."+id); ok {
+		if matchOne(p, typ, name, id) {
 			return true
 		}
 	}
 	return false
+}
+
+// matchOne matches a pattern against the resource name, which is lower case,
+// without regard to case, and against the import ID exactly.
+func matchOne(p, typ, name, id string) bool {
+	if ok, _ := path.Match(strings.ToLower(p), typ+"."+name); ok {
+		return true
+	}
+	ok, _ := path.Match(p, typ+"."+id)
+	return ok
+}
+
+// narrows says whether the filter picks less than everything.
+func (f Filter) narrows() bool {
+	return len(f.Include) > 0 || len(f.Exclude) > 0 || f.IDs != nil || len(f.Folders) > 0
+}
+
+// unmatchedPatterns returns the --include patterns that match no listed
+// object, so a typo doesn't pass for an empty type.
+func (f Filter) unmatchedPatterns(listed []Object) []string {
+	var out []string
+	for _, p := range f.Include {
+		hit := false
+		for _, o := range listed {
+			if matchOne(p, o.Type, o.Name, o.ID) {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // missingIDs returns the [type, id] pairs of the IDs filter that no listed

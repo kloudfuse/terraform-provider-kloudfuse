@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -106,14 +107,23 @@ type exportRun struct {
 	dir    string
 }
 
+// file returns a file of the export. In .tf files, runs of spaces are one
+// space, so checks don't depend on how Terraform aligns a block, which
+// differs between versions (1.5 writes JSON as a one-line string where 1.14
+// writes jsonencode).
 func (r exportRun) file(t *testing.T, name string) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(r.dir, name))
 	if err != nil {
 		t.Fatalf("%s: %v\nexporter output:\n%s", name, err, r.stderr)
 	}
+	if strings.HasSuffix(name, ".tf") {
+		return spaceRuns.ReplaceAllString(string(b), "$1 ")
+	}
 	return string(b)
 }
+
+var spaceRuns = regexp.MustCompile(`(\S) {2,}`)
 
 // runExport runs kloudfuse-tf-export against the fake into a new directory.
 func runExport(t *testing.T, f *fakeUMS, args ...string) exportRun {
@@ -123,7 +133,7 @@ func runExport(t *testing.T, f *fakeUMS, args ...string) exportRun {
 	cliConfig := filepath.Join(work, "terraformrc")
 	if err := os.WriteFile(cliConfig, []byte(fmt.Sprintf(`provider_installation {
   filesystem_mirror {
-    path    = %q
+    path = %q
     include = ["kloudfuse/kloudfuse"]
   }
   direct {
@@ -182,7 +192,7 @@ func seedExportFixtures(f *fakeUMS) {
 		"overview":        {"Overview", ""},
 	} {
 		f.dashboards[uid] = &fakeDashboard{
-			model:     map[string]any{"uid": uid, "title": d.title, "panels": []any{}, "schemaVersion": 39},
+			model:     map[string]any{"uid": uid, "title": d.title, "panels": []any{}, "schemaVersion": 30, "alpha": 0.5},
 			folderUID: d.folder,
 			version:   1,
 		}
@@ -239,10 +249,10 @@ func TestExport_EndToEnd(t *testing.T) {
 		dashboards: {
 			`resource "kloudfuse_dashboard" "errors_2" {`,
 			`config_json = file("${path.module}/dashboards/errors_2.json")`,
-			"folder      = kloudfuse_folder.sre.uid",
-			"folder      = kloudfuse_folder.payments.uid",
+			"folder = kloudfuse_folder.sre.uid",
+			"folder = kloudfuse_folder.payments.uid",
 		},
-		alerting: {`resource "kloudfuse_contact_point" "pager_duty" {`, `uid  = "pager-1"`},
+		alerting: {`resource "kloudfuse_contact_point" "pager_duty" {`, `uid = "pager-1"`},
 	} {
 		for _, want := range wants {
 			if !strings.Contains(file, want) {
@@ -357,10 +367,79 @@ func TestExport_Filters(t *testing.T) {
 		cmd := exec.Command(filepath.Join(exportBins(t), "kloudfuse-tf-export"), "--output-dir", run.dir)
 		cmd.Env = append(os.Environ(), "KLOUDFUSE_URL="+f.URL(), "KLOUDFUSE_TOKEN=test-token")
 		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "isn't empty; pass --clobber") {
+		if err == nil || !strings.Contains(string(out), "holds a previous export; pass --clobber") {
 			t.Errorf("want a refusal, got %v:\n%s", err, out)
 		}
+		// A directory that isn't an export is left alone even with --clobber.
+		other := t.TempDir()
+		if err := os.WriteFile(filepath.Join(other, "keep.txt"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd = exec.Command(filepath.Join(exportBins(t), "kloudfuse-tf-export"), "--output-dir", other, "--clobber")
+		cmd.Env = append(os.Environ(), "KLOUDFUSE_URL="+f.URL(), "KLOUDFUSE_TOKEN=test-token")
+		out, err = cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "isn't a previous export") {
+			t.Errorf("want a refusal, got %v:\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(other, "keep.txt")); err != nil {
+			t.Errorf("the directory was emptied: %v", err)
+		}
 	})
+
+	t.Run("nothing matches", func(t *testing.T) {
+		run := runExport(t, f, "--include", "kloudfuse_dashboard.nope*")
+		if run.code == 0 || !strings.Contains(run.stderr, "no object matches the filters") {
+			t.Errorf("want a failure, got %d:\n%s", run.code, run.stderr)
+		}
+	})
+}
+
+// A type that can't be listed fails the run, after exporting the others.
+func TestExport_ListingFailure(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	f.withNotif(func(n *fakeNotifications) { n.failContactPointList = true })
+	run := runExport(t, f)
+	if run.code == 0 || !strings.Contains(run.stderr, "couldn't be listed") {
+		t.Fatalf("want exit 1, got %d:\n%s", run.code, run.stderr)
+	}
+	report := run.file(t, "REPORT.md")
+	if !strings.Contains(report, "| `kloudfuse_contact_point` | (all) | Listing failed") || !strings.Contains(report, "| `kloudfuse_dashboard` | 3 |") {
+		t.Errorf("REPORT.md:\n%s", report)
+	}
+}
+
+// Import errors that can't be put down to one object by their text are
+// isolated by halving the imports, and the run goes on without those objects.
+func TestExport_IsolateFailure(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	// Two objects share the ID "a/b", which neither import accepts: the
+	// contact point's error quotes the ID both have, and the folder's (a
+	// schema check) quotes nothing.
+	f.addFolder("a/b", "Slashed")
+	f.withNotif(func(n *fakeNotifications) {
+		n.integrations = append(n.integrations, &client.ContactPointIntegration{
+			UID: "slash-1", Name: "a/b", Type: "email", Settings: map[string]any{"addresses": "x@example.com"},
+		})
+	})
+	run := runExport(t, f, "--include", "kloudfuse_folder.*,kloudfuse_contact_point.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", run.code, run.stderr, run.file(t, "REPORT.md"))
+	}
+	imports := run.file(t, "imports.tf")
+	if strings.Contains(imports, `"a/b"`) || strings.Count(imports, "import {") != 4 {
+		t.Errorf("want the two folders and two contact points that import, and neither a/b:\n%s", imports)
+	}
+	report := run.file(t, "REPORT.md")
+	for _, want := range []string{
+		"| `kloudfuse_folder` | Slashed | Invalid Attribute Value Match",
+		"| `kloudfuse_contact_point` | a/b | Invalid import ID",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
+		}
+	}
 }
 
 // An object whose import fails is reported, and the others still export.
@@ -448,6 +527,22 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 		return rules
 	}
 	rules := append(alert("threshold_basic.json", "cpu-alert"), alert("apm_warning.json", "apm-alert")...)
+	// One the alert editor didn't write (no kfuseAlertVersion), which the
+	// provider refuses to import, and one provisioned from a file.
+	legacy := alert("threshold_basic.json", "legacy-alert")[0]
+	delete(legacy.Annotations(), "kfuseAlertVersion")
+	legacy["title"] = "Legacy CPU"
+	provisioned := alert("threshold_basic.json", "file-alert")[0]
+	provisioned["title"], provisioned["provenance"] = "From a file", "file"
+	rules = append(rules, legacy, provisioned)
+
+	// Query priority rows on a user and a service account too; the other
+	// entities have none (user-mgmt-service answers every class, empty).
+	f.addUser("admin@example.com")
+	f.mu.Lock()
+	f.qp[client.EntityTypeUser+"|ana@example.com"] = client.QuerySlots{client.QueryClassInteractive: {"*": qslot("low", 30000)}}
+	f.qp[client.EntityTypeServiceAccount+"|aci"] = client.QuerySlots{client.QueryClassMachine: {"*": qslot("medium", 30000)}}
+	f.mu.Unlock()
 	f.withNotif(func(n *fakeNotifications) {
 		n.integrations = append(n.integrations, &client.ContactPointIntegration{
 			UID: "oncall-1", Name: "oncall", Type: "email", Settings: map[string]any{"addresses": "oncall@example.com"},
@@ -459,9 +554,19 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 			Metadata: client.TemplateMetadata{Name: "tmpl-footer", ResourceVersion: "1"},
 			Spec:     client.TemplateSpec{Title: "footer", Content: `{{ define "footer" }}Kloudfuse{{ end }}`},
 		}
+		n.templates["tmpl-file"] = &client.TemplateGroup{
+			Metadata: client.TemplateMetadata{Name: "tmpl-file", ResourceVersion: "1",
+				Annotations: map[string]string{"grafana.com/provenance": "file"}},
+			Spec: client.TemplateSpec{Title: "from_file", Content: `{{ define "from_file" }}x{{ end }}`},
+		}
+		n.muteTimings["Provisioned"] = client.MuteTiming{Name: "Provisioned", Provenance: "file", TimeIntervals: []client.TimeInterval{{
+			Weekdays: []string{"saturday"},
+		}}}
 		n.rules = append(n.rules, rules...)
 		n.alerts().intervals[alertGroupKey{"sre", "tf_cpu-alert"}] = 60
 		n.alerts().intervals[alertGroupKey{"sre", "tf_apm-alert"}] = 60
+		n.alerts().intervals[alertGroupKey{"sre", "tf_legacy-alert"}] = 60
+		n.alerts().intervals[alertGroupKey{"sre", "tf_file-alert"}] = 60
 	})
 }
 
@@ -483,6 +588,8 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 		`id = "aci/build"`,
 		`id = "apm-alert"`,
 		`id = "team/payments"`,
+		`id = "user/ana@example.com"`,
+		`id = "service_account/aci"`,
 		`id = "class-defaults"`,
 		"to = kloudfuse_folder_permission.sre",
 		`id = "cpu-alert"`,
@@ -497,13 +604,15 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 	alerting := run.file(t, "alerting.tf")
 	for file, wants := range map[string][]string{
 		access: {
-			"members  = [kloudfuse_user.ana_example_com.email]",
+			"members = [kloudfuse_user.ana_example_com.email]",
 			"policies = [kloudfuse_policy.readers.name]",
 			"service_account = kloudfuse_service_account.aci.name",
 			"entity_name = kloudfuse_team.payments.name",
+			"entity_name = kloudfuse_user.ana_example_com.email",
+			"entity_name = kloudfuse_service_account.aci.name",
 		},
 		alerting: {
-			"folder         = kloudfuse_folder.sre.uid",
+			"folder = kloudfuse_folder.sre.uid",
 			"contact_points = [kloudfuse_contact_point.oncall.name]",
 			`resource "kloudfuse_mute_timing" "nights"`,
 			`resource "kloudfuse_message_template" "footer"`,
@@ -531,6 +640,13 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 		"| `kloudfuse_query_class_defaults` | class defaults | Install-wide",
 		"| `kloudfuse_team` | all 1 | Applying makes Terraform own each team's `members`",
 		"| `kloudfuse_service_account_token` | all 1 | A token's key can't be read back",
+		// The provider refuses the legacy alert, quoting its uid: reported,
+		// and the rest still export.
+		"| `kloudfuse_alert` | Legacy CPU | Unsupported alert rule",
+		"| `kloudfuse_alert` | From a file | It's provisioned from a file",
+		"| `kloudfuse_mute_timing` | Provisioned | It's provisioned from a file",
+		"| `kloudfuse_message_template` | from_file | It's provisioned from a file",
+		"| `kloudfuse_user` | admin@example.com | It's the built-in admin user",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
@@ -545,7 +661,7 @@ func writeCLIConfig(t *testing.T, dir, bins string) string {
 	p := filepath.Join(dir, "terraformrc")
 	if err := os.WriteFile(p, []byte(fmt.Sprintf(`provider_installation {
   filesystem_mirror {
-    path    = %q
+    path = %q
     include = ["kloudfuse/kloudfuse"]
   }
   direct {
@@ -599,17 +715,17 @@ func TestExport_DataTypes(t *testing.T) {
 	f.addFolder("logs", "Logs")
 	createWithTerraform(t, f, `
 resource "kloudfuse_saved_query" "checkout_errors" {
-  name   = "Checkout errors"
+  name = "Checkout errors"
   folder = "logs"
-  query  = "level=\"error\" service=\"checkout\""
+  query = "level=\"error\" service=\"checkout\""
 }
 
 resource "kloudfuse_scheduled_search" "daily_errors" {
-  name              = "daily_errors"
-  query             = "level=\"error\" | count by (service)"
-  schedule          = "0 0 8 * * *"
+  name = "daily_errors"
+  query = "level=\"error\" | count by (service)"
+  schedule = "0 0 8 * * *"
   time_range_offset = "24h"
-  folder            = "logs"
+  folder = "logs"
   contact_point = {
     email = { recipients = ["oncall@example.com"] }
   }
@@ -617,21 +733,21 @@ resource "kloudfuse_scheduled_search" "daily_errors" {
 
 resource "kloudfuse_scheduled_view" "errors_by_service" {
   view_name = "errors_by_service"
-  query     = "level=\"error\" | timeslice 1m | count by (_timeslice, service)"
-  folder    = "logs"
+  query = "level=\"error\" | timeslice 1m | count by (_timeslice, service)"
+  folder = "logs"
 }
 
 resource "kloudfuse_favorite_facet" "pod" {
   display_name = "Pod"
-  group        = "Kubernetes"
-  facet        = "@kube.pod_name"
-  datatype     = "string"
-  folder       = "logs"
+  group = "Kubernetes"
+  facet = "@kube.pod_name"
+  datatype = "string"
+  folder = "logs"
 }
 
 resource "kloudfuse_lookup_table" "regions" {
-  table_name          = "regions"
-  file                = "${path.module}/regions.csv"
+  table_name = "regions"
+  file = "${path.module}/regions.csv"
   primary_key_columns = ["code"]
   dimensions = [
     { name = "code", type = "STRING" },
@@ -642,24 +758,24 @@ resource "kloudfuse_lookup_table" "regions" {
 
 resource "kloudfuse_derived_metric" "request_rate" {
   output_metric_name = "service:http_requests:rate5m"
-  expression         = "sum by (service) (rate(http_requests_total[5m]))"
-  interval           = "5m"
-  folder             = "logs"
+  expression = "sum by (service) (rate(http_requests_total[5m]))"
+  interval = "5m"
+  folder = "logs"
 }
 
 resource "kloudfuse_metric_shaping_rule" "http_requests" {
   destination_metric_name = "http_requests"
-  source_metric_name      = "http_requests_total"
-  source_metric_type      = "COUNTER"
-  aggregations            = ["SUM"]
-  label_operation         = "BY"
-  labels                  = ["service", "code"]
-  folder                  = "logs"
+  source_metric_name = "http_requests_total"
+  source_metric_type = "COUNTER"
+  aggregations = ["SUM"]
+  label_operation = "BY"
+  labels = ["service", "code"]
+  folder = "logs"
 }
 
 resource "kloudfuse_ingest_key" "otel_prod" {
   display_name = "otel-collector-prod"
-  labels       = { env = "prod" }
+  labels = { env = "prod" }
 }
 
 resource "kloudfuse_rum_application" "shop" {
@@ -668,37 +784,37 @@ resource "kloudfuse_rum_application" "shop" {
 }
 
 resource "kloudfuse_rum_custom_facet" "city" {
-  application   = kloudfuse_rum_application.shop.name
-  path          = "context.work.city"
+  application = kloudfuse_rum_application.shop.name
+  path = "context.work.city"
   friendly_name = "City"
 }
 
 resource "kloudfuse_llm_model_price" "internal" {
-  model_name       = "my-internal-model"
-  input_per_token  = 100
+  model_name = "my-internal-model"
+  input_per_token = 100
   output_per_token = 400
 }
 
 resource "kloudfuse_slo" "ingest_success" {
-  name               = "ingest_success"
-  type               = "Custom"
-  good_events_query  = "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{.time_window}}]))"
+  name = "ingest_success"
+  type = "Custom"
+  good_events_query = "sum(rate(kf_ingester_requests_total{code=\"200\"}[{{.time_window}}]))"
   total_events_query = "sum(rate(kf_ingester_requests_total[{{.time_window}}]))"
-  objective          = 99.95
-  folder             = "logs"
+  objective = 99.95
+  folder = "logs"
 }
 
 resource "kloudfuse_rate_control_policy" "metrics" {
-  stream_type    = "METRICS"
+  stream_type = "METRICS"
   ingestion_rate = 1000000
-  burst          = 200000
-  default_class  = { rate = 800000 }
+  burst = 200000
+  default_class = { rate = 800000 }
 }
 
 resource "kloudfuse_tiered_storage_policy" "logs" {
-  stream      = "LOGS"
+  stream = "LOGS"
   target_mode = "OBJECTSTORE"
-  min_age     = "1d"
+  min_age = "1d"
 }
 `, map[string]string{"regions.csv": "code,region\nus,United States\neu,Europe\n"})
 	// Kloudfuse fills the Recents group itself: not something to export.
@@ -753,7 +869,7 @@ resource "kloudfuse_tiered_storage_policy" "logs" {
 	}
 	for file, wants := range map[string][]string{
 		run.file(t, "logs.tf"):    {"folder = kloudfuse_folder.logs.uid"},
-		run.file(t, "rum.tf"):     {"application   = kloudfuse_rum_application.shop.name"},
+		run.file(t, "rum.tf"):     {"application = kloudfuse_rum_application.shop.name"},
 		run.file(t, "install.tf"): {`resource "kloudfuse_rate_control_policy" "metrics"`},
 	} {
 		for _, want := range wants {
@@ -761,5 +877,38 @@ resource "kloudfuse_tiered_storage_policy" "logs" {
 				t.Errorf("lacks %q:\n%s", want, file)
 			}
 		}
+	}
+}
+
+// A nested folder refers to its parent; a reference whose target isn't
+// exported stays a literal; --folder combines with --include.
+func TestExport_FolderReferences(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	f.addFolder("sre-oncall", "On-call")
+	f.mu.Lock()
+	f.folders["sre-oncall"].ParentUID = "sre"
+	f.mu.Unlock()
+
+	run := runExport(t, f, "--include", "kloudfuse_folder.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s", run.code, run.stderr)
+	}
+	if folders := run.file(t, "folders.tf"); !strings.Contains(folders, "parent_folder_uid = kloudfuse_folder.sre.uid") {
+		t.Errorf("the nested folder should refer to its parent:\n%s", folders)
+	}
+
+	// Only SRE's dashboards: the folder isn't exported, so the dashboard
+	// keeps its folder uid as a literal.
+	run = runExport(t, f, "--folder", "sre", "--include", "kloudfuse_dashboard.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s", run.code, run.stderr)
+	}
+	imports := run.file(t, "imports.tf")
+	if strings.Count(imports, "import {") != 1 || !strings.Contains(imports, `id = "sre-errors"`) {
+		t.Errorf("want SRE's one dashboard:\n%s", imports)
+	}
+	if d := run.file(t, "dashboards.tf"); !strings.Contains(d, `folder = "sre"`) {
+		t.Errorf("the unexported folder should stay a literal:\n%s", d)
 	}
 }

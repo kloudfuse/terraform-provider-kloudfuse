@@ -30,6 +30,9 @@ type Object struct {
 	// MustFix lists what has to be done before applying the generated
 	// configuration, or applying changes the object.
 	MustFix []string
+	// Notes are said about this object in the report, under "Needs
+	// attention".
+	Notes []string
 }
 
 func (o Object) address() string { return o.Type + "." + o.Name }
@@ -162,10 +165,14 @@ func nestedSecrets(settings map[string]any, prefix string) []string {
 }
 
 // discover runs the listers the filter needs and returns the objects it
-// picks. Picked objects that can't be exported, and a lister's error, are
-// reported; the other types still export.
-func discover(ctx context.Context, cfg Config, res *Result) ([]Object, error) {
+// picks, and whether any lister failed. Picked objects that can't be
+// exported, and a lister's error, are reported; the other types still
+// export. A --folder that can't be resolved is an error.
+func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool, error) {
+	ctx = withListCache(ctx)
 	var all []Object
+	listed := map[string]bool{}
+	failed := false
 	for _, l := range listers {
 		if !cfg.Filter.wantsType(l.typ) {
 			continue
@@ -173,17 +180,19 @@ func discover(ctx context.Context, cfg Config, res *Result) ([]Object, error) {
 		logf(cfg, "Listing %s.", l.typ)
 		found, err := l.list(ctx, cfg.Client)
 		if err != nil {
+			failed = true
 			res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: l.typ,
 				Detail: fmt.Sprintf("Listing failed: %v", err)})
 			continue
 		}
+		listed[l.typ] = true
 		all = append(all, found...)
 	}
 	// Names first, so the filter can match them.
 	assignNames(all)
 	inFolders, err := folderSet(ctx, cfg, all)
 	if err != nil {
-		return nil, fmt.Errorf("--folder: %w", err)
+		return nil, failed, fmt.Errorf("--folder: %w", err)
 	}
 	var picked []Object
 	for _, o := range all {
@@ -200,10 +209,21 @@ func discover(ctx context.Context, cfg Config, res *Result) ([]Object, error) {
 		picked = append(picked, o)
 	}
 	for _, missing := range cfg.Filter.missingIDs(all) {
-		res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: missing[0], Object: missing[1],
-			Detail: "It's in the IDs file, but the install has no such object, or the token can't see it."})
+		detail := "It's in the IDs file, but the install has no such object, or the token can't see it."
+		switch {
+		case !cfg.Filter.wantsType(missing[0]):
+			detail = "It's in the IDs file, but --include or --exclude leaves its type out."
+		case !listed[missing[0]]:
+			// The listing failure is reported already.
+			continue
+		}
+		res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: missing[0], Object: missing[1], Detail: detail})
 	}
-	return picked, nil
+	for _, p := range cfg.Filter.unmatchedPatterns(all) {
+		res.Problems = append(res.Problems, Problem{Kind: NeedsAttention, Type: strings.SplitN(p, ".", 2)[0],
+			Object: p, Detail: "This --include pattern matched no object."})
+	}
+	return picked, failed, nil
 }
 
 // assignNames gives each object a resource name made from its label: lower
@@ -285,11 +305,12 @@ var typeNotes = map[string]string{
 	"kloudfuse_team": "Applying makes Terraform own each team's `members` and `policies`. If your identity provider " +
 		"manages team membership, delete `members`.",
 	"kloudfuse_user": "Applying makes Terraform own each user's `role` and `policies`. If your identity provider assigns " +
-		"roles, delete `role`.",
+		"roles, delete `role`. Destroying one (or removing its block) unassigns its policies; the user stays.",
 	"kloudfuse_service_account_token": "A token's key can't be read back, so `key` stays empty: keep the key you " +
 		"already have. A changed token configuration replaces the token, with a new key.",
 	"kloudfuse_folder_permission": "Applying makes Terraform own each folder's whole permission list, so grants " +
-		"added in the UI afterwards are removed on the next apply.",
+		"added in the UI afterwards are removed on the next apply. Destroying one (or removing its block) resets the " +
+		"folder to the default permissions.",
 }
 
 // attentionNotes are the report's notes on exported objects that need a
@@ -308,6 +329,9 @@ func attentionNotes(objs []Object, kept map[string]bool) []Problem {
 				Detail: "Add these secrets to the integration's `secure_settings` before applying: " +
 					strings.Join(o.MustFix, "; ") + ". Grafana clears a secret inside an object when the contact " +
 					"point is updated, and applying updates it, so without them the secret is lost."})
+		}
+		for _, n := range o.Notes {
+			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label, Detail: n})
 		}
 		if areaFile(o.Type) == installFile {
 			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label,
@@ -348,10 +372,12 @@ func folderSet(ctx context.Context, cfg Config, listed []Object) (folders, error
 			all = append(all, o)
 		}
 	}
-	if !cfg.Filter.wantsType("kloudfuse_folder") {
+	// List them here when they weren't, or their listing failed, so a
+	// failure shows the API's error, not "no folder".
+	if !cfg.Filter.wantsType("kloudfuse_folder") || len(all) == 0 {
 		var err error
 		if all, err = listFolders(ctx, cfg.Client); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("listing folders: %w", err)
 		}
 	}
 	byUID := map[string]Object{}
@@ -380,16 +406,30 @@ func folderSet(ctx context.Context, cfg Config, listed []Object) (folders, error
 		}
 	}
 	for _, want := range cfg.Filter.Folders {
-		want = strings.Trim(strings.TrimSpace(want), "/")
-		found := false
+		want = strings.TrimSpace(want)
+		// A uid, exactly, names one folder.
+		if _, ok := byUID[want]; ok {
+			add(want)
+			continue
+		}
+		// Otherwise a title path, without regard to case. Titles can contain
+		// "/", so a path can name more than one folder: that's an error.
+		trimmed := strings.Trim(want, "/")
+		var matches []string
 		for _, o := range all {
-			if o.ID == want || path(o.ID) == want {
-				add(o.ID)
-				found = true
+			if strings.EqualFold(path(o.ID), trimmed) {
+				matches = append(matches, o.ID)
 			}
 		}
-		if !found {
+		switch len(matches) {
+		case 0:
 			return nil, fmt.Errorf("no folder has the uid or path %q", want)
+		case 1:
+			add(matches[0])
+		default:
+			sort.Strings(matches)
+			return nil, fmt.Errorf("the path %q names more than one folder (uids %s): pass a uid instead",
+				want, strings.Join(matches, ", "))
 		}
 	}
 	return out, nil
