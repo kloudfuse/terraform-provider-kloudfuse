@@ -341,6 +341,13 @@ func TestExport_Filters(t *testing.T) {
 		if run.code == 0 || !strings.Contains(run.stderr, "no object matches the filters") {
 			t.Errorf("want a failure, got %d:\n%s", run.code, run.stderr)
 		}
+		// Nothing is written, so nothing points at a report.
+		if strings.Contains(run.stderr, "REPORT.md") {
+			t.Errorf("the output mentions a report that wasn't written:\n%s", run.stderr)
+		}
+		if _, err := os.Stat(filepath.Join(run.dir, "REPORT.md")); !os.IsNotExist(err) {
+			t.Errorf("REPORT.md: %v", err)
+		}
 	})
 }
 
