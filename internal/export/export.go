@@ -40,6 +40,9 @@ type Config struct {
 	// Version is the exporter's version, which is also the provider version
 	// written into provider.tf. "dev" or empty writes no version constraint.
 	Version string
+	// Unreleased says the exporter isn't from a release, such as a snapshot
+	// build: no provider release has its version, so none is pinned.
+	Unreleased bool
 	// Log receives progress lines.
 	Log io.Writer
 	// now is the report's timestamp; tests set it.
@@ -156,7 +159,7 @@ func Run(ctx context.Context, cfg Config) (res *Result, err error) {
 		}
 	}()
 
-	if err := writeProviderFile(filepath.Join(dir, providerFile), cfg.Version); err != nil {
+	if err := writeProviderFile(filepath.Join(dir, providerFile), cfg.Version, cfg.Unreleased); err != nil {
 		return res, err
 	}
 	tf, err := newTerraform(dir, tfPath, cfg)

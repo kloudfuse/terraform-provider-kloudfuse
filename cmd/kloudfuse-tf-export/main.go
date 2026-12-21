@@ -23,6 +23,10 @@ import (
 // into provider.tf.
 var version = "dev"
 
+// snapshot is "true" in a snapshot build, which no release has the version
+// of; the release build sets it.
+var snapshot = "false"
+
 const usage = `Usage: kloudfuse-tf-export --output-dir DIR [options]
 
 Writes Terraform configuration for the objects that already exist on a
@@ -137,6 +141,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Terraform:  *terraform,
 		SkipVerify: *skipVerify,
 		Version:    version,
+		Unreleased: snapshot == "true",
 		Log:        stderr,
 	})
 	switch {
