@@ -1070,6 +1070,39 @@ resource "kloudfuse_folder_permission" "test" {
 	})
 }
 
+// A grant to the Admin role, which the API accepts and the UI shows locked,
+// isn't read: it changes no one's access, so it's no drift.
+func TestFolderPermissionResource_AdminRoleGrantIgnored(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := providerConfig(ums.URL()) + `
+resource "kloudfuse_folder" "f" {
+  uid   = "admin-role-folder"
+  title = "Admin role"
+}
+
+resource "kloudfuse_folder_permission" "test" {
+  folder_uid  = kloudfuse_folder.f.uid
+  permissions = [{ role = "Viewer", permission = "View" }]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg},
+			{
+				PreConfig: func() {
+					ums.mu.Lock()
+					ums.folderPerms["admin-role-folder"] = append(ums.folderPerms["admin-role-folder"],
+						client.FolderPermissionItem{Role: "Admin", Permission: client.PermissionAdmin})
+					ums.mu.Unlock()
+				},
+				Config:   cfg,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
 func TestFolderPermissionResource_Validation(t *testing.T) {
 	cases := map[string]struct{ perms, want string }{
 		"two subjects": {`{ role = "Viewer", team = "sre", permission = "View" }`, `exactly\s+one\s+of`},
