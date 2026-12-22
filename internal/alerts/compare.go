@@ -208,6 +208,9 @@ func withoutCreated(m map[string]string) map[string]string {
 var editorStateAnnotations = map[string]bool{
 	"every":            true, // firebird wrote it until 2026-10 (#1053)
 	KfSourceAnnotation: true,
+	// Retired policy routing (firebird #273, 2026-09): the editor strips it
+	// on save, and nothing routes by it.
+	"kfuse_policy_group_id": true,
 }
 
 // extraDataIsFormState are the rule types whose extraData annotation is
@@ -232,6 +235,9 @@ func sameAnnotations(a, b map[string]string) bool {
 		for k, v := range withoutCreated(m) {
 			switch {
 			case editorStateAnnotations[k], emptyMeansAbsent[k] && v == "",
+				// Warning contact points live on the main rule; an older
+				// editor also left them on the warning rule, and "[]" is none.
+				k == annotationWarnContact && (m[annotationParentRule] != "" || len(jsonStrings(v)) == 0),
 				k == "kfuseAlertVersion" && ignoreVersion, k == "extraData" && formState:
 				continue
 			}
@@ -347,6 +353,9 @@ func equivalentModels(expected, actual map[string]any) (map[string]any, map[stri
 			}
 		}
 	}
+	if e["type"] == "threshold" {
+		a["conditions"] = withoutEmptyRecovery(a["conditions"])
+	}
 	if e["hide"] == false && a["hide"] == nil {
 		a["hide"] = false
 	}
@@ -358,6 +367,49 @@ func equivalentModels(expected, actual map[string]any) (map[string]any, map[stri
 		}
 	}
 	return e, a
+}
+
+// withoutEmptyRecovery returns a threshold node's conditions with an
+// unloadEvaluator that has no number taken out: an older editor stored
+// {"params":[null]} for no recovery threshold, which Grafana reads as none.
+func withoutEmptyRecovery(v any) any {
+	conds, ok := v.([]any)
+	if !ok {
+		return v
+	}
+	out := make([]any, len(conds))
+	for i, c := range conds {
+		out[i] = c
+		cm, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		ue, ok := cm["unloadEvaluator"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, has := floatParam(ue); has {
+			continue
+		}
+		params, _ := ue["params"].([]any)
+		empty := true
+		for _, p := range params {
+			if p != nil {
+				empty = false
+			}
+		}
+		if !empty {
+			continue
+		}
+		cc := map[string]any{}
+		for k, v := range cm {
+			if k != "unloadEvaluator" {
+				cc[k] = v
+			}
+		}
+		out[i] = cc
+	}
+	return out
 }
 
 // mathTokenRE splits a math expression into its tokens: a $ref, a number,

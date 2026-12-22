@@ -74,6 +74,7 @@ type AlertResourceModel struct {
 	Warning       *AlertWarningModel   `tfsdk:"warning"`
 	ContactPoints types.Set            `tfsdk:"contact_points"`
 	Labels        types.Map            `tfsdk:"labels"`
+	Annotations   types.Map            `tfsdk:"annotations"`
 	Summary       types.String         `tfsdk:"summary"`
 	Description   types.String         `tfsdk:"description"`
 	RunbookURL    types.String         `tfsdk:"runbook_url"`
@@ -392,6 +393,14 @@ func (r *AlertResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Optional:            true,
 				Computed:            true,
 				Default:             mapdefault.StaticValue(types.MapValueMust(types.StringType, map[string]attr.Value{})),
+			},
+			"annotations": schema.MapAttribute{
+				MarkdownDescription: "Custom annotations, carried into notifications: the alert editor's **Custom annotations**. " +
+					"The keys the editor sets itself are reserved; `summary`, `description` and `runbook_url` have attributes of their own.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     mapdefault.StaticValue(types.MapValueMust(types.StringType, map[string]attr.Value{})),
 			},
 			"summary": schema.StringAttribute{
 				MarkdownDescription: "One-line summary shown first on the alert and in notifications.",
@@ -909,7 +918,7 @@ func unknown(values ...attr.Value) bool {
 // spec builds the alert spec. ok is false when a value it needs is unknown.
 func (m *AlertResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) (alerts.Spec, bool) {
 	vals := []attr.Value{m.UID, m.Title, m.Folder, m.Window, m.EvaluateEvery, m.NoDataState, m.ExecErrState,
-		m.ContactPoints, m.Labels, m.Summary, m.Description, m.RunbookURL, m.IsPaused}
+		m.ContactPoints, m.Labels, m.Annotations, m.Summary, m.Description, m.RunbookURL, m.IsPaused}
 	s := alerts.Spec{
 		UID:           strVal(m.UID),
 		WarningUID:    strVal(m.WarningUID),
@@ -928,6 +937,9 @@ func (m *AlertResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) 
 	}
 	if !unknown(m.Labels) && !m.Labels.IsNull() {
 		diags.Append(m.Labels.ElementsAs(ctx, &s.Labels, false)...)
+	}
+	if !unknown(m.Annotations) && !m.Annotations.IsNull() {
+		diags.Append(m.Annotations.ElementsAs(ctx, &s.Annotations, false)...)
 	}
 	if m.Metrics != nil {
 		vals = append(vals, m.Metrics.Query)
@@ -1129,6 +1141,7 @@ func (m *AlertResourceModel) fromSpec(s alerts.Spec, nativeDefault bool) {
 	m.NoDataState, m.ExecErrState = types.StringValue(s.NoDataState), types.StringValue(s.ExecErrState)
 	m.ContactPoints = stringSetOf(s.ContactPoints)
 	m.Labels = stringMapOf(s.Labels)
+	m.Annotations = stringMapOf(s.Annotations)
 	m.Summary, m.Description, m.RunbookURL = optionalString(s.Summary), optionalString(s.Description), optionalString(s.RunbookURL)
 	m.IsPaused = types.BoolValue(s.IsPaused)
 	m.NotificationSettings = nil
@@ -1891,7 +1904,8 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 }
 
 // mergeDrift copies into state the fields a change outside Terraform maps
-// back to: title, folder, labels and contact points, the annotations,
+// back to: title, folder, labels and contact points, the annotations
+// (custom ones included),
 // is_paused and evaluate_every. The rest shows up as in_sync = false.
 func (r *AlertResource) mergeDrift(state *AlertResourceModel, server alerts.Spec, main alerts.Rule, intervalSecs int64) {
 	state.Title = types.StringValue(main.Title)
@@ -1914,6 +1928,13 @@ func (r *AlertResource) mergeDrift(state *AlertResourceModel, server alerts.Spec
 	}
 	state.ContactPoints = stringSetOf(cps)
 	state.Labels = stringMapOf(labels)
+	custom := map[string]string{}
+	for k, v := range main.Annotations {
+		if !alerts.ReservedAnnotations[k] {
+			custom[k] = v
+		}
+	}
+	state.Annotations = stringMapOf(custom)
 	ann := func(cur types.String, key string) types.String {
 		v := main.Annotations[key]
 		if v == "" && cur.IsNull() {
