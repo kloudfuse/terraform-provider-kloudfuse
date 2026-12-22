@@ -230,15 +230,24 @@ const alertMoveNote = "An alert made in the alert editor is in a rule group it s
 	"The move resets the alert's state: Grafana sends a resolved notification for a firing alert, then " +
 	"evaluates it afresh, so its pending period starts over before it fires again. Apply when that's acceptable."
 
+// alertStepNote explains an alert whose query step also changes.
+const alertStepNote = "Its query step also changes, to the one the alert editor computes today from the window " +
+	"and the datasource's minimum step (since 2026-10); saving the alert in the editor would change it the same way."
+
 // alertInSync decides an alert's planned in_sync change from the provider's
-// import warning: expected (why) when the rule group is all that differs,
-// and otherwise unexpected, with what differs (detail).
+// import warning: expected (why) when the rule group, and perhaps the query
+// step, are all that differ, and otherwise unexpected, with what differs
+// (detail).
 func alertInSync(uid string, rewrites map[string][]string) (why, detail string, expected bool) {
 	drift, ok := rewrites[uid]
 	switch {
 	case !ok:
 		return "", "The plan changes in_sync, and the provider didn't say what differs.", false
-	case kfprovider.ImportRewriteOnlyMoves(drift):
+	}
+	if expected, steps := kfprovider.ImportRewriteExpected(drift); expected {
+		if steps {
+			return alertMoveNote + " " + alertStepNote, "", true
+		}
 		return alertMoveNote, "", true
 	}
 	return "", "The first apply rewrites this alert, not only its rule group: " + strings.Join(drift, "; ") +

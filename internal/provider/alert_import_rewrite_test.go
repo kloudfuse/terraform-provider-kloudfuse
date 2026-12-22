@@ -24,19 +24,22 @@ func TestImportRewriteDrift(t *testing.T) {
 	if _, _, ok := ImportRewriteDrift("something else"); ok {
 		t.Error("parsed a detail that isn't the warning's")
 	}
+	step := `data[0].model.interval: want "20s", have "15s"`
 	for _, c := range []struct {
-		drift []string
-		want  bool
+		drift           []string
+		expected, steps bool
 	}{
-		{[]string{move}, true},
-		{[]string{move, move}, true},
-		{[]string{`ruleGroup: want "tf_u", have "sre; alerts"`}, true},
-		{[]string{move, "rule group interval: want 60s, have 300s"}, false},
-		{[]string{"the warning rule is missing"}, false},
+		{[]string{move}, true, false},
+		{[]string{move, move}, true, false},
+		{[]string{`ruleGroup: want "tf_u", have "sre; alerts"`}, true, false},
+		{[]string{move, step, "data[0].model.intervalMs: want 20000, have 15000"}, true, true},
+		{[]string{move, "rule group interval: want 60s, have 300s"}, false, false},
+		{[]string{move, step, `for: want "0s", have "5m"`}, false, false},
+		{[]string{"the warning rule is missing"}, false, false},
 	} {
 		_, parsed, _ := ImportRewriteDrift(importRewriteDetail("u", c.drift))
-		if got := ImportRewriteOnlyMoves(parsed); got != c.want {
-			t.Errorf("%v: got %v", c.drift, got)
+		if expected, steps := ImportRewriteExpected(parsed); expected != c.expected || steps != c.steps {
+			t.Errorf("%v: got %v %v", c.drift, expected, steps)
 		}
 	}
 }

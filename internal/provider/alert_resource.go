@@ -2136,14 +2136,25 @@ func ImportRewriteDrift(detail string) (uid string, drift []string, ok bool) {
 	return uid, drift, true
 }
 
-// ImportRewriteOnlyMoves reports whether drift, from ImportRewriteDrift, is
-// only the rule group: the difference every alert from the alert editor has,
-// which the first apply resolves by moving it, not by changing what it does.
-func ImportRewriteOnlyMoves(drift []string) bool {
+// importRewriteStepRE matches a difference in a query's step, which the
+// editor computes from the window and the datasource's minimum step.
+var importRewriteStepRE = regexp.MustCompile(`^data\[\d+\]\.model\.(interval|intervalMs): `)
+
+// ImportRewriteExpected reports whether drift, from ImportRewriteDrift, is
+// only what the first apply is expected to change: the rule group, which
+// every alert from the alert editor differs in, and the query step, which
+// the editor has computed as the provider does since 2026-10 (firebird
+// #805) and which saving the alert in it would change the same way. steps
+// says whether the step is among them.
+func ImportRewriteExpected(drift []string) (expected, steps bool) {
 	for _, d := range drift {
-		if !strings.HasPrefix(d, "ruleGroup: ") {
-			return false
+		switch {
+		case strings.HasPrefix(d, "ruleGroup: "):
+		case importRewriteStepRE.MatchString(d):
+			steps = true
+		default:
+			return false, false
 		}
 	}
-	return len(drift) > 0
+	return len(drift) > 0, steps
 }
