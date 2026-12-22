@@ -342,8 +342,16 @@ func generate(ctx context.Context, tf *terraform, objs []Object, importsPath, re
 			unattributed = append(unattributed, msg)
 		}
 		if len(unattributed) > 0 {
-			logf(tf.cfg, "Finding the imports that fail: %s", strings.Join(unattributed, "; "))
-			found, err := isolateFailures(ctx, tf, remaining, importsPath, resourcesPath)
+			logf(tf.cfg, "Finding the imports that fail: %s", summarize(unattributed))
+			// The objects already put down to an error are left out of the
+			// search, so it only looks for the others.
+			var unknown []Object
+			for _, o := range remaining {
+				if _, ok := dropped[o.address()]; !ok {
+					unknown = append(unknown, o)
+				}
+			}
+			found, err := isolateFailures(ctx, tf, unknown, importsPath, resourcesPath)
 			if err != nil {
 				return nil, err
 			}
@@ -375,10 +383,12 @@ func generate(ctx context.Context, tf *terraform, objs []Object, importsPath, re
 	return failed, writeImportsFile(importsPath, nil)
 }
 
-// isolateFailures finds the objects whose import fails on its own, by
-// generating the configuration for halves of objs until each failing half is
-// one object. It returns their errors by address. The generated files are
-// scratch; generate writes the real ones afterwards.
+// isolateFailures finds the objects whose import fails on its own: it
+// generates the configuration for each resource type's objects, then for
+// halves of each failing type's, until each failing half is one object. A
+// failure is usually one or two objects of one type, so trying the types
+// first keeps the plans small. It returns the errors by address. The
+// generated files are scratch; generate writes the real ones afterwards.
 func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsPath, resourcesPath string) (map[string]string, error) {
 	out := map[string]string{}
 	var walk func(set []Object) error
@@ -407,7 +417,42 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		}
 		return walk(set[half:])
 	}
-	return out, walk(objs)
+	byType := map[string][]Object{}
+	for _, o := range objs {
+		byType[o.Type] = append(byType[o.Type], o)
+	}
+	for _, typ := range sortedTypes(byType) {
+		logf(tf.cfg, "Checking the %d %s imports.", len(byType[typ]), typ)
+		if err := walk(byType[typ]); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// summarize shortens a list of errors for the log: the count and the first
+// few, each cut to a line. The search then reports each failing object's
+// error in full.
+func summarize(msgs []string) string {
+	const show, width = 3, 200
+	var parts []string
+	for i, m := range msgs {
+		if i == show {
+			break
+		}
+		if m = strings.Join(strings.Fields(m), " "); len(m) > width {
+			m = m[:width] + "…"
+		}
+		parts = append(parts, m)
+	}
+	s := fmt.Sprintf("%d errors don't name an object: %s", len(msgs), strings.Join(parts, "; "))
+	if len(msgs) == 1 {
+		s = "1 error doesn't name an object: " + parts[0]
+	}
+	if len(msgs) > show {
+		s += fmt.Sprintf("; and %d more", len(msgs)-show)
+	}
+	return s
 }
 
 // mentionedObject returns the address of the object a message names: in
