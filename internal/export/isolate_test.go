@@ -120,6 +120,11 @@ func TestIsolateFailuresArrangements(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// 64 objects stay inside the budget whatever fails: at most the
+			// empty plan, the type's plan and two per split.
+			if n := plans(t, counter); n > 2*64 {
+				t.Errorf("%d plans", n)
+			}
 			if len(found) != len(bad) {
 				t.Errorf("found %d, want %d", len(found), len(bad))
 			}
@@ -154,4 +159,28 @@ func TestIsolateFailuresSameMessage(t *testing.T) {
 		t.Errorf("%d plans", n)
 	}
 	t.Logf("%d plans", plans(t, counter))
+}
+
+// Past the budget the search stops, saying what the failures say, instead
+// of running plans for hours.
+func TestIsolateFailuresBudget(t *testing.T) {
+	var objs []Object
+	for i := 0; i < searchBudget; i++ {
+		objs = append(objs, Object{Type: "kloudfuse_dashboard", ID: fmt.Sprintf("d%03d", i), Name: fmt.Sprintf("d%03d", i)})
+	}
+	bin, counter := stubTerraform(t, nil, "Unsupported dashboard")
+	dir := t.TempDir()
+	tf, err := newTerraform(dir, bin, Config{Log: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = isolateFailures(context.Background(), tf, objs, filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
+	if err == nil || !strings.Contains(err.Error(), "gave up looking for the failing kloudfuse_dashboard imports") ||
+		!strings.Contains(err.Error(), "Unsupported dashboard") || !strings.Contains(err.Error(), "--exclude 'kloudfuse_dashboard.*'") {
+		t.Fatalf("err = %v", err)
+	}
+	// The budget, the empty plan and the type's plan.
+	if n := plans(t, counter); n != searchBudget+2 {
+		t.Errorf("%d plans, want %d", n, searchBudget+2)
+	}
 }
