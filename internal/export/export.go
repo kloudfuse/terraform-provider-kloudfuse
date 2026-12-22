@@ -6,7 +6,9 @@
 package export
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -70,6 +73,9 @@ type Result struct {
 	Problems []Problem
 	// Report is the path of the REPORT.md written, or "" when none was.
 	Report string
+	// Failure is the error the run stopped on, if any; the report leads with
+	// it.
+	Failure string
 	// Touched says the output directory was prepared (created, or emptied for
 	// --clobber), so it no longer holds what it did before the run. A run
 	// with nothing to export returns before that.
@@ -152,6 +158,11 @@ func Run(ctx context.Context, cfg Config) (res *Result, err error) {
 		return res, err
 	}
 	defer func() {
+		// A plan that changes more than the imports, and a type that couldn't
+		// be listed, have their own sections; any other error stopped the run.
+		if err != nil && !errors.Is(err, ErrVerify) && !errors.Is(err, ErrListing) {
+			res.Failure = err.Error()
+		}
 		if werr := writeReport(cfg, res); werr != nil {
 			if err == nil {
 				err = werr
@@ -263,7 +274,36 @@ func checkDir(dir string, clobber bool) (string, error) {
 	if !clobber {
 		return "", fmt.Errorf("output directory %s holds a previous export; pass --clobber to replace it", abs)
 	}
+	if reason := inUse(abs); reason != "" {
+		return "", fmt.Errorf("output directory %s holds a previous export, but %s, so --clobber leaves it alone: "+
+			"export into a new directory", abs, reason)
+	}
 	return abs, nil
+}
+
+// inUse says why a previous export's directory mustn't be emptied, or "":
+// it's become a working configuration (a state with resources in it, or a
+// git checkout), or it's a symbolic link, whose target would be emptied.
+func inUse(dir string) string {
+	if fi, err := os.Lstat(dir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "it's a symbolic link"
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		return "it's a git checkout"
+	}
+	for _, name := range []string{"terraform.tfstate", "terraform.tfstate.backup"} {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || len(bytes.TrimSpace(b)) == 0 {
+			continue
+		}
+		var state struct {
+			Resources []json.RawMessage `json:"resources"`
+		}
+		if json.Unmarshal(b, &state) != nil || len(state.Resources) > 0 {
+			return name + " holds Terraform state (it was applied)"
+		}
+	}
+	return ""
 }
 
 // prepareDir makes the absolute path dir an empty directory holding
@@ -390,32 +430,84 @@ func generate(ctx context.Context, tf *terraform, objs []Object, importsPath, re
 // first keeps the plans small. It returns the errors by address. The
 // generated files are scratch; generate writes the real ones afterwards.
 func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsPath, resourcesPath string) (map[string]string, error) {
-	out := map[string]string{}
-	var walk func(set []Object) error
-	walk = func(set []Object) error {
+	type result struct {
+		byAddr  map[string]string
+		general []string
+		failed  bool
+	}
+	gen := func(set []Object) (result, error) {
 		if err := writeImportsFile(importsPath, set); err != nil {
-			return err
+			return result{}, err
 		}
 		byAddr, general, err := tf.generate(ctx, resourcesPath)
 		if err == nil {
-			return nil
+			return result{}, nil
 		}
 		if msg := transientError(byAddr, general); msg != "" {
-			return fmt.Errorf("terraform plan -generate-config-out failed on what looks like the install, not one object: %s", msg)
+			return result{}, fmt.Errorf("terraform plan -generate-config-out failed on what looks like the install, not one object: %s", msg)
+		}
+		return result{byAddr: byAddr, general: general, failed: true}, nil
+	}
+	// sameUnattributed reports whether every result failed with the same
+	// errors, none of them naming an object.
+	sameUnattributed := func(rs []result) bool {
+		key := func(r result) string {
+			g := append([]string(nil), r.general...)
+			sort.Strings(g)
+			return strings.Join(g, "\x00")
+		}
+		for _, r := range rs {
+			if !r.failed || len(r.byAddr) > 0 || len(r.general) == 0 || key(r) != key(rs[0]) {
+				return false
+			}
+		}
+		return true
+	}
+
+	out := map[string]string{}
+	var walk func(set []Object, r result) error
+	walk = func(set []Object, r result) error {
+		if !r.failed {
+			return nil
 		}
 		if len(set) == 1 {
-			msgs := append([]string(nil), general...)
-			for _, m := range byAddr {
+			msgs := append([]string(nil), r.general...)
+			for _, m := range r.byAddr {
 				msgs = append(msgs, m)
 			}
 			out[set[0].address()] = strings.Join(msgs, " ")
 			return nil
 		}
-		half := len(set) / 2
-		if err := walk(set[:half]); err != nil {
-			return err
+		// A large set is split in four, so that one error every part fails
+		// with, naming no object, is caught after four plans rather than
+		// blamed on each object in turn: that's the install or the
+		// configuration, not the objects.
+		n := 2
+		if len(set) >= 8 {
+			n = 4
 		}
-		return walk(set[half:])
+		var parts [][]Object
+		for k := 0; k < n; k++ {
+			parts = append(parts, set[k*len(set)/n:(k+1)*len(set)/n])
+		}
+		results := make([]result, len(parts))
+		for k, part := range parts {
+			var err error
+			if results[k], err = gen(part); err != nil {
+				return err
+			}
+		}
+		if n == 4 && sameUnattributed(results) {
+			return fmt.Errorf("terraform plan -generate-config-out fails the same way for every part of the %s "+
+				"imports, naming no object, so it isn't one object's error; nothing was left out: %s",
+				set[0].Type, strings.Join(results[0].general, "; "))
+		}
+		for k, part := range parts {
+			if err := walk(part, results[k]); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	byType := map[string][]Object{}
 	for _, o := range objs {
@@ -423,7 +515,11 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 	}
 	for _, typ := range sortedTypes(byType) {
 		logf(tf.cfg, "Checking the %d %s imports.", len(byType[typ]), typ)
-		if err := walk(byType[typ]); err != nil {
+		r, err := gen(byType[typ])
+		if err != nil {
+			return out, err
+		}
+		if err := walk(byType[typ], r); err != nil {
 			return out, err
 		}
 	}
@@ -440,8 +536,8 @@ func summarize(msgs []string) string {
 		if i == show {
 			break
 		}
-		if m = strings.Join(strings.Fields(m), " "); len(m) > width {
-			m = m[:width] + "…"
+		if m = strings.Join(strings.Fields(m), " "); utf8.RuneCountInString(m) > width {
+			m = string([]rune(m)[:width]) + "…"
 		}
 		parts = append(parts, m)
 	}
@@ -478,11 +574,14 @@ func mentionedObject(msg string, objs []Object) string {
 
 // transientPattern matches the errors that come from the install or the
 // connection rather than from one object.
-// Go's HTTP client reports a connection the install dropped mid-response as
-// EOF or unexpected EOF.
-var transientPattern = regexp.MustCompile(`: (401|403|407|408|429|5\d\d)\b|(?i)unauthori[sz]ed|forbidden|too many requests|` +
-	`context deadline exceeded|i/o timeout|connection refused|connection reset|no such host|TLS handshake|` +
-	`unexpected EOF|: EOF\b|broken pipe|network is unreachable|no route to host|server closed idle connection`)
+// The status codes are matched as the client writes an API error ("GET
+// /path: 401: ..."), not as words anywhere, so a message quoting an object
+// named forbidden_requests isn't one. Go's HTTP client reports a connection
+// the install dropped mid-response as EOF or unexpected EOF.
+var transientPattern = regexp.MustCompile(`: (401|403|407|408|429|5\d\d)\b|(?i)too many requests|` +
+	`context deadline exceeded|Client\.Timeout exceeded|i/o timeout|operation timed out|connection refused|` +
+	`connection reset|no such host|TLS handshake|x509: |tls: |unexpected EOF|: EOF\b|broken pipe|` +
+	`network is unreachable|no route to host|server closed idle connection`)
 
 // transientError returns the first diagnostic that looks like the install or
 // the connection failing, or "".
