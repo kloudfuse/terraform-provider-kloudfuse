@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -2105,15 +2106,16 @@ func (r *AlertResource) ImportState(ctx context.Context, req resource.ImportStat
 // reads its detail.
 const ImportRewriteSummary = "Imported alert will be rewritten by the next apply"
 
-const (
-	importRewriteLead  = " isn't stored exactly as this provider writes it ("
-	importRewriteTrail = "). The first apply rewrites it"
-)
+// importRewriteDrift starts the warning's machine-readable list of what
+// differs: a JSON array, since a difference quotes values (a rule group
+// name) that can hold any separator.
+const importRewriteDrift = "\n\nWhat differs: "
 
 func importRewriteDetail(uid string, drift []string) string {
-	return fmt.Sprintf("Alert %q"+importRewriteLead+"%s"+importRewriteTrail+", moving it and its warning rule "+
-		"into the rule group %q; an alert made in the alert editor always differs at least in its rule group.",
-		uid, strings.Join(drift, "; "), alerts.GroupName(uid))
+	list, _ := json.Marshal(drift)
+	return fmt.Sprintf("Alert %q isn't stored exactly as this provider writes it. The first apply rewrites it, "+
+		"moving it and its warning rule into the rule group %q; an alert made in the alert editor always "+
+		"differs at least in its rule group.", uid, alerts.GroupName(uid)) + importRewriteDrift + string(list)
 }
 
 // ImportRewriteDrift returns the alert uid an ImportRewriteSummary warning's
@@ -2121,16 +2123,17 @@ func importRewriteDetail(uid string, drift []string) string {
 // false when the detail isn't one. (Terraform gives the warning no resource
 // address, so the uid, which is the import ID, is how to match it.)
 func ImportRewriteDrift(detail string) (uid string, drift []string, ok bool) {
-	i := strings.Index(detail, importRewriteLead)
-	j := strings.LastIndex(detail, importRewriteTrail)
-	if i < 0 || j < i || !strings.HasPrefix(detail, "Alert ") {
+	const lead = "Alert "
+	i := strings.Index(detail, " isn't stored exactly as this provider writes it.")
+	j := strings.LastIndex(detail, importRewriteDrift)
+	if !strings.HasPrefix(detail, lead) || i < len(lead) || j < i {
 		return "", nil, false
 	}
-	uid, err := strconv.Unquote(detail[len("Alert "):i])
-	if err != nil {
+	uid, err := strconv.Unquote(detail[len(lead):i])
+	if err != nil || json.Unmarshal([]byte(detail[j+len(importRewriteDrift):]), &drift) != nil || len(drift) == 0 {
 		return "", nil, false
 	}
-	return uid, strings.Split(detail[i+len(importRewriteLead):j], "; "), true
+	return uid, drift, true
 }
 
 // ImportRewriteOnlyMoves reports whether drift, from ImportRewriteDrift, is

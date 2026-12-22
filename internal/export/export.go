@@ -284,15 +284,38 @@ func checkDir(dir string, clobber bool) (string, error) {
 	return abs, nil
 }
 
+// backendBlock finds a backend or cloud block in a terraform block.
+var backendBlock = regexp.MustCompile(`(?m)^\s*(backend\s+"[^"]*"\s*\{|cloud\s*\{)`)
+
 // inUse says why a previous export's directory mustn't be emptied, or "":
-// it's become a working configuration (a state with resources in it, or a
-// git checkout), or it's a symbolic link, whose target would be emptied.
+// it's become a working configuration (a state with resources in it, a
+// backend that may hold one, or a git checkout), or it's a symbolic link,
+// whose target would be emptied.
 func inUse(dir string) string {
 	if fi, err := os.Lstat(dir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return "it's a symbolic link"
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 		return "it's a git checkout"
+	}
+	// A backend or cloud block keeps the state elsewhere, so the local files
+	// say nothing about whether it was applied; the exporter writes neither.
+	if files, _ := filepath.Glob(filepath.Join(dir, "*.tf")); len(files) > 0 {
+		for _, f := range files {
+			if b, err := os.ReadFile(f); err == nil && backendBlock.Match(b) {
+				return filepath.Base(f) + " configures a backend, which may hold its state"
+			}
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, ".terraform", "terraform.tfstate")); err == nil {
+		var meta struct {
+			Backend *struct {
+				Type string `json:"type"`
+			} `json:"backend"`
+		}
+		if json.Unmarshal(b, &meta) == nil && meta.Backend != nil && meta.Backend.Type != "" && meta.Backend.Type != "local" {
+			return "it was initialized with a " + meta.Backend.Type + " backend, which may hold its state"
+		}
 	}
 	for _, name := range []string{"terraform.tfstate", "terraform.tfstate.backup"} {
 		b, err := os.ReadFile(filepath.Join(dir, name))
@@ -467,6 +490,34 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		return true
 	}
 
+	// failsAllTheWay confirms that a failure every quarter shares isn't one
+	// bad object in each: it splits the first quarter in four again, down
+	// to single objects, and reports whether every part at every level
+	// fails the same way. Bad objects that happen to sit one per quarter
+	// stop sharing the failure within a split or two.
+	failsAllTheWay := func(set []Object, r result) (bool, error) {
+		for len(set) > 1 {
+			n := min(4, len(set))
+			var parts [][]Object
+			for k := 0; k < n; k++ {
+				parts = append(parts, set[k*len(set)/n:(k+1)*len(set)/n])
+			}
+			rs := []result{r}
+			for _, part := range parts {
+				pr, err := gen(part)
+				if err != nil {
+					return false, err
+				}
+				rs = append(rs, pr)
+			}
+			if !sameUnattributed(rs) {
+				return false, nil
+			}
+			set, r = parts[0], rs[1]
+		}
+		return true, nil
+	}
+
 	out := map[string]string{}
 	var walk func(set []Object, r result) error
 	walk = func(set []Object, r result) error {
@@ -501,9 +552,15 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 			}
 		}
 		if n == 4 && sameUnattributed(results) {
-			return fmt.Errorf("terraform plan -generate-config-out fails the same way for every part of the %s "+
-				"imports, naming no object, so it isn't one object's error; nothing was left out: %s",
-				set[0].Type, strings.Join(results[0].general, "; "))
+			shared, err := failsAllTheWay(parts[0], results[0])
+			if err != nil {
+				return err
+			}
+			if shared {
+				return fmt.Errorf("terraform plan -generate-config-out fails the same way for every part of the %s "+
+					"imports, down to single objects, naming none, so it isn't one object's error; nothing was "+
+					"left out: %s", set[0].Type, strings.Join(results[0].general, "; "))
+			}
 		}
 		for k, part := range parts {
 			if err := walk(part, results[k]); err != nil {

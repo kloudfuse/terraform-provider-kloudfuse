@@ -228,6 +228,30 @@ func TestCheckDirInUse(t *testing.T) {
 			t.Errorf("got %v", err)
 		}
 	})
+	t.Run("backend block", func(t *testing.T) {
+		dir := export(t)
+		write(t, filepath.Join(dir, "backend.tf"), "terraform {\n  backend \"s3\" {\n    bucket = \"b\"\n  }\n}\n")
+		if _, err := checkDir(dir, true); err == nil || !strings.Contains(err.Error(), "configures a backend") {
+			t.Errorf("got %v", err)
+		}
+	})
+	t.Run("cloud block", func(t *testing.T) {
+		dir := export(t)
+		write(t, filepath.Join(dir, "provider.tf"), "terraform {\n  cloud {\n    organization = \"o\"\n  }\n}\n")
+		if _, err := checkDir(dir, true); err == nil || !strings.Contains(err.Error(), "configures a backend") {
+			t.Errorf("got %v", err)
+		}
+	})
+	t.Run("initialized remote backend", func(t *testing.T) {
+		dir := export(t)
+		if err := os.Mkdir(filepath.Join(dir, ".terraform"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, ".terraform", "terraform.tfstate"), `{"version":3,"backend":{"type":"gcs","config":{}}}`)
+		if _, err := checkDir(dir, true); err == nil || !strings.Contains(err.Error(), "gcs backend") {
+			t.Errorf("got %v", err)
+		}
+	})
 	t.Run("git", func(t *testing.T) {
 		dir := export(t)
 		if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
