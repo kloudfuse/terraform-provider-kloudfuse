@@ -487,3 +487,13 @@ func TestPolicyResource_DuplicateStreamsReadOnce(t *testing.T) {
 		t.Errorf("streams = %v", got)
 	}
 }
+
+// A policy from before streams were required doesn't read, with a message
+// saying why, rather than failing the streams validator after import.
+func TestPolicyResource_NoStreamsExplained(t *testing.T) {
+	var m PolicyResourceModel
+	diags := m.fromAPI(&client.Policy{Name: "old", Scope: &client.PolicyScope{Type: client.PolicyTypeAll}})
+	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "predates that") {
+		t.Fatalf("diags = %v", diags)
+	}
+}

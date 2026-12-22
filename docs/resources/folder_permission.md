@@ -45,7 +45,7 @@ Required:
 
 Optional:
 
-- `role` (String) `Viewer` or `Editor`: everyone with that role.
+- `role` (String) `Viewer` or `Editor`: everyone with that role. (Admins have full access to every folder; a grant to the Admin role, which the API accepts, isn't read and is dropped by the next apply.)
 - `team` (String) Team name, e.g. `kloudfuse_team.sre.name`.
 - `user` (String) User email or login (lowercase), e.g. `alice@example.com` or `admin` (whose email is `admin@localhost`); it reads back as written. The user must have signed in.
 
