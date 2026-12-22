@@ -55,6 +55,17 @@ func (c *Client) GetPolicy(ctx context.Context, name string) (*Policy, error) {
 	return &p, nil
 }
 
+// ListPolicies returns every RBAC policy.
+func (c *Client) ListPolicies(ctx context.Context) ([]Policy, error) {
+	var out struct {
+		Policies []Policy `json:"policies"`
+	}
+	if err := c.Get(ctx, policiesPath, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Policies, nil
+}
+
 // CreatePolicy creates p. An existing name is an APIError with IsConflict.
 func (c *Client) CreatePolicy(ctx context.Context, p Policy) (*Policy, error) {
 	var out Policy

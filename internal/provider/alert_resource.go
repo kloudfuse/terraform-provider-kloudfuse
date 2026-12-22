@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -1893,10 +1894,7 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	state.InSync = types.BoolValue(len(drift) == 0)
 	switch {
 	case len(drift) > 0 && importing:
-		resp.Diagnostics.AddWarning("Imported alert will be rewritten by the next apply",
-			fmt.Sprintf("Alert %q isn't stored exactly as this provider writes it (%s). The first apply rewrites it, "+
-				"moving it and its warning rule into the rule group %q; an alert made in the alert editor always "+
-				"differs at least in its rule group.", uid, strings.Join(drift, "; "), alerts.GroupName(uid)))
+		resp.Diagnostics.AddWarning(ImportRewriteSummary, importRewriteDetail(uid, drift))
 	case len(drift) > 0:
 		resp.Diagnostics.AddWarning("Alert changed outside Terraform",
 			fmt.Sprintf("Alert %q differs from its configuration (%s). The next apply writes it back.", uid, strings.Join(drift, "; ")))
@@ -2122,4 +2120,62 @@ func (r *AlertResource) ImportState(ctx context.Context, req resource.ImportStat
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+}
+
+// ImportRewriteSummary is the summary of the warning an import raises for an
+// alert not stored exactly as the provider writes it; ImportRewriteDrift
+// reads its detail.
+const ImportRewriteSummary = "Imported alert will be rewritten by the next apply"
+
+// importRewriteDrift starts the warning's machine-readable list of what
+// differs: a JSON array, since a difference quotes values (a rule group
+// name) that can hold any separator.
+const importRewriteDrift = "\n\nWhat differs: "
+
+func importRewriteDetail(uid string, drift []string) string {
+	list, _ := json.Marshal(drift)
+	return fmt.Sprintf("Alert %q isn't stored exactly as this provider writes it. The first apply rewrites it, "+
+		"moving it and its warning rule into the rule group %q; an alert made in the alert editor always "+
+		"differs at least in its rule group.", uid, alerts.GroupName(uid)) + importRewriteDrift + string(list)
+}
+
+// ImportRewriteDrift returns the alert uid an ImportRewriteSummary warning's
+// detail names, and what it says differs, one entry per difference; ok is
+// false when the detail isn't one. (Terraform gives the warning no resource
+// address, so the uid, which is the import ID, is how to match it.)
+func ImportRewriteDrift(detail string) (uid string, drift []string, ok bool) {
+	const lead = "Alert "
+	i := strings.Index(detail, " isn't stored exactly as this provider writes it.")
+	j := strings.LastIndex(detail, importRewriteDrift)
+	if !strings.HasPrefix(detail, lead) || i < len(lead) || j < i {
+		return "", nil, false
+	}
+	uid, err := strconv.Unquote(detail[len(lead):i])
+	if err != nil || json.Unmarshal([]byte(detail[j+len(importRewriteDrift):]), &drift) != nil || len(drift) == 0 {
+		return "", nil, false
+	}
+	return uid, drift, true
+}
+
+// importRewriteStepRE matches a difference in a query's step, which the
+// editor computes from the window and the datasource's minimum step.
+var importRewriteStepRE = regexp.MustCompile(`^data\[\d+\]\.model\.(interval|intervalMs): `)
+
+// ImportRewriteExpected reports whether drift, from ImportRewriteDrift, is
+// only what the first apply is expected to change: the rule group, which
+// every alert from the alert editor differs in, and the query step, which
+// the editor has computed as the provider does since 2026-10 (firebird
+// #805) and which saving the alert in it would change the same way. steps
+// says whether the step is among them.
+func ImportRewriteExpected(drift []string) (expected, steps bool) {
+	for _, d := range drift {
+		switch {
+		case strings.HasPrefix(d, "ruleGroup: "):
+		case importRewriteStepRE.MatchString(d):
+			steps = true
+		default:
+			return false, false
+		}
+	}
+	return len(drift) > 0, steps
 }

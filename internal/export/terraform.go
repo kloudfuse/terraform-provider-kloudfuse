@@ -17,6 +17,8 @@ import (
 	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-exec/tfexec"
 	tfjson "github.com/hashicorp/terraform-json"
+
+	kfprovider "github.com/kloudfuse/terraform-provider-kloudfuse/internal/provider"
 )
 
 // minTerraform is the first release with import blocks and
@@ -126,11 +128,19 @@ func planDiagnostics(out []byte) (byAddress map[string]string, general []string)
 
 // plan plans the configuration and returns the plan.
 func (t *terraform) plan(ctx context.Context) (*tfjson.Plan, error) {
+	plan, _, err := t.planWithWarnings(ctx)
+	return plan, err
+}
+
+// planWithWarnings plans as plan does, and also returns what the provider's
+// "imported alert will be rewritten" warnings say differs, by alert uid.
+func (t *terraform) planWithWarnings(ctx context.Context) (*tfjson.Plan, map[string][]string, error) {
 	planPath := filepath.Join(t.dir, ".kloudfuse-tf-export.plan")
 	defer func() { _ = os.Remove(planPath) }()
 	var stdout bytes.Buffer
 	_, err := t.tf.PlanJSON(ctx, &stdout, tfexec.Out(planPath))
 	t.tf.SetStdout(nil)
+	rewrites := alertRewrites(stdout.Bytes())
 	if err != nil {
 		failed, general := planDiagnostics(stdout.Bytes())
 		var msgs []string
@@ -141,23 +151,61 @@ func (t *terraform) plan(ctx context.Context) (*tfjson.Plan, error) {
 		if len(msgs) == 0 {
 			msgs = []string{err.Error()}
 		}
-		return nil, fmt.Errorf("terraform plan: %s", strings.Join(msgs, "; "))
+		return nil, nil, fmt.Errorf("terraform plan: %s", strings.Join(msgs, "; "))
 	}
 	plan, err := t.tf.ShowPlanFile(ctx, planPath)
 	if err != nil {
-		return nil, fmt.Errorf("terraform show: %w", err)
+		return nil, nil, fmt.Errorf("terraform show: %w", err)
 	}
-	return plan, nil
+	return plan, rewrites, nil
+}
+
+// alertRewrites returns what the provider's "imported alert will be
+// rewritten" warnings say differs, by alert uid (the import ID), from
+// terraform plan -json.
+func alertRewrites(out []byte) map[string][]string {
+	found := map[string][]string{}
+	for _, detail := range planWarnings(out, kfprovider.ImportRewriteSummary) {
+		if uid, drift, ok := kfprovider.ImportRewriteDrift(detail); ok {
+			found[uid] = drift
+		}
+	}
+	return found
+}
+
+// planWarnings returns the details of the warnings with summary from
+// terraform plan -json.
+func planWarnings(out []byte, summary string) []string {
+	var found []string
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		var line struct {
+			Type       string `json:"type"`
+			Diagnostic struct {
+				Severity string `json:"severity"`
+				Summary  string `json:"summary"`
+				Detail   string `json:"detail"`
+				Address  string `json:"address"`
+			} `json:"diagnostic"`
+		}
+		if json.Unmarshal(sc.Bytes(), &line) != nil || line.Type != "diagnostic" ||
+			line.Diagnostic.Severity != "warning" || line.Diagnostic.Summary != summary {
+			continue
+		}
+		found = append(found, line.Diagnostic.Detail)
+	}
+	return found
 }
 
 // verify plans the configuration and returns a problem for every change that
 // isn't an import with, at most, the expected attribute changes.
 func (t *terraform) verify(ctx context.Context) ([]Problem, error) {
-	plan, err := t.plan(ctx)
+	plan, rewrites, err := t.planWithWarnings(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return unexpectedChanges(plan), nil
+	return unexpectedChanges(plan, rewrites), nil
 }
 
 // expectedChanges are the attributes an import may plan to change. "managed"
@@ -169,12 +217,47 @@ var expectedChanges = map[string]map[string]string{
 		"routed": "Its route in the notification policy tree is missing or differs from the one the Kloudfuse UI " +
 			"writes. Applying writes that route, so alerts that name this contact point reach it.",
 	},
+	// in_sync is expected only when the provider's import warning says the
+	// rule group is all that differs; see alertInSync.
+	"kloudfuse_alert": {"in_sync": alertMoveNote},
+}
+
+// alertMoveNote explains an alert whose only difference is its rule group.
+// Grafana (12.4) clears a rule's state when its fingerprint changes, and the
+// rule group is part of the fingerprint.
+const alertMoveNote = "An alert made in the alert editor is in a rule group it shares with others; applying moves " +
+	"it, with its warning rule, into a rule group of its own, `tf_<uid>`, and changes nothing else about it. " +
+	"The move resets the alert's state: Grafana sends a resolved notification for a firing alert, then " +
+	"evaluates it afresh, so its pending period starts over before it fires again. Apply when that's acceptable."
+
+// alertStepNote explains an alert whose query step also changes.
+const alertStepNote = "Its query step also changes, to the one the alert editor computes today from the window " +
+	"and the datasource's minimum step (since 2026-10); saving the alert in the editor would change it the same way."
+
+// alertInSync decides an alert's planned in_sync change from the provider's
+// import warning: expected (why) when the rule group, and perhaps the query
+// step, are all that differ, and otherwise unexpected, with what differs
+// (detail).
+func alertInSync(uid string, rewrites map[string][]string) (why, detail string, expected bool) {
+	drift, ok := rewrites[uid]
+	switch {
+	case !ok:
+		return "", "The plan changes in_sync, and the provider didn't say what differs.", false
+	}
+	if expected, steps := kfprovider.ImportRewriteExpected(drift); expected {
+		if steps {
+			return alertMoveNote + " " + alertStepNote, "", true
+		}
+		return alertMoveNote, "", true
+	}
+	return "", "The first apply rewrites this alert, not only its rule group: " + strings.Join(drift, "; ") +
+		". Check that the generated block describes the alert as it should be before applying.", false
 }
 
 // unexpectedChanges sorts the planned changes: each change that isn't an
 // import with only expected attribute changes is a PlanChange problem, and
 // each expected change that needs explaining is a NeedsAttention one.
-func unexpectedChanges(plan *tfjson.Plan) []Problem {
+func unexpectedChanges(plan *tfjson.Plan, rewrites map[string][]string) []Problem {
 	var out []Problem
 	for _, rc := range plan.ResourceChanges {
 		if rc.Change == nil || rc.Mode != tfjson.ManagedResourceMode {
@@ -190,6 +273,13 @@ func unexpectedChanges(plan *tfjson.Plan) []Problem {
 				why, ok := expectedChanges[typ][attr]
 				if !ok {
 					why, ok = expectedChanges[""][attr]
+				}
+				if typ == "kloudfuse_alert" && attr == "in_sync" {
+					var detail string
+					if why, detail, ok = alertInSync(rc.Change.Importing.ID, rewrites); !ok {
+						out = append(out, Problem{Kind: PlanChange, Type: typ, Object: rc.Address, Detail: detail})
+						continue
+					}
 				}
 				switch {
 				case !ok:
@@ -209,6 +299,36 @@ func unexpectedChanges(plan *tfjson.Plan) []Problem {
 			out = append(out, Problem{Kind: PlanChange, Type: typ, Object: rc.Address,
 				Detail: fmt.Sprintf("The plan would %s it.", actionWords(rc.Change.Actions))})
 		}
+	}
+	return collapseNotes(out)
+}
+
+// collapseNotes turns the same explanation on many objects of a type into
+// one entry, as an install's alerts all plan in_sync: a row per object says
+// nothing more, and the plan lists them.
+func collapseNotes(ps []Problem) []Problem {
+	const most = 3
+	type key struct{ typ, detail string }
+	count := map[key]int{}
+	for _, p := range ps {
+		if p.Kind == NeedsAttention {
+			count[key{p.Type, p.Detail}]++
+		}
+	}
+	var out []Problem
+	done := map[key]bool{}
+	for _, p := range ps {
+		k := key{p.Type, p.Detail}
+		if p.Kind != NeedsAttention || count[k] <= most {
+			out = append(out, p)
+			continue
+		}
+		if done[k] {
+			continue
+		}
+		done[k] = true
+		p.Object = fmt.Sprintf("%d objects, such as %s", count[k], p.Object)
+		out = append(out, p)
 	}
 	return out
 }

@@ -360,6 +360,12 @@ func (f *fakeUMS) unexpected(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeUMS) servePolicies(w http.ResponseWriter, r *http.Request, seg []string) {
 	switch {
+	case len(seg) == 0 && r.Method == http.MethodGet:
+		out := []client.Policy{}
+		for _, name := range sortedKeys(f.policies) {
+			out = append(out, f.policies[name])
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"policies": out})
 	case len(seg) == 0 && r.Method == http.MethodPost:
 		var p client.Policy
 		if err := json.NewDecoder(r.Body).Decode(&p); err != nil || p.Name == "" {
@@ -1229,9 +1235,14 @@ func (f *fakeUMS) serveQueryPriority(w http.ResponseWriter, r *http.Request, ent
 			EntityType string            `json:"entity_type"`
 			EntityName string            `json:"entity_name"`
 			Slots      client.QuerySlots `json:"slots"`
-		}{entityType, name, f.qp[key]}
-		if out.Slots == nil {
-			out.Slots = client.QuerySlots{}
+		}{entityType, name, client.QuerySlots{}}
+		// Like user-mgmt-service's GetEntitySlots: every class, an empty map
+		// for a class without rows.
+		for _, class := range []string{client.QueryClassInteractive, client.QueryClassMachine, client.QueryClassScheduled} {
+			out.Slots[class] = map[string]client.QuerySlot{}
+			for stream, slot := range f.qp[key][class] {
+				out.Slots[class][stream] = slot
+			}
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	case http.MethodPut:
@@ -1938,4 +1949,14 @@ func (f *fakeUMS) detachMarker(typ, name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.markers, typ+"/"+name)
+}
+
+// sortedKeys returns a map's keys in order.
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

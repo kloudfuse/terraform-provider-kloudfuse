@@ -146,7 +146,30 @@ func TestUnexpectedChanges(t *testing.T) {
 		change("kloudfuse_folder.e", "kloudfuse_folder", create, nil, map[string]any{"title": "E"}, nil),
 		change("kloudfuse_dashboard.f", "kloudfuse_dashboard", update, map[string]any{"routed": false}, map[string]any{"routed": true}, imp),
 	}}
-	got := unexpectedChanges(plan)
+	// The same note on more than three objects is one entry.
+	rewrites := map[string][]string{}
+	for _, n := range []string{"g1", "g2", "g3", "g4"} {
+		plan.ResourceChanges = append(plan.ResourceChanges, change("kloudfuse_alert."+n, "kloudfuse_alert", update,
+			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, &tfjson.Importing{ID: n}))
+		rewrites[n] = []string{`ruleGroup: want "tf_` + n + `", have "sre"`}
+	}
+	// An alert that differs in more than its rule group is a plan change,
+	// with what differs; one the provider said nothing about is one too.
+	for _, n := range []string{"h", "i"} {
+		plan.ResourceChanges = append(plan.ResourceChanges, change("kloudfuse_alert."+n, "kloudfuse_alert", update,
+			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, &tfjson.Importing{ID: n}))
+	}
+	rewrites["h"] = []string{`ruleGroup: want "tf_h", have "sre"`, `data[0].model.expr: want "a", have "b"`}
+	// A step that changes too is expected, with its own note.
+	plan.ResourceChanges = append(plan.ResourceChanges, change("kloudfuse_alert.j", "kloudfuse_alert", update,
+		map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, &tfjson.Importing{ID: "j"}))
+	rewrites["j"] = []string{`ruleGroup: want "tf_j", have "sre"`, `data[0].model.interval: want "20s", have "15s"`}
+	got := unexpectedChanges(plan, rewrites)
+	for _, p := range got {
+		if p.Object == "kloudfuse_alert.j" && !strings.Contains(p.Detail, "query step also changes") {
+			t.Errorf("j's note doesn't mention the step: %s", p.Detail)
+		}
+	}
 	var summary []string
 	for _, p := range got {
 		kind := map[ProblemKind]string{PlanChange: "change", NeedsAttention: "attention"}[p.Kind]
@@ -158,6 +181,10 @@ func TestUnexpectedChanges(t *testing.T) {
 		"change kloudfuse_folder.e: The plan would create it.",
 		// routed is expected only on contact points.
 		"change kloudfuse_dashboard.f: The plan changes routed.",
+		"attention 4 objects, such as kloudfuse_alert.g1: An alert made in the alert edi",
+		"change kloudfuse_alert.h: The first apply rewrites this ",
+		"change kloudfuse_alert.i: The plan changes in_sync, and ",
+		"attention kloudfuse_alert.j: An alert made in the alert edi",
 	}
 	if !reflect.DeepEqual(summary, want) {
 		t.Errorf("got\n%s\nwant\n%s", strings.Join(summary, "\n"), strings.Join(want, "\n"))
@@ -525,11 +552,18 @@ func TestAttentionNotes(t *testing.T) {
 	for _, p := range got {
 		kinds = append(kinds, map[ProblemKind]string{MustFix: "mustfix", NeedsAttention: "attention"}[p.Kind]+" "+p.Object)
 	}
-	if !reflect.DeepEqual(kinds, []string{"mustfix A", "attention A", "attention B"}) {
+	// Must-fix per object; the type's note once, for both exported objects.
+	if !reflect.DeepEqual(kinds, []string{"mustfix A", "attention all 2"}) {
 		t.Errorf("got %v", kinds)
 	}
 	if !strings.Contains(got[0].Detail, "`hmacConfig.secret`") || !strings.Contains(got[1].Detail, "top-level") {
 		t.Errorf("details: %q / %q", got[0].Detail, got[1].Detail)
+	}
+	// An install-wide resource gets its own note.
+	got = attentionNotes([]Object{{Type: "kloudfuse_query_class_defaults", Name: "class_defaults", Label: "class defaults"}},
+		map[string]bool{"kloudfuse_query_class_defaults.class_defaults": true})
+	if len(got) != 1 || !strings.Contains(got[0].Detail, "exactly one Terraform configuration") {
+		t.Errorf("got %v", got)
 	}
 }
 

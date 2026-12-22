@@ -17,19 +17,34 @@ import (
 )
 
 // reference says that typ's attr holds the value of target's targetAttr, so
-// tidying can write a reference instead of the literal.
+// tidying can write a reference instead of the literal. When whenAttr is set,
+// it applies only to blocks whose whenAttr is whenValue.
 type reference struct {
 	typ, attr          string
 	target, targetAttr string
+	whenAttr, whenVal  string
 }
 
 // references lists the attributes that name another exported object.
 // TestReferencesMatchSchema checks each against the provider's schema.
 var references = []reference{
-	{"kloudfuse_folder", "parent_folder_uid", "kloudfuse_folder", "uid"},
-	{"kloudfuse_dashboard", "folder", "kloudfuse_folder", "uid"},
-	{"kloudfuse_folder_permission", "folder_uid", "kloudfuse_folder", "uid"},
-	{"kloudfuse_contact_point", "mute_timings", "kloudfuse_mute_timing", "name"},
+	{typ: "kloudfuse_folder", attr: "parent_folder_uid", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_dashboard", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_folder_permission", attr: "folder_uid", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_contact_point", attr: "mute_timings", target: "kloudfuse_mute_timing", targetAttr: "name"},
+	{typ: "kloudfuse_alert", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_alert", attr: "contact_points", target: "kloudfuse_contact_point", targetAttr: "name"},
+	{typ: "kloudfuse_team", attr: "members", target: "kloudfuse_user", targetAttr: "email"},
+	{typ: "kloudfuse_team", attr: "policies", target: "kloudfuse_policy", targetAttr: "name"},
+	{typ: "kloudfuse_user", attr: "policies", target: "kloudfuse_policy", targetAttr: "name"},
+	{typ: "kloudfuse_service_account", attr: "policies", target: "kloudfuse_policy", targetAttr: "name"},
+	{typ: "kloudfuse_service_account_token", attr: "service_account", target: "kloudfuse_service_account", targetAttr: "name"},
+	{typ: "kloudfuse_query_priority", attr: "entity_name", target: "kloudfuse_team", targetAttr: "name",
+		whenAttr: "entity_type", whenVal: "team"},
+	{typ: "kloudfuse_query_priority", attr: "entity_name", target: "kloudfuse_user", targetAttr: "email",
+		whenAttr: "entity_type", whenVal: "user"},
+	{typ: "kloudfuse_query_priority", attr: "entity_name", target: "kloudfuse_service_account", targetAttr: "name",
+		whenAttr: "entity_type", whenVal: "service_account"},
 }
 
 // jsonFiles lists the attributes whose JSON moves into a file of its own,
@@ -276,6 +291,15 @@ func writeReferences(body *hclwrite.Body, typ string, index map[string]map[strin
 	for _, ref := range references {
 		if ref.typ != typ {
 			continue
+		}
+		if ref.whenAttr != "" {
+			w := body.GetAttribute(ref.whenAttr)
+			if w == nil {
+				continue
+			}
+			if v, ok := literalValue(w); !ok || v.Type() != cty.String || v.AsString() != ref.whenVal {
+				continue
+			}
 		}
 		a := body.GetAttribute(ref.attr)
 		if a == nil {

@@ -794,6 +794,15 @@ type MuteTiming struct {
 	Provenance string `json:"provenance,omitempty"`
 }
 
+// ListMuteTimings returns every mute timing (a suppress schedule in the UI).
+func (c *Client) ListMuteTimings(ctx context.Context) ([]MuteTiming, error) {
+	var out []MuteTiming
+	if err := c.Get(ctx, provisioningBase+"/mute-timings", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func muteTimingPath(name string) string {
 	return provisioningBase + "/mute-timings/" + url.PathEscape(name)
 }

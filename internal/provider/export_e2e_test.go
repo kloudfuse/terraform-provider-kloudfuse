@@ -280,7 +280,7 @@ func TestExport_EndToEnd(t *testing.T) {
 		"| `kloudfuse_dashboard` | 3 |",
 		"| `kloudfuse_folder` | 2 |",
 		"## Needs attention before applying",
-		"| `kloudfuse_contact_point` | Pager duty | Secrets can't be read back",
+		"| `kloudfuse_contact_point` | all 2 | Secrets can't be read back",
 		// The fake's contact points have no routes, so applying adds them.
 		"| `kloudfuse_contact_point` | kloudfuse_contact_point.pager_duty | Its route in the notification policy tree is missing",
 		"## Must fix before applying",
@@ -338,8 +338,9 @@ func TestExport_Filters(t *testing.T) {
 			t.Fatalf("exit %d\n%s", run.code, run.stderr)
 		}
 		imports := run.file(t, "imports.tf")
-		if strings.Count(imports, "import {") != 2 || !strings.Contains(imports, `id = "sre"`) || !strings.Contains(imports, `id = "sre-errors"`) {
-			t.Errorf("want the SRE folder and its dashboard only:\n%s", imports)
+		if strings.Count(imports, "import {") != 3 || !strings.Contains(imports, "to = kloudfuse_folder.sre") ||
+			!strings.Contains(imports, "to = kloudfuse_folder_permission.sre") || !strings.Contains(imports, `id = "sre-errors"`) {
+			t.Errorf("want the SRE folder, its permissions and its dashboard only:\n%s", imports)
 		}
 		// Only folders were requested, so the dashboard references its folder.
 		if d := run.file(t, "dashboards.tf"); !strings.Contains(d, "kloudfuse_folder.sre.uid") {
@@ -489,6 +490,206 @@ func TestExport_ImportFailure(t *testing.T) {
 	}
 	report := run.file(t, "REPORT.md")
 	for _, want := range []string{"| `kloudfuse_dashboard` | 3 |", "## Not exported", "| `kloudfuse_dashboard` | Vanished |"} {
+		if !strings.Contains(report, want) {
+			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
+		}
+	}
+}
+
+// seedAccessAndAlertingFixtures gives the fake one of each access and
+// alerting object: a policy mapped to a team and a user, the team with that
+// user as a member, a service account with a token, query priority rows on
+// the team, a mute timing, a message template, and an alert written by the
+// alert editor (firebird's threshold_basic fixture) in the SRE folder,
+// notifying an "oncall" contact point.
+func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
+	t.Helper()
+	f.setPolicy(client.Policy{Name: "readers", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs"}}}})
+	// Saved elsewhere with a stream named twice: it exports, once.
+	f.setPolicy(client.Policy{Name: "repeats", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs|metrics|logs"}}}})
+	f.createTeam("payments", "payments@example.com")
+	f.addUser("Ana@example.com")
+	f.addTeamMember("payments", "ana@example.com", "Member")
+	f.addMapping("readers", "payments")
+	f.addUserMapping("readers", "ana@example.com")
+	f.mu.Lock()
+	f.qp[client.EntityTypeTeam+"|payments"] = client.QuerySlots{
+		client.QueryClassInteractive: {"*": qslot("high", 60000)},
+	}
+	f.mu.Unlock()
+
+	// "aci" is listed before "ci", so UMS's by-name substring search
+	// resolves "ci" to it (kloudfuse/bugzilla#1831): ci's tokens can't be
+	// listed safely, while aci's can.
+	f.mu.Lock()
+	f.sas = nil
+	f.mu.Unlock()
+	f.addSA("aci")
+	f.addSA("ci")
+	f.addToken("aci", "build", 0)
+
+	alert := func(fixture, uid string) []client.AlertRule {
+		b, err := os.ReadFile(filepath.Join("..", "alerts", "testdata", "firebird", fixture))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fx struct {
+			Expected struct {
+				Main    client.AlertRule `json:"main"`
+				Warning client.AlertRule `json:"warning"`
+			} `json:"expected"`
+		}
+		if err := json.Unmarshal(b, &fx); err != nil {
+			t.Fatal(err)
+		}
+		rules := []client.AlertRule{fx.Expected.Main}
+		if fx.Expected.Warning != nil {
+			rules = append(rules, fx.Expected.Warning)
+		}
+		mainUID, _ := fx.Expected.Main["uid"].(string)
+		for _, r := range rules {
+			ruleUID, _ := r["uid"].(string)
+			r["uid"] = strings.Replace(ruleUID, mainUID, uid, 1)
+			r["folderUID"], r["ruleGroup"] = "sre", "tf_"+uid
+			if a := r.Annotations(); a != nil && a["parentRuleUid"] != nil {
+				a["parentRuleUid"] = uid
+			}
+		}
+		return rules
+	}
+	rules := append(alert("threshold_basic.json", "cpu-alert"), alert("apm_warning.json", "apm-alert")...)
+	// The alert editor puts an alert in a rule group shared with others, not
+	// the provider's tf_<uid>, so it imports with in_sync false.
+	rules[0]["ruleGroup"] = "sre-alerts"
+	// One the alert editor didn't write (no kfuseAlertVersion), which the
+	// provider refuses to import, and one provisioned from a file.
+	legacy := alert("threshold_basic.json", "legacy-alert")[0]
+	delete(legacy.Annotations(), "kfuseAlertVersion")
+	legacy["title"] = "Legacy CPU"
+	provisioned := alert("threshold_basic.json", "file-alert")[0]
+	provisioned["title"], provisioned["provenance"] = "From a file", "file"
+	rules = append(rules, legacy, provisioned)
+
+	// Query priority rows on a user and a service account too; the other
+	// entities have none (user-mgmt-service answers every class, empty).
+	f.addUser("admin@example.com")
+	f.mu.Lock()
+	f.qp[client.EntityTypeUser+"|ana@example.com"] = client.QuerySlots{client.QueryClassInteractive: {"*": qslot("low", 30000)}}
+	f.qp[client.EntityTypeServiceAccount+"|aci"] = client.QuerySlots{client.QueryClassMachine: {"*": qslot("medium", 30000)}}
+	f.mu.Unlock()
+	f.withNotif(func(n *fakeNotifications) {
+		n.integrations = append(n.integrations, &client.ContactPointIntegration{
+			UID: "oncall-1", Name: "oncall", Type: "email", Settings: map[string]any{"addresses": "oncall@example.com"},
+		})
+		n.muteTimings["Nights"] = client.MuteTiming{Name: "Nights", TimeIntervals: []client.TimeInterval{{
+			Times: []client.TimeRange{{StartTime: "22:00", EndTime: "23:59"}},
+		}}}
+		n.templates["tmpl-footer"] = &client.TemplateGroup{
+			Metadata: client.TemplateMetadata{Name: "tmpl-footer", ResourceVersion: "1"},
+			Spec:     client.TemplateSpec{Title: "footer", Content: `{{ define "footer" }}Kloudfuse{{ end }}`},
+		}
+		n.templates["tmpl-file"] = &client.TemplateGroup{
+			Metadata: client.TemplateMetadata{Name: "tmpl-file", ResourceVersion: "1",
+				Annotations: map[string]string{"grafana.com/provenance": "file"}},
+			Spec: client.TemplateSpec{Title: "from_file", Content: `{{ define "from_file" }}x{{ end }}`},
+		}
+		n.muteTimings["Provisioned"] = client.MuteTiming{Name: "Provisioned", Provenance: "file", TimeIntervals: []client.TimeInterval{{
+			Weekdays: []string{"saturday"},
+		}}}
+		n.rules = append(n.rules, rules...)
+		n.alerts().intervals[alertGroupKey{"sre", "sre-alerts"}] = 60
+		n.alerts().intervals[alertGroupKey{"sre", "tf_apm-alert"}] = 60
+		n.alerts().intervals[alertGroupKey{"sre", "tf_legacy-alert"}] = 60
+		n.alerts().intervals[alertGroupKey{"sre", "tf_file-alert"}] = 60
+	})
+}
+
+func TestExport_AccessAndAlerting(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	seedAccessAndAlertingFixtures(t, f)
+
+	run := runExport(t, f)
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s\nREPORT.md:\n%s", run.code, run.stderr, run.file(t, "REPORT.md"))
+	}
+	imports := run.file(t, "imports.tf")
+	for _, want := range []string{
+		`id = "readers"`,
+		`id = "payments"`,
+		`id = "ana@example.com"`,
+		`id = "ci"`,
+		`id = "aci/build"`,
+		`id = "apm-alert"`,
+		`id = "team/payments"`,
+		`id = "user/ana@example.com"`,
+		`id = "service_account/aci"`,
+		`id = "class-defaults"`,
+		"to = kloudfuse_folder_permission.sre",
+		`id = "cpu-alert"`,
+		`id = "Nights"`,
+		`id = "footer"`,
+	} {
+		if !strings.Contains(imports, want) {
+			t.Errorf("imports.tf lacks %q:\n%s", want, imports)
+		}
+	}
+	access := run.file(t, "access.tf")
+	alerting := run.file(t, "alerting.tf")
+	for file, wants := range map[string][]string{
+		access: {
+			"members = [kloudfuse_user.ana_example_com.email]",
+			"policies = [kloudfuse_policy.readers.name]",
+			`streams = ["logs", "metrics"]`,
+			"service_account = kloudfuse_service_account.aci.name",
+			"entity_name = kloudfuse_team.payments.name",
+			"entity_name = kloudfuse_user.ana_example_com.email",
+			"entity_name = kloudfuse_service_account.aci.name",
+		},
+		alerting: {
+			"folder = kloudfuse_folder.sre.uid",
+			"contact_points = [kloudfuse_contact_point.oncall.name]",
+			`resource "kloudfuse_mute_timing" "nights"`,
+			`resource "kloudfuse_message_template" "footer"`,
+		},
+		run.file(t, "install.tf"): {`resource "kloudfuse_query_class_defaults" "class_defaults"`},
+		run.file(t, "folders.tf"): {"folder_uid = kloudfuse_folder.sre.uid"},
+	} {
+		for _, want := range wants {
+			if !strings.Contains(file, want) {
+				t.Errorf("lacks %q:\n%s", want, file)
+			}
+		}
+	}
+	// A warning rule goes with its main alert, not as an alert of its own.
+	if strings.Contains(imports, `id = "apm-alert-w"`) {
+		t.Errorf("the warning rule was exported as an alert:\n%s", imports)
+	}
+	if !strings.Contains(alerting, "warning {") {
+		t.Errorf("the APM alert should carry its warning block:\n%s", alerting)
+	}
+	report := run.file(t, "REPORT.md")
+	// The editor-grouped alert plans in_sync, which is explained, not a
+	// failure; the one already in tf_<uid> doesn't.
+	if n := strings.Count(report, "| An alert made in the alert editor is in a rule group it shares with others"); n != 1 {
+		t.Errorf("want one in_sync note, got %d:\n%s", n, report)
+	}
+	for _, want := range []string{
+		"| `kloudfuse_alert` | 2 |",
+		"| `kloudfuse_service_account_token` | ci (tokens) | Its tokens can't be listed safely",
+		"| `kloudfuse_query_class_defaults` | class defaults | Install-wide",
+		"| `kloudfuse_team` | all 1 | Applying makes Terraform own each team's `members`",
+		"| `kloudfuse_service_account_token` | all 1 | A token's key can't be read back",
+		// The provider refuses the legacy alert, quoting its uid: reported,
+		// and the rest still export.
+		"| `kloudfuse_alert` | Legacy CPU | Unsupported alert rule",
+		"| `kloudfuse_alert` | From a file | It's provisioned from a file",
+		"| `kloudfuse_mute_timing` | Provisioned | It's provisioned from a file",
+		"| `kloudfuse_message_template` | from_file | It's provisioned from a file",
+		"| `kloudfuse_user` | admin@example.com | It's the built-in admin user",
+	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
 		}

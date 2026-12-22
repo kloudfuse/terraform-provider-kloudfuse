@@ -30,6 +30,9 @@ type Object struct {
 	// MustFix lists what has to be done before applying the generated
 	// configuration, or applying changes the object.
 	MustFix []string
+	// Notes are said about this object in the report, under "Needs
+	// attention".
+	Notes []string
 }
 
 func (o Object) address() string { return o.Type + "." + o.Name }
@@ -46,9 +49,20 @@ type lister struct {
 // listers covers the resource types the exporter supports, in the order
 // their objects depend on each other.
 var listers = []lister{
+	{typ: "kloudfuse_policy", file: "access.tf", list: listPolicies},
+	{typ: "kloudfuse_team", file: "access.tf", list: listTeams},
+	{typ: "kloudfuse_user", file: "access.tf", list: listUsers},
+	{typ: "kloudfuse_service_account", file: "access.tf", list: listServiceAccounts},
+	{typ: "kloudfuse_service_account_token", file: "access.tf", list: listServiceAccountTokens},
+	{typ: "kloudfuse_query_priority", file: "access.tf", list: listQueryPriorities},
+	{typ: "kloudfuse_query_class_defaults", file: installFile, list: listQueryClassDefaults},
 	{typ: "kloudfuse_folder", file: "folders.tf", list: listFolders},
+	{typ: "kloudfuse_folder_permission", file: "folders.tf", list: listFolderPermissions},
 	{typ: "kloudfuse_dashboard", file: "dashboards.tf", list: listDashboards},
+	{typ: "kloudfuse_mute_timing", file: "alerting.tf", list: listMuteTimings},
+	{typ: "kloudfuse_message_template", file: "alerting.tf", list: listMessageTemplates},
 	{typ: "kloudfuse_contact_point", file: "alerting.tf", list: listContactPoints},
+	{typ: "kloudfuse_alert", file: "alerting.tf", list: listAlerts},
 }
 
 // SupportedTypes returns the resource types the exporter can list.
@@ -136,6 +150,7 @@ func nestedSecrets(settings map[string]any, prefix string) []string {
 // exported, and a lister's error, are reported; the other types still
 // export. A --folder that can't be resolved is an error.
 func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool, error) {
+	ctx = withListCache(ctx)
 	var all []Object
 	listed := map[string]bool{}
 	failed := false
@@ -265,24 +280,55 @@ func typeOrder(typ string) int {
 	return len(listers)
 }
 
+// installFile holds the install-wide resources: one object per install,
+// which belongs in exactly one Terraform configuration.
+const installFile = "install.tf"
+
+// typeNotes are the report's notes on every exported object of a type, said
+// once per type.
+var typeNotes = map[string]string{
+	"kloudfuse_contact_point": "Secrets can't be read back, so `secure_settings` is empty. Applying keeps the top-level " +
+		"secrets they have, such as a webhook URL or a token; add `secure_settings` to manage them with Terraform.",
+	"kloudfuse_team": "Applying makes Terraform own each team's `members` and `policies`. If your identity provider " +
+		"manages team membership, delete `members`.",
+	"kloudfuse_user": "Applying makes Terraform own each user's `role` and `policies`. If your identity provider assigns " +
+		"roles, delete `role`. Destroying one (or removing its block) unassigns its policies; the user stays.",
+	"kloudfuse_service_account_token": "A token's key can't be read back, so `key` stays empty: keep the key you " +
+		"already have. A changed token configuration replaces the token, with a new key.",
+	"kloudfuse_folder_permission": "Applying makes Terraform own each folder's whole permission list, so grants " +
+		"added in the UI afterwards are removed on the next apply. Destroying one (or removing its block) resets the " +
+		"folder to the default permissions.",
+}
+
 // attentionNotes are the report's notes on exported objects that need a
-// human before applying.
+// human before applying: what must be fixed, per object; the type's note,
+// once per type; and a note per install-wide resource.
 func attentionNotes(objs []Object, kept map[string]bool) []Problem {
 	var out []Problem
+	counts := map[string]int{}
 	for _, o := range objs {
 		if !kept[o.address()] {
 			continue
 		}
+		counts[o.Type]++
 		if len(o.MustFix) > 0 {
 			out = append(out, Problem{Kind: MustFix, Type: o.Type, Object: o.Label,
 				Detail: "Add these secrets to the integration's `secure_settings` before applying: " +
 					strings.Join(o.MustFix, "; ") + ". Grafana clears a secret inside an object when the contact " +
 					"point is updated, and applying updates it, so without them the secret is lost."})
 		}
-		if o.Type == "kloudfuse_contact_point" {
+		for _, n := range o.Notes {
+			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label, Detail: n})
+		}
+		if areaFile(o.Type) == installFile {
 			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label,
-				Detail: "Secrets can't be read back, so `secure_settings` is empty. Applying keeps the top-level " +
-					"secrets it has, such as a webhook URL or a token; add `secure_settings` to manage them with Terraform."})
+				Detail: "Install-wide: keep it in exactly one Terraform configuration. It's in " + installFile +
+					", so leaving it out of this one means deleting that file's block and its import."})
+		}
+	}
+	for _, typ := range sortedTypes(counts) {
+		if note, ok := typeNotes[typ]; ok {
+			out = append(out, Problem{Kind: NeedsAttention, Type: typ, Object: fmt.Sprintf("all %d", counts[typ]), Detail: note})
 		}
 	}
 	return out
