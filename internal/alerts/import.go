@@ -142,6 +142,14 @@ func FromRules(main Rule, warning *Rule, o ReadOptions) (Spec, error) {
 	if warning != nil {
 		s.WarningUID = warning.UID
 	}
+	for k, v := range ann {
+		if !ReservedAnnotations[k] {
+			if s.Annotations == nil {
+				s.Annotations = map[string]string{}
+			}
+			s.Annotations[k] = v
+		}
+	}
 	if ns := main.NotificationSettings; ns != nil && ns.Receiver != "" {
 		s.NotificationSettings = ns.clone()
 	}
