@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -42,7 +43,13 @@ plan)
 esac
 exit 0
 `, counter, match, msg)
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+	// The tests run in parallel: while the script is open for writing, a
+	// process another test starts can inherit it, and running it then fails
+	// with "text file busy". Holding ForkLock keeps processes from starting.
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(bin, []byte(script), 0o755)
+	syscall.ForkLock.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	return bin, counter
