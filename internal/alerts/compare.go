@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -354,9 +353,20 @@ func equivalentModels(expected, actual map[string]any) (map[string]any, map[stri
 	if e["type"] == "math" {
 		es, _ := e["expression"].(string)
 		as, _ := a["expression"].(string)
-		if strings.Join(strings.Fields(es), "") == strings.Join(strings.Fields(as), "") {
+		if et, at := mathTokens(es), mathTokens(as); et != nil && reflect.DeepEqual(et, at) {
 			a["expression"] = es
 		}
 	}
 	return e, a
+}
+
+// mathTokenRE splits a math expression into its tokens: a $ref, a number,
+// a name, a two-character operator, or any other single character.
+var mathTokenRE = regexp.MustCompile(`\$\w+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[A-Za-z_]\w*|>=|<=|==|!=|&&|\|\||\S`)
+
+// mathTokens returns a math expression's tokens, so two that differ only in
+// the spaces between tokens compare equal, while a space inside one (a
+// number written "1 00") still counts. It returns nil for "".
+func mathTokens(expr string) []string {
+	return mathTokenRE.FindAllString(expr, -1)
 }
