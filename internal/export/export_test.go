@@ -144,6 +144,11 @@ func TestUnexpectedChanges(t *testing.T) {
 		change("kloudfuse_folder.e", "kloudfuse_folder", create, nil, map[string]any{"title": "E"}, nil),
 		change("kloudfuse_dashboard.f", "kloudfuse_dashboard", update, map[string]any{"routed": false}, map[string]any{"routed": true}, imp),
 	}}
+	// The same note on more than three objects is one entry.
+	for _, n := range []string{"g1", "g2", "g3", "g4"} {
+		plan.ResourceChanges = append(plan.ResourceChanges, change("kloudfuse_alert."+n, "kloudfuse_alert", update,
+			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, imp))
+	}
 	got := unexpectedChanges(plan)
 	var summary []string
 	for _, p := range got {
@@ -156,6 +161,7 @@ func TestUnexpectedChanges(t *testing.T) {
 		"change kloudfuse_folder.e: The plan would create it.",
 		// routed is expected only on contact points.
 		"change kloudfuse_dashboard.f: The plan changes routed.",
+		"attention 4 objects, such as kloudfuse_alert.g1: It isn't stored exactly as the",
 	}
 	if !reflect.DeepEqual(summary, want) {
 		t.Errorf("got\n%s\nwant\n%s", strings.Join(summary, "\n"), strings.Join(want, "\n"))

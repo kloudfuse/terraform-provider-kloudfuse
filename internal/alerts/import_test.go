@@ -140,6 +140,19 @@ func TestImport_Refusals(t *testing.T) {
 	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "newer Kloudfuse release") {
 		t.Errorf("unknown version: %v", err)
 	}
+	// An older version isn't blamed on a newer release.
+	for _, v := range []string{"1.0.0", "2.0.0", "2"} {
+		r = base()
+		r.Annotations["kfuseAlertVersion"] = v
+		if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "older than any this provider reads") {
+			t.Errorf("%s: %v", v, err)
+		}
+	}
+	r = base()
+	r.Annotations["kfuseAlertVersion"] = "next"
+	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "newer Kloudfuse release") {
+		t.Errorf("unparsable version: %v", err)
+	}
 	r = base()
 	delete(r.Annotations, "kfuseAlertVersion")
 	if _, err := FromRules(r, nil, ReadOptions{IntervalSecs: 60, MinStepSecs: 15}); err == nil || !strings.Contains(err.Error(), "wasn't written by the Kloudfuse alert editor") {
