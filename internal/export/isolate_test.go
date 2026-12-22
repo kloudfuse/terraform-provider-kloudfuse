@@ -50,7 +50,9 @@ func plans(t *testing.T, counter string) int {
 	return strings.Count(string(b), "x")
 }
 
-func stubObjects(n int) []Object {
+// stubObjects returns 64 folders, f00 to f63.
+func stubObjects() []Object {
+	const n = 64
 	var objs []Object
 	for i := 0; i < n; i++ {
 		objs = append(objs, Object{Type: "kloudfuse_folder", ID: fmt.Sprintf("f%02d", i), Name: fmt.Sprintf("f%02d", i)})
@@ -67,7 +69,7 @@ func TestIsolateFailuresSharedError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found, err := isolateFailures(context.Background(), tf, stubObjects(64),
+	found, err := isolateFailures(context.Background(), tf, stubObjects(),
 		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
 	if err == nil || !strings.Contains(err.Error(), "fails the same way for every part") {
 		t.Fatalf("found %v, err %v", found, err)
@@ -88,7 +90,7 @@ func TestIsolateFailuresSameMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found, err := isolateFailures(context.Background(), tf, stubObjects(64),
+	found, err := isolateFailures(context.Background(), tf, stubObjects(),
 		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +113,7 @@ func TestIsolateFailuresOnePerQuarter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found, err := isolateFailures(context.Background(), tf, stubObjects(64),
+	found, err := isolateFailures(context.Background(), tf, stubObjects(),
 		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +138,7 @@ func TestIsolateFailuresBadQuarter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found, err := isolateFailures(context.Background(), tf, stubObjects(64),
+	found, err := isolateFailures(context.Background(), tf, stubObjects(),
 		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
 	if err != nil {
 		t.Fatal(err)
