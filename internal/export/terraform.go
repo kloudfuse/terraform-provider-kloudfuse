@@ -169,6 +169,12 @@ var expectedChanges = map[string]map[string]string{
 		"routed": "Its route in the notification policy tree is missing or differs from the one the Kloudfuse UI " +
 			"writes. Applying writes that route, so alerts that name this contact point reach it.",
 	},
+	"kloudfuse_alert": {
+		"in_sync": "It isn't stored exactly as the provider writes it; an alert made in the alert editor always " +
+			"differs at least in its rule group. Applying rewrites its rules from this configuration and moves " +
+			"it, with its warning rule, into its own rule group `tf_<uid>`. The plan lists only `in_sync`, so " +
+			"`terraform plan` shows the provider's warning with what differs.",
+	},
 }
 
 // unexpectedChanges sorts the planned changes: each change that isn't an
@@ -209,6 +215,36 @@ func unexpectedChanges(plan *tfjson.Plan) []Problem {
 			out = append(out, Problem{Kind: PlanChange, Type: typ, Object: rc.Address,
 				Detail: fmt.Sprintf("The plan would %s it.", actionWords(rc.Change.Actions))})
 		}
+	}
+	return collapseNotes(out)
+}
+
+// collapseNotes turns the same explanation on many objects of a type into
+// one entry, as an install's alerts all plan in_sync: a row per object says
+// nothing more, and the plan lists them.
+func collapseNotes(ps []Problem) []Problem {
+	const most = 3
+	type key struct{ typ, detail string }
+	count := map[key]int{}
+	for _, p := range ps {
+		if p.Kind == NeedsAttention {
+			count[key{p.Type, p.Detail}]++
+		}
+	}
+	var out []Problem
+	done := map[key]bool{}
+	for _, p := range ps {
+		k := key{p.Type, p.Detail}
+		if p.Kind != NeedsAttention || count[k] <= most {
+			out = append(out, p)
+			continue
+		}
+		if done[k] {
+			continue
+		}
+		done[k] = true
+		p.Object = fmt.Sprintf("%d objects, such as %s", count[k], p.Object)
+		out = append(out, p)
 	}
 	return out
 }
