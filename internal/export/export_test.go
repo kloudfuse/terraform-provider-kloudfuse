@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	tfjson "github.com/hashicorp/terraform-json"
 )
@@ -391,6 +392,10 @@ func TestSummarize(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("got %q, want it to contain %q", got, want)
 		}
+	}
+	// Cut by character, not byte.
+	if got := summarize([]string{strings.Repeat("é", 300)}); !utf8.ValidString(got) || !strings.Contains(got, strings.Repeat("é", 200)+"…") {
+		t.Errorf("got %q", got)
 	}
 	if got := summarize([]string{"one"}); got != "1 error doesn't name an object: one" {
 		t.Errorf("got %q", got)

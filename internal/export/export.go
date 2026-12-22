@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -527,8 +528,8 @@ func summarize(msgs []string) string {
 		if i == show {
 			break
 		}
-		if m = strings.Join(strings.Fields(m), " "); len(m) > width {
-			m = m[:width] + "…"
+		if m = strings.Join(strings.Fields(m), " "); utf8.RuneCountInString(m) > width {
+			m = string([]rune(m)[:width]) + "…"
 		}
 		parts = append(parts, m)
 	}
