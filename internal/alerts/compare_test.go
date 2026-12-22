@@ -69,7 +69,35 @@ func TestDiff_EquivalentStorage(t *testing.T) {
 			}
 			c["refId"], c["type"], c["expression"] = "C", "math", "$B>90"
 		}},
+		"the retired policy group annotation": {change: func(r *Rule) {
+			r.Annotations["kfuse_policy_group_id"] = "kfp_561e2b347d08aa64"
+		}},
+		"no warning contact points, as []": {change: func(r *Rule) { r.Annotations[annotationWarnContact] = "[]" }},
+		"a recovery threshold with no number": {change: func(r *Rule) {
+			conds, ok := node(r, "C")["conditions"].([]any)
+			if !ok || len(conds) != 1 {
+				t.Fatal("query C has no condition")
+			}
+			cond, ok := conds[0].(map[string]any)
+			if !ok {
+				t.Fatal("query C's condition isn't an object")
+			}
+			cond["unloadEvaluator"] = map[string]any{"params": []any{nil}, "type": "gt"}
+		}},
 		// Still drift:
+		"a recovery threshold": {change: func(r *Rule) {
+			conds, ok := node(r, "C")["conditions"].([]any)
+			if !ok || len(conds) != 1 {
+				t.Fatal("query C has no condition")
+			}
+			cond, ok := conds[0].(map[string]any)
+			if !ok {
+				t.Fatal("query C's condition isn't an object")
+			}
+			cond["unloadEvaluator"] = map[string]any{"params": []any{80.0}, "type": "lt"}
+		}, drift: "data[2].model.conditions"},
+		"a custom annotation":    {change: func(r *Rule) { r.Annotations["impact"] = "checkout" }, drift: "annotations"},
+		"warning contact points": {change: func(r *Rule) { r.Annotations[annotationWarnContact] = `["oncall"]` }, drift: "annotations"},
 		"a different math condition": {change: func(r *Rule) {
 			c := node(r, "C")
 			c["type"], c["expression"] = "math", "$B > 80"
@@ -115,5 +143,27 @@ func TestDiff_MathExpressionTokens(t *testing.T) {
 		if got := len(Diff(want, rule(expr))) > 0; got != drift {
 			t.Errorf("%q: drift %v, want %v", expr, got, drift)
 		}
+	}
+}
+
+// An older editor left the warning's contact points on the warning rule
+// too; the editor keeps them on the main rule only, so on the warning rule
+// they aren't drift.
+func TestDiff_WarningContactsOnTheWarningRule(t *testing.T) {
+	threshold, warn := 90.0, 80.0
+	_, w, err := BuildRules(Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Metrics{Query: "up"},
+		Condition: Condition{Operator: OpGT, Threshold: &threshold},
+		Warning:   &Warning{Threshold: warn, ContactPoints: []string{"oncall"}}},
+		Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w == nil {
+		t.Fatal("no warning rule")
+	}
+	actual := cloneRule(t, *w)
+	actual.Annotations[annotationWarnContact] = `["oncall"]`
+	if d := Diff(*w, actual); len(d) > 0 {
+		t.Errorf("drift: %v", d)
 	}
 }
