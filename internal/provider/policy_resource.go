@@ -385,7 +385,10 @@ func (m *PolicyResourceModel) fromAPI(p *client.Policy) diag.Diagnostics {
 	}
 	m.Type = types.StringValue(typ)
 
+	// A policy saved elsewhere can name a stream twice, in one kf_stream
+	// value or in two kf_stream filters; a set holds it once.
 	var streams []attr.Value
+	seenStream := map[string]bool{}
 	var data []attr.Value
 	for _, f := range apiFilters {
 		if f.Key == client.PolicyStreamKey {
@@ -395,7 +398,8 @@ func (m *PolicyResourceModel) fromAPI(p *client.Policy) diag.Diagnostics {
 						"and will write it back with =~ on the next apply.", p.Name, f.Op, f.Value))
 			}
 			for _, s := range strings.Split(f.Value, "|") {
-				if s != "" {
+				if s != "" && !seenStream[s] {
+					seenStream[s] = true
 					streams = append(streams, types.StringValue(s))
 				}
 			}

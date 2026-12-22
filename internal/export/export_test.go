@@ -324,6 +324,19 @@ func TestTransientErrorByAddress(t *testing.T) {
 	}
 }
 
+func TestSummarize(t *testing.T) {
+	msgs := []string{"Duplicate Set Element:\n  logs", strings.Repeat("x", 300), "three", "four", "five"}
+	got := summarize(msgs)
+	for _, want := range []string{"5 errors don't name an object: Duplicate Set Element: logs; ", strings.Repeat("x", 200) + "…; three; and 2 more"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("got %q, want it to contain %q", got, want)
+		}
+	}
+	if got := summarize([]string{"one"}); got != "1 error doesn't name an object: one" {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestUnmatchedPatternsAndCase(t *testing.T) {
 	objs := []Object{{Type: "kloudfuse_dashboard", Name: "sre_errors", ID: "Sre-Errors"}}
 	f := Filter{Include: []string{"kloudfuse_dashboard.SRE*", "kloudfuse_folder.nope*"}}
