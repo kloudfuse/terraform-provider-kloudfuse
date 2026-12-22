@@ -673,7 +673,7 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 	report := run.file(t, "REPORT.md")
 	// The editor-grouped alert plans in_sync, which is explained, not a
 	// failure; the one already in tf_<uid> doesn't.
-	if n := strings.Count(report, "| It isn't stored exactly as the provider writes it"); n != 1 {
+	if n := strings.Count(report, "| An alert made in the alert editor is in a rule group it shares with others"); n != 1 {
 		t.Errorf("want one in_sync note, got %d:\n%s", n, report)
 	}
 	for _, want := range []string{

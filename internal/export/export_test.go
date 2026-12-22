@@ -147,11 +147,20 @@ func TestUnexpectedChanges(t *testing.T) {
 		change("kloudfuse_dashboard.f", "kloudfuse_dashboard", update, map[string]any{"routed": false}, map[string]any{"routed": true}, imp),
 	}}
 	// The same note on more than three objects is one entry.
+	rewrites := map[string][]string{}
 	for _, n := range []string{"g1", "g2", "g3", "g4"} {
 		plan.ResourceChanges = append(plan.ResourceChanges, change("kloudfuse_alert."+n, "kloudfuse_alert", update,
-			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, imp))
+			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, &tfjson.Importing{ID: n}))
+		rewrites[n] = []string{`ruleGroup: want "tf_` + n + `", have "sre"`}
 	}
-	got := unexpectedChanges(plan)
+	// An alert that differs in more than its rule group is a plan change,
+	// with what differs; one the provider said nothing about is one too.
+	for _, n := range []string{"h", "i"} {
+		plan.ResourceChanges = append(plan.ResourceChanges, change("kloudfuse_alert."+n, "kloudfuse_alert", update,
+			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, &tfjson.Importing{ID: n}))
+	}
+	rewrites["h"] = []string{`ruleGroup: want "tf_h", have "sre"`, `data[0].model.expr: want "a", have "b"`}
+	got := unexpectedChanges(plan, rewrites)
 	var summary []string
 	for _, p := range got {
 		kind := map[ProblemKind]string{PlanChange: "change", NeedsAttention: "attention"}[p.Kind]
@@ -163,7 +172,9 @@ func TestUnexpectedChanges(t *testing.T) {
 		"change kloudfuse_folder.e: The plan would create it.",
 		// routed is expected only on contact points.
 		"change kloudfuse_dashboard.f: The plan changes routed.",
-		"attention 4 objects, such as kloudfuse_alert.g1: It isn't stored exactly as the",
+		"attention 4 objects, such as kloudfuse_alert.g1: An alert made in the alert edi",
+		"change kloudfuse_alert.h: The first apply rewrites this ",
+		"change kloudfuse_alert.i: The plan changes in_sync, and ",
 	}
 	if !reflect.DeepEqual(summary, want) {
 		t.Errorf("got\n%s\nwant\n%s", strings.Join(summary, "\n"), strings.Join(want, "\n"))
