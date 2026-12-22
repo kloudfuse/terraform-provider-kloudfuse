@@ -96,3 +96,24 @@ func TestDiff_EquivalentStorage(t *testing.T) {
 		})
 	}
 }
+
+// A math expression compares by its tokens: spaces between them don't
+// matter, a space inside one does.
+func TestDiff_MathExpressionTokens(t *testing.T) {
+	rule := func(expr string) Rule {
+		return Rule{UID: "u", Data: []Query{{RefID: "D", Model: map[string]any{"type": "math", "expression": expr}}}}
+	}
+	want := rule("$B / $C * 100 > 43")
+	for expr, drift := range map[string]bool{
+		"$B/$C * 100 > 43":    false,
+		"$B / $C*100>43":      false,
+		"$B / $C * 1 00 > 43": true,
+		"$B / $C * 100 > 4 3": true,
+		"$B / $C * 100 >= 43": true,
+		"$B / $C * 100 > 44":  true,
+	} {
+		if got := len(Diff(want, rule(expr))) > 0; got != drift {
+			t.Errorf("%q: drift %v, want %v", expr, got, drift)
+		}
+	}
+}
