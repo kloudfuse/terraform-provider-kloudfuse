@@ -479,6 +479,7 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		byAddr  map[string]string
 		general []string
 		failed  bool
+		err     error // terraform's own error, for a failure with no diagnostics
 	}
 	gen := func(set []Object) (result, error) {
 		if err := writeImportsFile(importsPath, set); err != nil {
@@ -491,7 +492,7 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		if msg := transientError(byAddr, general); msg != "" {
 			return result{}, fmt.Errorf("terraform plan -generate-config-out failed on what looks like the install, not one object: %s", msg)
 		}
-		return result{byAddr: byAddr, general: general, failed: true}, nil
+		return result{byAddr: byAddr, general: general, failed: true, err: err}, nil
 	}
 
 	// An error that a plan with no imports at all also fails with is the
@@ -502,8 +503,13 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		return nil, err
 	}
 	if empty.failed {
+		msgs := append(empty.general, mapValues(empty.byAddr)...)
+		if len(msgs) == 0 {
+			// No diagnostics: terraform itself didn't run as it should.
+			return nil, fmt.Errorf("terraform plan -generate-config-out with no imports failed: %w", empty.err)
+		}
 		return nil, fmt.Errorf("terraform plan -generate-config-out fails even with no imports, so it isn't an object's "+
-			"error; nothing was left out: %s", strings.Join(append(empty.general, mapValues(empty.byAddr)...), "; "))
+			"error; nothing was left out: %s", strings.Join(msgs, "; "))
 	}
 
 	out := map[string]string{}
