@@ -1,8 +1,10 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -462,4 +464,36 @@ func nameLine(body string) string {
 		return ""
 	}
 	return "name = \"x\"\n  "
+}
+
+// A stream named twice by the server, in one filter or in two, is read once:
+// a set can't hold duplicates, and Terraform refuses the read otherwise.
+func TestPolicyResource_DuplicateStreamsReadOnce(t *testing.T) {
+	var m PolicyResourceModel
+	diags := m.fromAPI(&client.Policy{Name: "p", Scope: &client.PolicyScope{Type: client.PolicyTypeCustom, Filters: []client.PolicyFilter{
+		{Key: client.PolicyStreamKey, Op: "=~", Value: "logs|metrics|logs"},
+		{Key: client.PolicyStreamKey, Op: "=~", Value: "metrics|apm"},
+	}}})
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	var got []string
+	diags = m.Streams.ElementsAs(context.Background(), &got, false)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != "apm,logs,metrics" {
+		t.Errorf("streams = %v", got)
+	}
+}
+
+// A policy from before streams were required doesn't read, with a message
+// saying why, rather than failing the streams validator after import.
+func TestPolicyResource_NoStreamsExplained(t *testing.T) {
+	var m PolicyResourceModel
+	diags := m.fromAPI(&client.Policy{Name: "old", Scope: &client.PolicyScope{Type: client.PolicyTypeAll}})
+	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "predates that") {
+		t.Fatalf("diags = %v", diags)
+	}
 }

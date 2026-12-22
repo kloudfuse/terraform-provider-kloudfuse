@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -84,6 +85,9 @@ type fakeUMS struct {
 	// notifications: contact points, policy tree, rules, mute timings,
 	// templates (fake_notifications_test.go).
 	notifications *fakeNotifications
+	// extraSearchHits are added to /api/search results, for objects that are
+	// listed but can't be read.
+	extraSearchHits []client.SearchHit
 
 	// failMarkerGet makes GETs of this "type/name" marker answer 500.
 	failMarkerGet string
@@ -1501,9 +1505,57 @@ func (f *fakeUMS) serveGrafana(w http.ResponseWriter, r *http.Request, seg []str
 		f.serveRuler(w, r, seg)
 	case "datasources":
 		f.serveDatasourceByName(w, r, seg)
+	case "search":
+		f.serveSearch(w, r)
 	default:
 		f.unexpected(w, r)
 	}
+}
+
+// serveSearch mimics Grafana's GET /api/search for type=dash-folder and
+// type=dash-db, with limit and page, sorted by title as Grafana sorts.
+func (f *fakeUMS) serveSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		f.unexpected(w, r)
+		return
+	}
+	q := r.URL.Query()
+	var hits []client.SearchHit
+	switch q.Get("type") {
+	case "dash-folder":
+		for uid, fl := range f.folders {
+			hits = append(hits, client.SearchHit{ID: fl.ID, UID: uid, Title: fl.Title, Type: "dash-folder", FolderUID: fl.ParentUID})
+		}
+	case "dash-db":
+		for uid, d := range f.dashboards {
+			title, _ := d.model["title"].(string)
+			hits = append(hits, client.SearchHit{UID: uid, Title: title, Type: "dash-db", FolderUID: d.folderUID})
+		}
+	default:
+		f.unexpected(w, r)
+		return
+	}
+	for _, h := range f.extraSearchHits {
+		if h.Type == q.Get("type") {
+			hits = append(hits, h)
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Title != hits[j].Title {
+			return hits[i].Title < hits[j].Title
+		}
+		return hits[i].UID < hits[j].UID
+	})
+	limit, page := 1000, 1
+	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 {
+		limit = v
+	}
+	if v, err := strconv.Atoi(q.Get("page")); err == nil && v > 0 {
+		page = v
+	}
+	start := min((page-1)*limit, len(hits))
+	end := min(start+limit, len(hits))
+	writeJSON(w, http.StatusOK, append([]client.SearchHit{}, hits[start:end]...))
 }
 
 func (f *fakeUMS) titleTaken(title, parent, except string) bool {

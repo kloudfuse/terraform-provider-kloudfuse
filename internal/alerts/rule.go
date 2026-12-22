@@ -89,6 +89,17 @@ const (
 // getKfSourceAnnotation), which SLOs carry too, as Kloudfuse_Source.
 const KfSourceTemplate = kfSourceTemplate
 
+// ReservedAnnotations are the annotation keys the alert editor owns
+// (firebird's RESERVED_ANNOTATION_KEYS): its fields and its own state. Every
+// other key is a custom annotation.
+var ReservedAnnotations = map[string]bool{
+	"description": true, "summary": true, "ruleType": true, "alertType": true, "runbook_url": true,
+	"kfuseAlertVersion": true, KfSourceAnnotation: true, "forWindow": true, "every": true,
+	annotationWarnValue: true, annotationWarnContact: true, annotationWarnRecover: true,
+	"defaultZero": true, "extraData": true, "created": true,
+	"kfuse_policy_group_id": true, annotationParentRule: true,
+}
+
 // KnownAlertVersions are the kfuseAlertVersion values this package reads.
 var KnownAlertVersions = []string{"2.0.1", "2.0.2", "2.0.3", KfuseAlertVersion}
 
@@ -195,12 +206,22 @@ func BuildRules(s Spec, ds Datasource) (Rule, *Rule, error) {
 		noData = "OK"
 	}
 
-	ann := map[string]string{
+	ann := map[string]string{}
+	// Custom annotations first, so none can stand in for a field's own
+	// (Validate refuses a reserved key anyway).
+	for k, v := range s.Annotations {
+		if !ReservedAnnotations[k] {
+			ann[k] = v
+		}
+	}
+	for k, v := range map[string]string{
 		KfSourceAnnotation:  kfSourceTemplate,
 		"kfuseAlertVersion": KfuseAlertVersion,
 		"alertType":         d.Type,
 		"ruleType":          s.Stream.RuleType(),
 		"forWindow":         s.Window,
+	} {
+		ann[k] = v
 	}
 	if s.Created != "" {
 		ann["created"] = s.Created

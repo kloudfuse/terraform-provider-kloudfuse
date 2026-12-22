@@ -74,6 +74,16 @@ func (c *Client) ListContactPointIntegrations(ctx context.Context, name string) 
 	return out, nil
 }
 
+// ListAllContactPointIntegrations returns every contact point integration, in
+// Grafana's order. Integrations sharing a name make up one contact point.
+func (c *Client) ListAllContactPointIntegrations(ctx context.Context) ([]ContactPointIntegration, error) {
+	var all []ContactPointIntegration
+	if err := c.Get(ctx, provisioningBase+"/contact-points", nil, &all); err != nil {
+		return nil, err
+	}
+	return all, nil
+}
+
 // CreateContactPointIntegration creates an integration. ci.UID should be set
 // by the caller, so a create whose response is lost can be found again.
 func (c *Client) CreateContactPointIntegration(ctx context.Context, ci ContactPointIntegration) (*ContactPointIntegration, error) {

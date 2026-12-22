@@ -385,7 +385,10 @@ func (m *PolicyResourceModel) fromAPI(p *client.Policy) diag.Diagnostics {
 	}
 	m.Type = types.StringValue(typ)
 
+	// A policy saved elsewhere can name a stream twice, in one kf_stream
+	// value or in two kf_stream filters; a set holds it once.
 	var streams []attr.Value
+	seenStream := map[string]bool{}
 	var data []attr.Value
 	for _, f := range apiFilters {
 		if f.Key == client.PolicyStreamKey {
@@ -395,7 +398,8 @@ func (m *PolicyResourceModel) fromAPI(p *client.Policy) diag.Diagnostics {
 						"and will write it back with =~ on the next apply.", p.Name, f.Op, f.Value))
 			}
 			for _, s := range strings.Split(f.Value, "|") {
-				if s != "" {
+				if s != "" && !seenStream[s] {
+					seenStream[s] = true
 					streams = append(streams, types.StringValue(s))
 				}
 			}
@@ -413,6 +417,15 @@ func (m *PolicyResourceModel) fromAPI(p *client.Policy) diag.Diagnostics {
 		data = append(data, obj)
 	}
 
+	if len(streams) == 0 {
+		// user-mgmt-service has refused a policy without a kf_stream filter
+		// since July 2025, so this one predates that and can't be written back
+		// as it is; streams requires at least one.
+		diags.AddError("Policy has no streams",
+			fmt.Sprintf("Policy %q selects no data streams (it has no kf_stream filter). Kloudfuse has required "+
+				"streams since mid-2025, so the policy predates that, and it can't be updated as it is. Add its "+
+				"streams in the Kloudfuse UI, then import it.", p.Name))
+	}
 	set, d := types.SetValue(types.StringType, streams)
 	diags.Append(d...)
 	m.Streams = set

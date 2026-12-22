@@ -18,10 +18,40 @@ func CheckVersion(r Rule) error {
 		return fmt.Errorf("alert rule %q has no kfuseAlertVersion annotation, so it wasn't written by the Kloudfuse alert editor", r.UID)
 	}
 	if !contains(KnownAlertVersions, v) {
+		known := strings.Join(KnownAlertVersions, ", ")
+		if older, ok := versionBefore(v, KnownAlertVersions[0]); ok && older {
+			return fmt.Errorf("alert rule %q has kfuseAlertVersion %q, older than any this provider reads (%s): "+
+				"it was written by an older alert editor, or by another tool. Open it in the Kloudfuse alert editor "+
+				"and save it, then import it", r.UID, v, known)
+		}
 		return fmt.Errorf("alert rule %q has kfuseAlertVersion %q, which this provider doesn't know (it reads %s); "+
-			"it was written by a newer Kloudfuse release. Upgrade the Kloudfuse provider", r.UID, v, strings.Join(KnownAlertVersions, ", "))
+			"it was written by a newer Kloudfuse release. Upgrade the Kloudfuse provider", r.UID, v, known)
 	}
 	return nil
+}
+
+// versionBefore reports whether version a is before b, comparing their
+// dot-separated numbers; ok is false when either isn't such a version.
+func versionBefore(a, b string) (before, ok bool) {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		var x, y int
+		var err error
+		if i < len(pa) {
+			if x, err = strconv.Atoi(pa[i]); err != nil {
+				return false, false
+			}
+		}
+		if i < len(pb) {
+			if y, err = strconv.Atoi(pb[i]); err != nil {
+				return false, false
+			}
+		}
+		if x != y {
+			return x < y, true
+		}
+	}
+	return false, true
 }
 
 // anomalyMathRE reads the threshold of query D. The number is any finite
@@ -111,6 +141,14 @@ func FromRules(main Rule, warning *Rule, o ReadOptions) (Spec, error) {
 	}
 	if warning != nil {
 		s.WarningUID = warning.UID
+	}
+	for k, v := range ann {
+		if !ReservedAnnotations[k] {
+			if s.Annotations == nil {
+				s.Annotations = map[string]string{}
+			}
+			s.Annotations[k] = v
+		}
 	}
 	if ns := main.NotificationSettings; ns != nil && ns.Receiver != "" {
 		s.NotificationSettings = ns.clone()
