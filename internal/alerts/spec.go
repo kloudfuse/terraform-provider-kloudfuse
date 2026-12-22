@@ -30,10 +30,13 @@ type Spec struct {
 	Warning       *Warning
 	ContactPoints []string
 	Labels        map[string]string
-	Summary       string
-	Description   string
-	RunbookURL    string
-	IsPaused      bool
+	// Annotations are the custom annotations: any key not in
+	// ReservedAnnotations, carried into notifications.
+	Annotations map[string]string
+	Summary     string
+	Description string
+	RunbookURL  string
+	IsPaused    bool
 	// Created is the created annotation: set on create, kept on update.
 	Created string
 	// QueryTimestamp is the time a GraphQL stream bakes into query A (the
@@ -223,6 +226,11 @@ func seasonalIntervalSecs(d Detection) int64 {
 	return iv.def
 }
 
+// reservedHint names the attribute that sets a reserved annotation.
+var reservedHint = map[string]string{
+	"summary": "; use summary", "description": "; use description", "runbook_url": "; use runbook_url",
+}
+
 // Validate checks the combinations the editor allows. Every error names the
 // attribute it concerns.
 func (s Spec) Validate() []error {
@@ -235,6 +243,14 @@ func (s Spec) Validate() []error {
 		return errs
 	}
 	errs = append(errs, s.Stream.Validate(&s)...)
+	for _, k := range sortedKeys(s.Annotations) {
+		switch {
+		case k == "":
+			add("annotations: a key can't be empty")
+		case ReservedAnnotations[k]:
+			add("annotations: %q is reserved: the alert editor sets it from the alert's own settings%s", k, reservedHint[k])
+		}
+	}
 
 	if c.Operator != "" && !contains(Operators, c.Operator) {
 		add("condition.operator: must be one of %v", Operators)

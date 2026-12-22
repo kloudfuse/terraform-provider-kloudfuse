@@ -750,6 +750,9 @@ func TestAlert_ValidationErrors(t *testing.T) {
   outliers {}
   condition { threshold = 5 }`, `At most one detection block`},
 		{`condition { threshold = 5 }`, `Missing stream block`},
+		{`metrics { query = "up" }
+  condition { threshold = 5 }
+  annotations = { summary = "x" }`, `"summary" is reserved[^;]*; use summary`},
 		{`metrics { query = "sum(rate(m[5m])" }
   condition { threshold = 5 }`, `the query doesn't parse`},
 		{`metrics { query = "m offset $o" }
@@ -1380,6 +1383,138 @@ func TestAlert_NewerEditorVersionOnManagedAlert(t *testing.T) {
 					}
 					return nil
 				}),
+			},
+		},
+	})
+}
+
+// Custom annotations import, are written to both rules, and are owned by
+// the configuration; the editor's leftovers (the retired policy group, the
+// warning's contact points on the warning rule) are neither custom nor drift.
+func TestAlert_CustomAnnotations(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.addFolder("folder-1", "Team A")
+	raw, err := os.ReadFile("../alerts/testdata/firebird/threshold_warning.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fx struct {
+		Expected struct{ Main, Warning client.AlertRule } `json:"expected"`
+	}
+	if err := json.Unmarshal(raw, &fx); err != nil {
+		t.Fatal(err)
+	}
+	const uid, wuid = "6f1c2b9e-0d7a-4c1e-9b8f-2a3d4e5f6a7b", "0a9b8c7d-6e5f-4a3b-2c1d-0e9f8a7b6c5d"
+	main, warning := fx.Expected.Main, fx.Expected.Warning
+	main["uid"], main["ruleGroup"] = uid, "Team_A_1m"
+	warning["uid"], warning["ruleGroup"] = wuid, "Team_A_1m"
+	for _, r := range []client.AlertRule{main, warning} {
+		r.Annotations()["impact"] = "checkout is degraded"
+		r.Annotations()["kube_namespace"] = "{{ .Labels.kube_namespace }}"
+		r.Annotations()["kfuse_policy_group_id"] = "kfp_561e2b347d08aa64"
+	}
+	warning.Annotations()["parentRuleUid"] = uid
+	warning.Annotations()["warningContacts"] = main.Annotations()["warningContacts"]
+	ums.withNotif(func(n *fakeNotifications) {
+		n.rules = append(n.rules, main, warning)
+		n.alerts().intervals[alertGroupKey{"folder-1", "Team_A_1m"}] = 60
+	})
+	cfg := func(annotations string) string {
+		return alertConfig(ums.URL(), `
+  uid    = "`+uid+`"
+  title  = "High CPU"
+  folder = "folder-1"
+  metrics { query = "avg(cpu_usage{env=\"prod\"})" }
+  condition {
+    threshold          = 90
+    recovery_threshold = 80
+  }
+  warning {
+    threshold          = 75
+    recovery_threshold = 70
+    contact_points     = ["warn-cp"]
+  }
+  contact_points = ["oncall"]
+  labels         = { team = "sre" }
+  annotations    = `+annotations+`
+`)
+	}
+	both := `{ impact = "checkout is degraded", kube_namespace = "{{ .Labels.kube_namespace }}" }`
+	annotations := func(want map[string]string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			for _, id := range []string{uid, wuid} {
+				r := ums.alertRule(id)
+				for k, v := range want {
+					if got := ruleAnnotation(r, k); got != v {
+						return fmt.Errorf("rule %s: annotation %q = %q, want %q", id, k, got, v)
+					}
+				}
+				for _, k := range []string{"kube_namespace", "kfuse_policy_group_id"} {
+					if _, ok := want[k]; !ok {
+						if _, has := r.Annotations()[k]; has {
+							return fmt.Errorf("rule %s still has the annotation %q", id, k)
+						}
+					}
+				}
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(both), ResourceName: alertAddr, ImportState: true, ImportStateId: uid, ImportStatePersist: true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					a := states[0].Attributes
+					want := map[string]string{
+						"annotations.%": "2", "annotations.impact": "checkout is degraded",
+						"annotations.kube_namespace": "{{ .Labels.kube_namespace }}",
+					}
+					for k, v := range want {
+						if a[k] != v {
+							return fmt.Errorf("%s = %q, want %q", k, a[k], v)
+						}
+					}
+					return nil
+				},
+			},
+			{
+				// Only the group differs: the retired annotation goes with the move.
+				Config: cfg(both),
+				Check: annotations(map[string]string{
+					"impact": "checkout is degraded", "kube_namespace": "{{ .Labels.kube_namespace }}",
+				}),
+			},
+			{Config: cfg(both), PlanOnly: true},
+			{
+				Config: cfg(`{ impact = "checkout is down" }`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: annotations(map[string]string{"impact": "checkout is down"}),
+			},
+			{
+				// Added in the UI: the configuration takes it out again.
+				PreConfig: func() {
+					ums.withNotif(func(n *fakeNotifications) {
+						for _, r := range n.rules {
+							if r.UID() == uid {
+								r.Annotations()["added"] = "in the UI"
+							}
+						}
+					})
+				},
+				Config: cfg(`{ impact = "checkout is down" }`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(alertAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: func(*terraform.State) error {
+					if _, has := ums.alertRule(uid).Annotations()["added"]; has {
+						return fmt.Errorf("the annotation added in the UI is still there")
+					}
+					return nil
+				},
 			},
 		},
 	})

@@ -274,6 +274,7 @@ resource "kloudfuse_alert" "slow_pages" {
 
 ### Optional
 
+- `annotations` (Map of String) Custom annotations, carried into notifications: the alert editor's **Custom annotations**. The keys the editor sets itself are reserved; `summary`, `description` and `runbook_url` have attributes of their own.
 - `anomaly` (Block, Optional) Anomaly detection: alert when more than `condition.threshold` percent of the window's points fall outside the expected band. (see [below for nested schema](#nestedblock--anomaly))
 - `apm` (Block, Optional) The APM stream: one service's KPI (request rate, errors, latency, apdex), composed into PromQL over the span metrics as the alert editor composes it from its service and metric pickers. Threshold and anomaly detection only. (see [below for nested schema](#nestedblock--apm))
 - `change` (Block, Optional) Change detection: alert on the difference between now and `compare_to` ago. (see [below for nested schema](#nestedblock--change))
