@@ -434,6 +434,14 @@ func TestExport_IsolateFailure(t *testing.T) {
 	if run.code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", run.code, run.stderr, run.file(t, "REPORT.md"))
 	}
+	// The search leaves out the folder whose error names it, tries each type
+	// on its own first, and the log counts the errors rather than listing
+	// them.
+	for _, want := range []string{"1 error doesn't name an object", "Checking the 2 kloudfuse_folder imports."} {
+		if !strings.Contains(run.stderr, want) {
+			t.Errorf("the output lacks %q:\n%s", want, run.stderr)
+		}
+	}
 	imports := run.file(t, "imports.tf")
 	if strings.Contains(imports, `"a/b"`) || strings.Count(imports, "import {") != 4 {
 		t.Errorf("want the two folders and two contact points that import, and neither a/b:\n%s", imports)

@@ -528,5 +528,14 @@ func errorMessage(data []byte) string {
 			return shaped.Error
 		}
 	}
+	// A proxy in front of the install (the login proxy, a load balancer)
+	// answers with an HTML page, which says nothing useful inline.
+	if lower := strings.ToLower(strings.TrimSpace(string(data))); strings.HasPrefix(lower, "<") &&
+		(strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype html")) {
+		if strings.Contains(lower, "/oauth2/sign_in") {
+			return "the install's login page: the token wasn't accepted"
+		}
+		return "an HTML page, not the API: check the URL"
+	}
 	return string(data)
 }
