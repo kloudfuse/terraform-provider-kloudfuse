@@ -178,6 +178,12 @@ func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool, err
 	var picked []Object
 	for _, o := range all {
 		if !cfg.Filter.wants(o.Type, o.Name, o.ID) {
+			// Named in the IDs file, but a pattern leaves it out: say so,
+			// rather than drop it quietly.
+			if cfg.Filter.IDs != nil && contains(cfg.Filter.IDs[o.Type], o.ID) && cfg.Filter.wantsType(o.Type) {
+				res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: o.Type, Object: o.Label,
+					Detail: "It's in the IDs file, but --include or --exclude leaves it out."})
+			}
 			continue
 		}
 		if inFolders != nil && !inFolders.contains(o) {
