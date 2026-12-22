@@ -104,6 +104,21 @@ func TestAPIErrorMapping(t *testing.T) {
 	}
 }
 
+// An HTML page from a proxy is summarized, not pasted into the error.
+func TestErrorMessageHTML(t *testing.T) {
+	login := `<html><head><script>location.replace("/oauth2/sign_in?rd="+encodeURIComponent(location.pathname));</script></head><body>Redirecting to login...</body></html>`
+	for body, want := range map[string]string{
+		login: "the install's login page: the token wasn't accepted",
+		"<!DOCTYPE html>\n<html><body>502 Bad Gateway</body></html>": "an HTML page, not the API: check the URL",
+		`{"message":"folder not found"}`:                             "folder not found",
+		"plain text":                                                 "plain text",
+	} {
+		if got := errorMessage([]byte(body)); got != want {
+			t.Errorf("%.30q: got %q, want %q", body, got, want)
+		}
+	}
+}
+
 func TestRetriesIdempotentOn503(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
