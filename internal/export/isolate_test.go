@@ -3,6 +3,7 @@ package export
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +19,10 @@ func stubTerraform(t *testing.T, bad []string, msg string) (bin, counter string)
 	dir := t.TempDir()
 	bin, counter = filepath.Join(dir, "terraform"), filepath.Join(dir, "plans")
 	match := "grep -q 'id = ' imports.tf"
-	if len(bad) > 0 {
+	switch {
+	case len(bad) == 1 && bad[0] == "*always*":
+		match = "true"
+	case len(bad) > 0:
 		var alts []string
 		for _, id := range bad {
 			alts = append(alts, `id = "`+id+`"`)
@@ -60,10 +64,10 @@ func stubObjects() []Object {
 	return objs
 }
 
-// One error that every part of the set fails with, naming no object, stops
-// the search after a few plans instead of blaming each object.
-func TestIsolateFailuresSharedError(t *testing.T) {
-	bin, counter := stubTerraform(t, nil, "Invalid provider configuration")
+// An error a plan with no imports also fails with is the configuration's:
+// the run stops after one plan, blaming no object.
+func TestIsolateFailuresConfigError(t *testing.T) {
+	bin, counter := stubTerraform(t, []string{"*always*"}, "Invalid provider configuration")
 	dir := t.TempDir()
 	tf, err := newTerraform(dir, bin, Config{Log: os.Stderr})
 	if err != nil {
@@ -71,13 +75,61 @@ func TestIsolateFailuresSharedError(t *testing.T) {
 	}
 	found, err := isolateFailures(context.Background(), tf, stubObjects(),
 		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
-	if err == nil || !strings.Contains(err.Error(), "fails the same way for every part") {
+	if err == nil || !strings.Contains(err.Error(), "fails even with no imports") || len(found) != 0 {
 		t.Fatalf("found %v, err %v", found, err)
 	}
-	// The whole set, its quarters, then four parts at each level of every
-	// quarter down to one object: 1 + 4 + 4×(4 + 4) for 64.
-	if n := plans(t, counter); n > 37 {
-		t.Errorf("%d plans, want at most 37", n)
+	if n := plans(t, counter); n != 1 {
+		t.Errorf("%d plans, want 1", n)
+	}
+}
+
+// Objects that all fail the same way are each found, however they sit:
+// no arrangement of them passes for a shared error.
+func TestIsolateFailuresArrangements(t *testing.T) {
+	ids := func(nums ...int) []string {
+		var out []string
+		for _, n := range nums {
+			out = append(out, fmt.Sprintf("f%02d", n))
+		}
+		return out
+	}
+	var all, perQuarter []int
+	for i := 0; i < 64; i++ {
+		all = append(all, i)
+	}
+	// Offsets 0-3, 4, 8 and 12 of every quarter.
+	for q := 0; q < 64; q += 16 {
+		perQuarter = append(perQuarter, q, q+1, q+2, q+3, q+4, q+8, q+12)
+	}
+	for name, bad := range map[string][]string{
+		"every object":            ids(all...),
+		"two":                     ids(3, 40),
+		"one per quarter":         ids(5, 20, 37, 60),
+		"a bad quarter and more":  ids(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 37, 60),
+		"spread through quarters": ids(perQuarter...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, counter := stubTerraform(t, bad, "Duplicate Set Element")
+			dir := t.TempDir()
+			tf, err := newTerraform(dir, bin, Config{Log: io.Discard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found, err := isolateFailures(context.Background(), tf, stubObjects(),
+				filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(found) != len(bad) {
+				t.Errorf("found %d, want %d", len(found), len(bad))
+			}
+			for _, id := range bad {
+				if found["kloudfuse_folder."+id] == "" {
+					t.Errorf("%s wasn't found", id)
+				}
+			}
+			t.Logf("%d bad: %d plans", len(bad), plans(t, counter))
+		})
 	}
 }
 
@@ -100,51 +152,6 @@ func TestIsolateFailuresSameMessage(t *testing.T) {
 	}
 	if n := plans(t, counter); n > 40 {
 		t.Errorf("%d plans", n)
-	}
-	t.Logf("%d plans", plans(t, counter))
-}
-
-// One object with the same error in each quarter isn't a shared failure:
-// each is found.
-func TestIsolateFailuresOnePerQuarter(t *testing.T) {
-	bin, counter := stubTerraform(t, []string{"f05", "f20", "f37", "f60"}, "Duplicate Set Element")
-	dir := t.TempDir()
-	tf, err := newTerraform(dir, bin, Config{Log: os.Stderr})
-	if err != nil {
-		t.Fatal(err)
-	}
-	found, err := isolateFailures(context.Background(), tf, stubObjects(),
-		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(found) != 4 {
-		t.Errorf("found %v", found)
-	}
-	t.Logf("%d plans", plans(t, counter))
-}
-
-// A whole quarter of bad objects, next to quarters with one each, isn't a
-// shared failure: the others' good objects still export.
-func TestIsolateFailuresBadQuarter(t *testing.T) {
-	var bad []string
-	for i := 0; i < 16; i++ {
-		bad = append(bad, fmt.Sprintf("f%02d", i))
-	}
-	bad = append(bad, "f20", "f37", "f60")
-	bin, counter := stubTerraform(t, bad, "Duplicate Set Element")
-	dir := t.TempDir()
-	tf, err := newTerraform(dir, bin, Config{Log: os.Stderr})
-	if err != nil {
-		t.Fatal(err)
-	}
-	found, err := isolateFailures(context.Background(), tf, stubObjects(),
-		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(found) != len(bad) {
-		t.Errorf("found %d, want %d: %v", len(found), len(bad), found)
 	}
 	t.Logf("%d plans", plans(t, counter))
 }

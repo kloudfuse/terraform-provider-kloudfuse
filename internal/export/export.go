@@ -468,10 +468,12 @@ func generate(ctx context.Context, tf *terraform, objs []Object, importsPath, re
 
 // isolateFailures finds the objects whose import fails on its own: it
 // generates the configuration for each resource type's objects, then for
-// halves of each failing type's, until each failing half is one object. A
+// halves of each failing set, until each failing set is one object. A
 // failure is usually one or two objects of one type, so trying the types
-// first keeps the plans small. It returns the errors by address. The
-// generated files are scratch; generate writes the real ones afterwards.
+// first keeps the plans small. First, one plan with no imports tells an
+// error of the configuration or the install apart from objects' errors. It
+// returns the errors by address. The generated files are scratch; generate
+// writes the real ones afterwards.
 func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsPath, resourcesPath string) (map[string]string, error) {
 	type result struct {
 		byAddr  map[string]string
@@ -491,107 +493,38 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		}
 		return result{byAddr: byAddr, general: general, failed: true}, nil
 	}
-	// sameUnattributed reports whether every result failed with the same
-	// errors, none of them naming an object.
-	sameUnattributed := func(rs []result) bool {
-		key := func(r result) string {
-			g := append([]string(nil), r.general...)
-			sort.Strings(g)
-			return strings.Join(g, "\x00")
-		}
-		for _, r := range rs {
-			if !r.failed || len(r.byAddr) > 0 || len(r.general) == 0 || key(r) != key(rs[0]) {
-				return false
-			}
-		}
-		return true
-	}
 
-	// failsAllTheWay confirms, for one quarter of a failure every quarter
-	// shares, that it isn't bad objects: it splits the quarter in four
-	// again, down to single objects, and reports whether every part at every
-	// level fails the same way. Bad objects stop sharing the failure within
-	// a split or two.
-	failsAllTheWay := func(set []Object, r result) (bool, error) {
-		for len(set) > 1 {
-			n := min(4, len(set))
-			var parts [][]Object
-			for k := 0; k < n; k++ {
-				parts = append(parts, set[k*len(set)/n:(k+1)*len(set)/n])
-			}
-			rs := []result{r}
-			for _, part := range parts {
-				pr, err := gen(part)
-				if err != nil {
-					return false, err
-				}
-				rs = append(rs, pr)
-			}
-			if !sameUnattributed(rs) {
-				return false, nil
-			}
-			set, r = parts[0], rs[1]
-		}
-		return true, nil
+	// An error that a plan with no imports at all also fails with is the
+	// configuration's or the install's, not any object's: say so rather
+	// than blame each object in turn. Any other error is searched for.
+	empty, err := gen(nil)
+	if err != nil {
+		return nil, err
+	}
+	if empty.failed {
+		return nil, fmt.Errorf("terraform plan -generate-config-out fails even with no imports, so it isn't an object's "+
+			"error; nothing was left out: %s", strings.Join(append(empty.general, mapValues(empty.byAddr)...), "; "))
 	}
 
 	out := map[string]string{}
-	// top is set for a type's whole set: only there can a failure every
-	// part shares be the install's or the configuration's rather than
-	// objects'. Within a part, objects outside it may import fine.
-	var walk func(set []Object, r result, top bool) error
-	walk = func(set []Object, r result, top bool) error {
+	var walk func(set []Object, r result) error
+	walk = func(set []Object, r result) error {
 		if !r.failed {
 			return nil
 		}
 		if len(set) == 1 {
 			msgs := append([]string(nil), r.general...)
-			for _, m := range r.byAddr {
-				msgs = append(msgs, m)
-			}
+			msgs = append(msgs, mapValues(r.byAddr)...)
 			out[set[0].address()] = strings.Join(msgs, " ")
 			return nil
 		}
-		// A large set is split in four, so that one error every part fails
-		// with, naming no object, is caught after four plans rather than
-		// blamed on each object in turn: that's the install or the
-		// configuration, not the objects.
-		n := 2
-		if len(set) >= 8 {
-			n = 4
-		}
-		var parts [][]Object
-		for k := 0; k < n; k++ {
-			parts = append(parts, set[k*len(set)/n:(k+1)*len(set)/n])
-		}
-		results := make([]result, len(parts))
-		for k, part := range parts {
-			var err error
-			if results[k], err = gen(part); err != nil {
+		half := len(set) / 2
+		for _, part := range [][]Object{set[:half], set[half:]} {
+			pr, err := gen(part)
+			if err != nil {
 				return err
 			}
-		}
-		if top && n == 4 && sameUnattributed(results) {
-			// Every quarter, not only the first: a quarter of bad objects
-			// next to quarters with one each would otherwise look shared.
-			shared := true
-			for k := range parts {
-				var err error
-				if shared, err = failsAllTheWay(parts[k], results[k]); err != nil {
-					return err
-				}
-				if !shared {
-					break
-				}
-			}
-			if shared {
-				return fmt.Errorf("terraform plan -generate-config-out fails the same way for every part of the %s "+
-					"imports, down to single objects, naming none, so it isn't one object's error; nothing was "+
-					"left out: %s", set[0].Type, strings.Join(results[0].general, "; "))
-			}
-		}
-		for k, part := range parts {
-			if err := walk(part, results[k], false); err != nil {
+			if err := walk(part, pr); err != nil {
 				return err
 			}
 		}
@@ -607,11 +540,20 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		if err != nil {
 			return out, err
 		}
-		if err := walk(byType[typ], r, true); err != nil {
+		if err := walk(byType[typ], r); err != nil {
 			return out, err
 		}
 	}
 	return out, nil
+}
+
+// mapValues returns m's values in key order.
+func mapValues(m map[string]string) []string {
+	var out []string
+	for _, k := range sortedTypes(m) {
+		out = append(out, m[k])
+	}
+	return out
 }
 
 // summarize shortens a list of errors for the log: the count and the first
