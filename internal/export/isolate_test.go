@@ -197,29 +197,63 @@ func TestIsolateFailuresSameMessage(t *testing.T) {
 	t.Logf("%d plans", plans(t, counter))
 }
 
-// Past the budget the search stops, saying what the failures say, instead
-// of running plans for hours.
+// Past a type's budget, its objects not yet tried are left out and the
+// search moves on: the next type gets a budget of its own.
 func TestIsolateFailuresBudget(t *testing.T) {
 	// Not parallel: it lowers the budget the other tests use.
 	defer func(b int) { searchBudget = b }(searchBudget)
-	searchBudget = 40
+	searchBudget = 20
 	var objs []Object
-	for i := 0; i < searchBudget; i++ {
-		objs = append(objs, Object{Type: "kloudfuse_dashboard", ID: fmt.Sprintf("d%03d", i), Name: fmt.Sprintf("d%03d", i)})
+	var bad []string
+	for i := 0; i < 40; i++ {
+		id := fmt.Sprintf("d%03d", i)
+		objs = append(objs, Object{Type: "kloudfuse_dashboard", ID: id, Name: id})
+		bad = append(bad, id)
 	}
-	bin, counter := stubTerraform(t, nil, "Unsupported dashboard")
+	// Folders come after dashboards, with two bad among eight.
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("x%02d", i)
+		objs = append(objs, Object{Type: "kloudfuse_folder", ID: id, Name: id})
+	}
+	bad = append(bad, "x02", "x05")
+	bin, counter := stubTerraform(t, bad, "Unsupported object")
 	dir := t.TempDir()
 	tf, err := newTerraform(dir, bin, Config{Log: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = isolateFailures(context.Background(), tf, objs, filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
-	if err == nil || !strings.Contains(err.Error(), "gave up looking for the failing kloudfuse_dashboard imports") ||
-		!strings.Contains(err.Error(), "Unsupported dashboard") || !strings.Contains(err.Error(), "--exclude 'kloudfuse_dashboard.*'") {
-		t.Fatalf("err = %v", err)
+	found, err := isolateFailures(context.Background(), tf, objs, filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// The budget, the empty plan and the type's plan.
-	if n := plans(t, counter); n != searchBudget+2 {
-		t.Errorf("%d plans, want %d", n, searchBudget+2)
+	untried := 0
+	for i := 0; i < 40; i++ {
+		msg := found[fmt.Sprintf("kloudfuse_dashboard.d%03d", i)]
+		switch {
+		case msg == "":
+			t.Errorf("d%03d isn't left out", i)
+		case strings.HasPrefix(msg, "Left out untried"):
+			untried++
+			if !strings.Contains(msg, "Unsupported object") {
+				t.Errorf("d%03d: %s", i, msg)
+			}
+		}
+	}
+	if untried == 0 || untried == 40 {
+		t.Errorf("%d dashboards untried; want some found and some untried", untried)
+	}
+	// The folders were searched in full, with a budget of their own.
+	var folders []string
+	for a := range found {
+		if strings.HasPrefix(a, "kloudfuse_folder.") {
+			folders = append(folders, a)
+		}
+	}
+	if len(folders) != 2 || found["kloudfuse_folder.x02"] == "" || found["kloudfuse_folder.x05"] == "" {
+		t.Errorf("folders found: %v", folders)
+	}
+	// The empty plan, then per type its own plan and at most the budget.
+	if n := plans(t, counter); n > 1+2*(1+searchBudget) {
+		t.Errorf("%d plans", n)
 	}
 }

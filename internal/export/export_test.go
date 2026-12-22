@@ -382,12 +382,22 @@ func TestMentionedObject(t *testing.T) {
 		{Type: "kloudfuse_alert", Name: "legacy", ID: "legacy-alert"},
 		{Type: "kloudfuse_folder", Name: "x", ID: "dup"},
 		{Type: "kloudfuse_contact_point", Name: "y", ID: "dup"},
+		{Type: "kloudfuse_saved_query", Name: "old", ID: "22e3b1e4-2408-4387-9669-0ed230fea3e4"},
+		{Type: "kloudfuse_team", Name: "odd", ID: "a/b c"},
+		{Type: "kloudfuse_dashboard", Name: "d1", ID: "1"},
 	}
 	for msg, want := range map[string]string{
 		`Unsupported alert rule: alert rule "legacy-alert" has no kfuseAlertVersion annotation`: "kloudfuse_alert.legacy",
 		`While attempting to import to "kloudfuse_folder.x", ...`:                               "kloudfuse_folder.x",
 		`"dup" isn't a valid name`: "", // two objects have that ID
 		`something else`:           "",
+		// The saved query error puts the ID in parentheses.
+		`Unsupported saved query: Saved query "test debug logs" (22e3b1e4-2408-4387-9669-0ed230fea3e4) can't be managed`: "kloudfuse_saved_query.old",
+		// A request path, escaped as in the URL.
+		`Failed to read team: GET /rbac/groups/a%2Fb%20c: server redirected`: "kloudfuse_team.odd",
+		"`1` isn't a dashboard uid": "kloudfuse_dashboard.d1",
+		// A bare short ID elsewhere in a message isn't a mention.
+		`Failed: 1 error occurred`: "",
 	} {
 		if got := mentionedObject(msg, objs); got != want {
 			t.Errorf("%q: got %q, want %q", msg, got, want)
