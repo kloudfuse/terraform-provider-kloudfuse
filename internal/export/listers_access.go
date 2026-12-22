@@ -190,10 +190,6 @@ func listQueryPriorities(ctx context.Context, c *client.Client) ([]Object, error
 	return out, nil
 }
 
-func listQueryClassDefaults(context.Context, *client.Client) ([]Object, error) {
-	return []Object{{Type: "kloudfuse_query_class_defaults", ID: "class-defaults", Label: "class defaults"}}, nil
-}
-
 // listFolderPermissions returns one object per folder: the resource holds the
 // folder's whole permission list.
 func listFolderPermissions(ctx context.Context, c *client.Client) ([]Object, error) {

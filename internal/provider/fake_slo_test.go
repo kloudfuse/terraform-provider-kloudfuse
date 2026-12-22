@@ -199,6 +199,12 @@ func (f *fakeUMS) serveSLOQuery(w http.ResponseWriter, r *http.Request, q string
 		reply(field, &out)
 	}
 	switch {
+	case strings.Contains(q, "listSLOs"):
+		out := []*client.SLO{}
+		for _, id := range sortedKeys(s.slos) {
+			out = append(out, s.slos[id])
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"listSLOs": out}})
 	case strings.Contains(q, "getSLO("):
 		if s.disabled {
 			reply("getSLO", &client.SLO{})

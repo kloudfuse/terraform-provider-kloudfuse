@@ -55,7 +55,7 @@ var listers = []lister{
 	{typ: "kloudfuse_service_account", file: "access.tf", list: listServiceAccounts},
 	{typ: "kloudfuse_service_account_token", file: "access.tf", list: listServiceAccountTokens},
 	{typ: "kloudfuse_query_priority", file: "access.tf", list: listQueryPriorities},
-	{typ: "kloudfuse_query_class_defaults", file: installFile, list: listQueryClassDefaults},
+	{typ: "kloudfuse_query_class_defaults", file: installFile, list: singleton("kloudfuse_query_class_defaults", "class-defaults", "class defaults")},
 	{typ: "kloudfuse_folder", file: "folders.tf", list: listFolders},
 	{typ: "kloudfuse_folder_permission", file: "folders.tf", list: listFolderPermissions},
 	{typ: "kloudfuse_dashboard", file: "dashboards.tf", list: listDashboards},
@@ -63,6 +63,25 @@ var listers = []lister{
 	{typ: "kloudfuse_message_template", file: "alerting.tf", list: listMessageTemplates},
 	{typ: "kloudfuse_contact_point", file: "alerting.tf", list: listContactPoints},
 	{typ: "kloudfuse_alert", file: "alerting.tf", list: listAlerts},
+	{typ: "kloudfuse_slo", file: "slos.tf", list: listSLOs},
+	{typ: "kloudfuse_saved_query", file: "logs.tf", list: listSavedQueries},
+	{typ: "kloudfuse_scheduled_search", file: "logs.tf", list: listScheduledSearches},
+	{typ: "kloudfuse_scheduled_view", file: "logs.tf", list: listScheduledViews},
+	{typ: "kloudfuse_favorite_facet", file: "logs.tf", list: listFavoriteFacets},
+	{typ: "kloudfuse_lookup_table", file: "logs.tf", list: listLookupTables},
+	{typ: "kloudfuse_derived_metric", file: "metrics.tf", list: listDerivedMetrics},
+	{typ: "kloudfuse_metric_shaping_rule", file: "metrics.tf", list: listMetricShapingRules},
+	{typ: "kloudfuse_ingest_key", file: "ingest.tf", list: listIngestKeys},
+	{typ: "kloudfuse_rum_application", file: "rum.tf", list: listRumApplications},
+	{typ: "kloudfuse_rum_custom_facet", file: "rum.tf", list: listRumCustomFacets},
+	{typ: "kloudfuse_llm_model_price", file: "llm.tf", list: listLlmModelPrices},
+	{typ: "kloudfuse_log_pipelines", file: installFile, list: singleton("kloudfuse_log_pipelines", "default", "log pipelines")},
+	{typ: "kloudfuse_log_parser_settings", file: installFile, list: singleton("kloudfuse_log_parser_settings", "default", "log parser settings")},
+	{typ: "kloudfuse_archives", file: installFile, list: singleton("kloudfuse_archives", "default", "archives")},
+	{typ: "kloudfuse_remap_config", file: installFile, list: singleton("kloudfuse_remap_config", "default", "remap config")},
+	{typ: "kloudfuse_rate_control_policy", file: installFile, list: listRateControlPolicies},
+	{typ: "kloudfuse_tiered_storage_policy", file: installFile, list: listTieredStoragePolicies},
+	{typ: "kloudfuse_tiered_storage_cache", file: installFile, list: singleton("kloudfuse_tiered_storage_cache", "default", "tiered storage cache")},
 }
 
 // SupportedTypes returns the resource types the exporter can list.
@@ -286,6 +305,18 @@ const installFile = "install.tf"
 
 // typeNotes are the report's notes on every exported object of a type, said
 // once per type.
+// destroyDeletes are the install-wide resources whose destroy deletes what
+// they hold, not just their lock: tidy gives them
+// lifecycle { prevent_destroy = true }, and the report says what destroy
+// would delete.
+var destroyDeletes = map[string]string{
+	"kloudfuse_log_pipelines":       "every log parser pipeline, so logs aren't parsed by them",
+	"kloudfuse_log_parser_settings": "every parser setting, so the built-in defaults apply",
+	"kloudfuse_remap_config":        "every remap rule",
+	"kloudfuse_archives":            "every archive it holds (logs already archived stay in the bucket)",
+	"kloudfuse_rate_control_policy": "the stream's policy and its label rules",
+}
+
 var typeNotes = map[string]string{
 	"kloudfuse_contact_point": "Secrets can't be read back, so `secure_settings` is empty. Applying keeps the top-level " +
 		"secrets they have, such as a webhook URL or a token; add `secure_settings` to manage them with Terraform.",
@@ -321,9 +352,14 @@ func attentionNotes(objs []Object, kept map[string]bool) []Problem {
 			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label, Detail: n})
 		}
 		if areaFile(o.Type) == installFile {
-			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label,
-				Detail: "Install-wide: keep it in exactly one Terraform configuration. It's in " + installFile +
-					", so leaving it out of this one means deleting that file's block and its import."})
+			detail := "Install-wide: keep it in exactly one Terraform configuration. It's in " + installFile +
+				", so leaving it out of this one means deleting that file's block and its import."
+			if what, ok := destroyDeletes[o.Type]; ok {
+				detail += " Destroying it deletes " + what + ": its block has `lifecycle { prevent_destroy = true }`, " +
+					"which stops `terraform destroy`, but deleting the block still destroys it. To stop managing it " +
+					"without that, use `terraform state rm` and detach it in the UI."
+			}
+			out = append(out, Problem{Kind: NeedsAttention, Type: o.Type, Object: o.Label, Detail: detail})
 		}
 	}
 	for _, typ := range sortedTypes(counts) {

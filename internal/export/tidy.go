@@ -39,6 +39,17 @@ var references = []reference{
 	{typ: "kloudfuse_user", attr: "policies", target: "kloudfuse_policy", targetAttr: "name"},
 	{typ: "kloudfuse_service_account", attr: "policies", target: "kloudfuse_policy", targetAttr: "name"},
 	{typ: "kloudfuse_service_account_token", attr: "service_account", target: "kloudfuse_service_account", targetAttr: "name"},
+	{typ: "kloudfuse_slo", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_slo", attr: "alert_folder_uid", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_slo", attr: "contact_points", target: "kloudfuse_contact_point", targetAttr: "name"},
+	{typ: "kloudfuse_saved_query", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_scheduled_search", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_scheduled_view", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_favorite_facet", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_lookup_table", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_derived_metric", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_metric_shaping_rule", attr: "folder", target: "kloudfuse_folder", targetAttr: "uid"},
+	{typ: "kloudfuse_rum_custom_facet", attr: "application", target: "kloudfuse_rum_application", targetAttr: "name"},
 	{typ: "kloudfuse_query_priority", attr: "entity_name", target: "kloudfuse_team", targetAttr: "name",
 		whenAttr: "entity_type", whenVal: "team"},
 	{typ: "kloudfuse_query_priority", attr: "entity_name", target: "kloudfuse_user", targetAttr: "email",
@@ -95,6 +106,10 @@ func tidy(dir string, objs []Object, kept map[string]bool, plan *tfjson.Plan) er
 		rs := schemas[o.Type]
 		stripDefaults(b.Body(), rs, "")
 		writeReferences(b.Body(), o.Type, refIndex)
+		if _, ok := destroyDeletes[o.Type]; ok {
+			lc := b.Body().AppendNewBlock("lifecycle", nil)
+			lc.Body().SetAttributeValue("prevent_destroy", cty.True)
+		}
 		if jf, ok := jsonFiles[o.Type]; ok {
 			if err := moveJSONToFile(staged, b.Body(), jf.attr, jf.dir, o.Name, values[addr][jf.attr]); err != nil {
 				staged.discard()
@@ -211,28 +226,45 @@ func priorValues(plan *tfjson.Plan) map[string]map[string]any {
 // refers to it: "kloudfuse_folder" → "sre" → kloudfuse_folder.sre.uid.
 func referenceIndex(values map[string]map[string]any) map[string]map[string]hcl.Traversal {
 	out := map[string]map[string]hcl.Traversal{}
+	ambiguous := map[string]map[string]bool{}
 	for _, ref := range references {
-		for addr, attrs := range values {
+		key := ref.target + "." + ref.targetAttr
+		for _, addr := range sortedTypes(values) {
 			typ, name, ok := strings.Cut(addr, ".")
 			if !ok || typ != ref.target {
 				continue
 			}
-			v, ok := attrs[ref.targetAttr].(string)
+			v, ok := values[addr][ref.targetAttr].(string)
 			if !ok || v == "" {
 				continue
 			}
-			key := ref.target + "." + ref.targetAttr
 			if out[key] == nil {
 				out[key] = map[string]hcl.Traversal{}
+				ambiguous[key] = map[string]bool{}
 			}
-			out[key][v] = hcl.Traversal{
+			t := hcl.Traversal{
 				hcl.TraverseRoot{Name: typ},
 				hcl.TraverseAttr{Name: name},
 				hcl.TraverseAttr{Name: ref.targetAttr},
 			}
+			// Two targets with the value (two RUM applications of one name):
+			// a reference couldn't tell which, so the value stays a literal.
+			if prev, ok := out[key][v]; ok && !sameTraversal(prev, t) {
+				ambiguous[key][v] = true
+			}
+			out[key][v] = t
+		}
+	}
+	for key, vals := range ambiguous {
+		for v := range vals {
+			delete(out[key], v)
 		}
 	}
 	return out
+}
+
+func sameTraversal(a, b hcl.Traversal) bool {
+	return string(hclwrite.TokensForTraversal(a).Bytes()) == string(hclwrite.TokensForTraversal(b).Bytes())
 }
 
 // stripDefaults removes the attributes that are null or hold the schema's
@@ -249,6 +281,14 @@ func stripDefaults(body *hclwrite.Body, rs resourceSchema, prefix string) {
 		}
 		if d, ok := rs.defaults[prefix+name]; ok && sameValue(v, d) {
 			body.RemoveAttribute(name)
+			continue
+		}
+		// Rewrite a literal that holds null object attributes, or is an
+		// empty list Terraform printed over two lines.
+		if cleaned, changed := withoutNulls(v); changed {
+			body.SetAttributeValue(name, cleaned)
+		} else if isEmptyCollection(v) && strings.Contains(string(a.Expr().BuildTokens(nil).Bytes()), "\n") {
+			body.SetAttributeValue(name, cty.EmptyTupleVal)
 		}
 	}
 	for _, nb := range body.Blocks() {
@@ -381,4 +421,60 @@ func withoutGeneratedComment(b *hclwrite.Block) *hclwrite.Block {
 		return b
 	}
 	return f.Body().Blocks()[0]
+}
+
+// withoutNulls drops the null attributes of the objects in v, at any depth,
+// and says whether it dropped any. Tuple and list elements stay, null or not:
+// their positions matter.
+func withoutNulls(v cty.Value) (cty.Value, bool) {
+	if v.IsNull() || !v.IsKnown() {
+		return v, false
+	}
+	t := v.Type()
+	switch {
+	case t.IsObjectType() || t.IsMapType():
+		attrs := map[string]cty.Value{}
+		changed := false
+		for it := v.ElementIterator(); it.Next(); {
+			k, e := it.Element()
+			if e.IsNull() {
+				changed = true
+				continue
+			}
+			ce, c := withoutNulls(e)
+			changed = changed || c
+			attrs[k.AsString()] = ce
+		}
+		if !changed {
+			return v, false
+		}
+		return cty.ObjectVal(attrs), true
+	case t.IsTupleType() || t.IsListType() || t.IsSetType():
+		var elems []cty.Value
+		changed := false
+		for it := v.ElementIterator(); it.Next(); {
+			_, e := it.Element()
+			ce, c := withoutNulls(e)
+			changed = changed || c
+			elems = append(elems, ce)
+		}
+		if !changed {
+			return v, false
+		}
+		if len(elems) == 0 {
+			return cty.EmptyTupleVal, true
+		}
+		return cty.TupleVal(elems), true
+	}
+	return v, false
+}
+
+// isEmptyCollection says whether v is an empty tuple, list, set, object or
+// map.
+func isEmptyCollection(v cty.Value) bool {
+	t := v.Type()
+	if !t.IsTupleType() && !t.IsListType() && !t.IsSetType() || v.IsNull() || !v.IsKnown() {
+		return false
+	}
+	return v.LengthInt() == 0
 }

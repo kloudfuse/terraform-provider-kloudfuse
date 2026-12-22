@@ -44,6 +44,14 @@ func init() {
 		}
 		return dm, nil
 	})
+	registerConfigOp("listDerivedMetrics", func(f *fakeUMS, _ map[string]any, _ bool) (any, *configErr) {
+		s := derivedMetricState(f)
+		items := []any{}
+		for _, n := range sortedKeys(s.metrics) {
+			items = append(items, s.metrics[n])
+		}
+		return map[string]any{"items": items, "total": len(items)}, nil
+	})
 	registerConfigOp("createDerivedMetric", func(f *fakeUMS, vars map[string]any, _ bool) (any, *configErr) {
 		s := derivedMetricState(f)
 		var in struct {

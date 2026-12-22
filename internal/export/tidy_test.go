@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclwrite"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // Every reference names attributes the provider's schema has, so the table
@@ -16,11 +17,12 @@ import (
 func TestReferencesMatchSchema(t *testing.T) {
 	s := providerSchemas()
 	for _, r := range references {
-		if !s[r.typ].attrs[r.attr] {
-			t.Errorf("%s has no attribute %s", r.typ, r.attr)
+		// Both ends hold names: a string, or a list or set of strings.
+		if !s[r.typ].names[r.attr] {
+			t.Errorf("%s.%s isn't a string or a list of strings", r.typ, r.attr)
 		}
-		if !s[r.target].attrs[r.targetAttr] {
-			t.Errorf("%s has no attribute %s", r.target, r.targetAttr)
+		if !s[r.target].names[r.targetAttr] {
+			t.Errorf("%s.%s isn't a string or a list of strings", r.target, r.targetAttr)
 		}
 		if r.whenAttr != "" && !s[r.typ].attrs[r.whenAttr] {
 			t.Errorf("%s has no attribute %s", r.typ, r.whenAttr)
@@ -268,5 +270,48 @@ func TestFolderSet(t *testing.T) {
 	}
 	if set, _ := folderSet(context.Background(), Config{}, listed); set != nil {
 		t.Error("no --folder, no set")
+	}
+}
+
+func TestStripNestedNullsAndEmptyLists(t *testing.T) {
+	f, b := parseBlock(t, `resource "kloudfuse_scheduled_search" "s" {
+  contact_point = {
+    email = {
+      recipients = ["a@example.com"]
+    }
+    lookup_table = null
+  }
+  filters = [
+  ]
+  labels = ["x", null]
+}
+`)
+	stripDefaults(b.Body(), resourceSchema{defaults: map[string]cty.Value{}}, "")
+	got := string(hclwrite.Format(f.Bytes()))
+	if strings.Contains(got, "lookup_table") || !strings.Contains(got, `recipients = ["a@example.com"]`) {
+		t.Errorf("nested null should go, the rest stay:\n%s", got)
+	}
+	if !strings.Contains(got, "filters = []") {
+		t.Errorf("an empty list should print as []:\n%s", got)
+	}
+	// A null list element keeps its place.
+	if !strings.Contains(got, `["x", null]`) {
+		t.Errorf("got:\n%s", got)
+	}
+}
+
+// A value two targets share stays a literal.
+func TestReferenceIndexAmbiguous(t *testing.T) {
+	index := referenceIndex(map[string]map[string]any{
+		"kloudfuse_rum_application.mobile":   {"name": "mobile"},
+		"kloudfuse_rum_application.mobile_2": {"name": "mobile"},
+		"kloudfuse_rum_application.web":      {"name": "web"},
+	})
+	got := index["kloudfuse_rum_application.name"]
+	if _, ok := got["mobile"]; ok {
+		t.Error("an ambiguous name should have no reference")
+	}
+	if _, ok := got["web"]; !ok {
+		t.Error("a unique name should have one")
 	}
 }

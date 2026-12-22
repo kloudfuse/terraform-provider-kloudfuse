@@ -52,7 +52,7 @@ func (f *fakeUMS) serveTraceQuery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "bad body"}}})
 		return
 	}
-	if strings.Contains(body.Query, "SLO(") {
+	if strings.Contains(body.Query, "SLO(") || strings.Contains(body.Query, "listSLOs") {
 		f.serveSLOQuery(w, r, body.Query)
 		return
 	}
