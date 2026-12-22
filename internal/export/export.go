@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -502,7 +503,7 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 	}
 
 	out := map[string]string{}
-	planned := 0
+	planned := 0 // for the type being searched
 	var walk func(set []Object, r result) error
 	walk = func(set []Object, r result) error {
 		if !r.failed {
@@ -517,12 +518,17 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		half := len(set) / 2
 		for _, part := range [][]Object{set[:half], set[half:]} {
 			// Many failures that name no object take about two plans each
-			// to find; past the budget, stop with what they say rather than
-			// run plans for hours against the install.
+			// to find. Past the type's budget, the objects not yet tried
+			// are left out, as failing ones are, and the search moves on
+			// to the next type rather than run plans for hours.
 			if planned >= searchBudget {
-				return fmt.Errorf("gave up looking for the failing %s imports after %d plans: %d found so far, and "+
-					"more fail with errors that name no object: %s. Leave the type out with --exclude '%s.*', or "+
-					"fix what the error describes, and run again", set[0].Type, planned, len(out), strings.Join(append(r.general, mapValues(r.byAddr)...), "; "), set[0].Type)
+				for _, o := range part {
+					out[o.address()] = fmt.Sprintf("Left out untried: the search for the %s imports that fail "+
+						"stopped after %d plans, before reaching this one, so it may import fine. Export it on "+
+						"its own (--ids-file) to find out. The failures it was looking for say: %s",
+						o.Type, planned, strings.Join(append(append([]string(nil), r.general...), mapValues(r.byAddr)...), "; "))
+				}
+				continue
 			}
 			planned++
 			pr, err := gen(part)
@@ -541,6 +547,7 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 	}
 	for _, typ := range sortedTypes(byType) {
 		logf(tf.cfg, "Checking the %d %s imports.", len(byType[typ]), typ)
+		planned = 0
 		r, err := gen(byType[typ])
 		if err != nil {
 			return out, err
@@ -552,9 +559,10 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 	return out, nil
 }
 
-// searchBudget is how many plans isolateFailures runs looking for failing
-// objects before it gives up: about the cost of finding 15 failures among
-// 1,000 objects, far more than the one or two a search usually finds.
+// searchBudget is how many plans isolateFailures runs looking for one
+// type's failing objects before it leaves the rest of them out: enough to
+// find about 20 failures among 1,000 objects, where a search usually finds
+// one or two (most errors name their object and need no search).
 // (A variable so tests can make it small.)
 var searchBudget = 300
 
@@ -603,7 +611,7 @@ func mentionedObject(msg string, objs []Object) string {
 	}
 	found := ""
 	for _, o := range objs {
-		if strings.Contains(msg, `"`+o.ID+`"`) {
+		if mentionsID(msg, o.ID) {
 			if found != "" {
 				return ""
 			}
@@ -611,6 +619,27 @@ func mentionedObject(msg string, objs []Object) string {
 		}
 	}
 	return found
+}
+
+// mentionsID reports whether msg names the import ID id the ways the
+// provider's errors do: in quotes or backticks, in parentheses (`Saved
+// query "x" (id)`), or as the last segment of a request path ("GET
+// /rbac/groups/id: ...", escaped as in the URL).
+func mentionsID(msg, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, form := range []string{`"` + id + `"`, "`" + id + "`", "(" + id + ")"} {
+		if strings.Contains(msg, form) {
+			return true
+		}
+	}
+	for _, seg := range []string{id, url.PathEscape(id)} {
+		if strings.Contains(msg, "/"+seg+": ") || strings.Contains(msg, "/"+seg+" ") {
+			return true
+		}
+	}
+	return false
 }
 
 // transientPattern matches the errors that come from the install or the
