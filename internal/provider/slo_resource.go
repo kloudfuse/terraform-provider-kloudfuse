@@ -41,6 +41,9 @@ const (
 	sloTypeAvailability = "Availability"
 	sloTypeLatency      = "Latency"
 	sloTypeCustom       = "Custom"
+	// sloTypeMetrics is the editor's "Metrics" SLO: good over total events
+	// from SLI queries, as Custom, filed in a metricSLO alert folder.
+	sloTypeMetrics = "Metrics"
 	// sloKfSourceKey is the annotation firebird adds to every SLO (its
 	// getKfSourceAnnotation, under the key sanitizeAnnotationKey makes of
 	// "Kloudfuse Source"). The provider adds it too, and keeps it out of state.
@@ -118,10 +121,10 @@ func (r *SLOResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 			},
 			"type": schema.StringAttribute{
 				MarkdownDescription: "`Availability` (the share of requests without errors) or `Latency` (the share faster " +
-					"than `latency_threshold`) for an APM `service`, or `Custom` (good over total events, from the two SLI " +
-					"queries). Changing it replaces the SLO.",
+					"than `latency_threshold`) for an APM `service`, or `Custom` or `Metrics` (good over total events, from the " +
+					"two SLI queries; the editor's two names for it, filed in different alert folders). Changing it replaces the SLO.",
 				Required:      true,
-				Validators:    []validator.String{stringvalidator.OneOf(sloTypeAvailability, sloTypeLatency, sloTypeCustom)},
+				Validators:    []validator.String{stringvalidator.OneOf(sloTypeAvailability, sloTypeLatency, sloTypeCustom, sloTypeMetrics)},
 				PlanModifiers: replace,
 			},
 			"service": schema.ObjectAttribute{
@@ -143,12 +146,12 @@ func (r *SLOResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 				Validators:          []validator.Float64{float64validator.AtLeast(0)},
 			},
 			"good_events_query": schema.StringAttribute{
-				MarkdownDescription: "For `Custom`: the PromQL query for good events. Write each range as " +
+				MarkdownDescription: "For `Custom` and `Metrics`: the PromQL query for good events. Write each range as " +
 					"`[{{.time_window}}]`, exactly, which Kloudfuse replaces with the window it evaluates (as the SLO editor does with a range you type).",
 				Optional: true,
 			},
 			"total_events_query": schema.StringAttribute{
-				MarkdownDescription: "For `Custom`: the PromQL query for total events, with each range as `[{{.time_window}}]`.",
+				MarkdownDescription: "For `Custom` and `Metrics`: the PromQL query for total events, with each range as `[{{.time_window}}]`.",
 				Optional:            true,
 			},
 			"objective": schema.Float64Attribute{
@@ -194,7 +197,7 @@ func (r *SLOResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 			},
 			"folder": schema.StringAttribute{
 				MarkdownDescription: "Uid of the folder to file the SLO in. Kloudfuse creates the SLO's alert folder " +
-					"inside it (named after the service, or `customSLO`). Unset, the alert folder is at the root. " +
+					"inside it (named after the service, or `customSLO` or `metricSLO`). Unset, the alert folder is at the root. " +
 					"Needs folder mapping: where it's off, Kloudfuse files the alert folder at the root whatever is set, " +
 					"and the provider refuses `folder`.",
 				Optional: true,
@@ -278,18 +281,18 @@ func (r *SLOResource) ValidateConfig(ctx context.Context, req resource.ValidateC
 			resp.Diagnostics.AddAttributeError(path.Root("service"), "Missing service hash",
 				"An SLO keys its service by hash. Use a kloudfuse_apm_service data source, which sets it.")
 		}
-		refuse("good_events_query", m.GoodEventsQuery, "SLI queries are for Custom SLOs.")
-		refuse("total_events_query", m.TotalEventsQuery, "SLI queries are for Custom SLOs.")
+		refuse("good_events_query", m.GoodEventsQuery, "SLI queries are for Custom and Metrics SLOs.")
+		refuse("total_events_query", m.TotalEventsQuery, "SLI queries are for Custom and Metrics SLOs.")
 		if typ == sloTypeLatency {
 			need("latency_threshold", m.LatencyThreshold, "A Latency SLO needs the duration, in milliseconds, above which a request counts as bad.")
 		} else {
 			refuse("latency_threshold", m.LatencyThreshold, "latency_threshold is for Latency SLOs.")
 		}
-	case sloTypeCustom:
-		need("good_events_query", m.GoodEventsQuery, "A Custom SLO needs good and total event SLI queries.")
-		need("total_events_query", m.TotalEventsQuery, "A Custom SLO needs good and total event SLI queries.")
-		refuse("service", m.Service, "Custom SLOs are defined by their SLI queries, not an APM service.")
-		refuse("matchers", m.Matchers, "matchers filter an APM service's spans; Custom SLOs have none.")
+	case sloTypeCustom, sloTypeMetrics:
+		need("good_events_query", m.GoodEventsQuery, "A "+typ+" SLO needs good and total event SLI queries.")
+		need("total_events_query", m.TotalEventsQuery, "A "+typ+" SLO needs good and total event SLI queries.")
+		refuse("service", m.Service, typ+" SLOs are defined by their SLI queries, not an APM service.")
+		refuse("matchers", m.Matchers, "matchers filter an APM service's spans; "+typ+" SLOs have none.")
 		refuse("latency_threshold", m.LatencyThreshold, "latency_threshold is for Latency SLOs.")
 		for p, v := range map[string]types.String{"good_events_query": m.GoodEventsQuery, "total_events_query": m.TotalEventsQuery} {
 			if bad := sloUnknownPlaceholder(v); bad != "" {

@@ -110,9 +110,10 @@ func (r *FolderPermissionResource) Schema(ctx context.Context, req resource.Sche
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"role": schema.StringAttribute{
-							MarkdownDescription: "`Viewer` or `Editor`: everyone with that role.",
-							Optional:            true,
-							Validators:          []validator.String{stringvalidator.OneOf("Viewer", "Editor")},
+							MarkdownDescription: "`Viewer` or `Editor`: everyone with that role. (Admins have full access to every folder; a grant to " +
+								"the Admin role, which the API accepts, isn't read and is dropped by the next apply.)",
+							Optional:   true,
+							Validators: []validator.String{stringvalidator.OneOf("Viewer", "Editor")},
 						},
 						"team": schema.StringAttribute{
 							MarkdownDescription: "Team name, e.g. `kloudfuse_team.sre.name`.",
@@ -388,6 +389,13 @@ func (r *FolderPermissionResource) readInto(ctx context.Context, m *FolderPermis
 	var rows []row
 	for _, p := range perms {
 		if p.Inherited {
+			continue
+		}
+		// A grant to the Admin role (Grafana's API accepts one) adds nothing:
+		// admins have full access to every folder, and the UI shows the row
+		// locked. It isn't read, so a folder with one imports; the next apply
+		// writes the list without it, which changes no one's access.
+		if p.Role == "Admin" {
 			continue
 		}
 		role, team, user := types.StringNull(), types.StringNull(), types.StringNull()
