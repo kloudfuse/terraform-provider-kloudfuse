@@ -1,0 +1,101 @@
+package export
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// stubTerraform writes a terraform stand-in that answers version and fails
+// plan whenever imports.tf holds one of the IDs in bad, with msg, or (when
+// bad is empty) whenever it holds any import. Each plan appends a line to
+// the returned counter file.
+func stubTerraform(t *testing.T, bad []string, msg string) (bin, counter string) {
+	t.Helper()
+	dir := t.TempDir()
+	bin, counter = filepath.Join(dir, "terraform"), filepath.Join(dir, "plans")
+	match := "grep -q 'id = ' imports.tf"
+	if len(bad) > 0 {
+		var alts []string
+		for _, id := range bad {
+			alts = append(alts, `id = "`+id+`"`)
+		}
+		match = "grep -qE '" + strings.Join(alts, "|") + "' imports.tf"
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+version) echo '{"terraform_version":"1.14.0","platform":"darwin_arm64","provider_selections":{},"terraform_outdated":false}'; exit 0;;
+plan)
+  echo x >> %q
+  if %s; then
+    echo '{"type":"diagnostic","@level":"error","diagnostic":{"severity":"error","summary":%q}}'
+    exit 1
+  fi
+  echo '{"type":"version"}'; exit 0;;
+esac
+exit 0
+`, counter, match, msg)
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, counter
+}
+
+func plans(t *testing.T, counter string) int {
+	t.Helper()
+	b, _ := os.ReadFile(counter)
+	return strings.Count(string(b), "x")
+}
+
+func stubObjects(n int) []Object {
+	var objs []Object
+	for i := 0; i < n; i++ {
+		objs = append(objs, Object{Type: "kloudfuse_folder", ID: fmt.Sprintf("f%02d", i), Name: fmt.Sprintf("f%02d", i)})
+	}
+	return objs
+}
+
+// One error that every part of the set fails with, naming no object, stops
+// the search after a few plans instead of blaming each object.
+func TestIsolateFailuresSharedError(t *testing.T) {
+	bin, counter := stubTerraform(t, nil, "Invalid provider configuration")
+	dir := t.TempDir()
+	tf, err := newTerraform(dir, bin, Config{Log: os.Stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := isolateFailures(context.Background(), tf, stubObjects(64),
+		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
+	if err == nil || !strings.Contains(err.Error(), "fails the same way for every part") {
+		t.Fatalf("found %v, err %v", found, err)
+	}
+	if n := plans(t, counter); n > 5 {
+		t.Errorf("%d plans, want at most 5", n)
+	}
+}
+
+// Objects that fail on their own, with the same message, are still each
+// found: they don't fail every part.
+func TestIsolateFailuresSameMessage(t *testing.T) {
+	bin, counter := stubTerraform(t, []string{"f03", "f40"}, "Duplicate Set Element")
+	dir := t.TempDir()
+	tf, err := newTerraform(dir, bin, Config{Log: os.Stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := isolateFailures(context.Background(), tf, stubObjects(64),
+		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 2 || found["kloudfuse_folder.f03"] == "" || found["kloudfuse_folder.f40"] == "" {
+		t.Errorf("found %v", found)
+	}
+	if n := plans(t, counter); n > 40 {
+		t.Errorf("%d plans", n)
+	}
+	t.Logf("%d plans", plans(t, counter))
+}
