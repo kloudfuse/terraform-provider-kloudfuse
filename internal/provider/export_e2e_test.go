@@ -491,6 +491,9 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 	t.Helper()
 	f.setPolicy(client.Policy{Name: "readers", Scope: &client.PolicyScope{Type: "all",
 		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs"}}}})
+	// Saved elsewhere with a stream named twice: it exports, once.
+	f.setPolicy(client.Policy{Name: "repeats", Scope: &client.PolicyScope{Type: "all",
+		Filters: []client.PolicyFilter{{Key: "kf_stream", Op: "=~", Value: "logs|metrics|logs"}}}})
 	f.createTeam("payments", "payments@example.com")
 	f.addUser("Ana@example.com")
 	f.addTeamMember("payments", "ana@example.com", "Member")
@@ -621,6 +624,7 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 		access: {
 			"members = [kloudfuse_user.ana_example_com.email]",
 			"policies = [kloudfuse_policy.readers.name]",
+			`streams = ["logs", "metrics"]`,
 			"service_account = kloudfuse_service_account.aci.name",
 			"entity_name = kloudfuse_team.payments.name",
 			"entity_name = kloudfuse_user.ana_example_com.email",
