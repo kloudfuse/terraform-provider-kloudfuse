@@ -507,6 +507,7 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 	}
 
 	out := map[string]string{}
+	planned := 0
 	var walk func(set []Object, r result) error
 	walk = func(set []Object, r result) error {
 		if !r.failed {
@@ -520,6 +521,15 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		}
 		half := len(set) / 2
 		for _, part := range [][]Object{set[:half], set[half:]} {
+			// Many failures that name no object take about two plans each
+			// to find; past the budget, stop with what they say rather than
+			// run plans for hours against the install.
+			if planned >= searchBudget {
+				return fmt.Errorf("gave up looking for the failing %s imports after %d plans: %d found so far, and "+
+					"more fail with errors that name no object: %s. Leave the type out with --exclude '%s.*', or "+
+					"fix what the error describes, and run again", set[0].Type, planned, len(out), strings.Join(append(r.general, mapValues(r.byAddr)...), "; "), set[0].Type)
+			}
+			planned++
 			pr, err := gen(part)
 			if err != nil {
 				return err
@@ -546,6 +556,11 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 	}
 	return out, nil
 }
+
+// searchBudget is how many plans isolateFailures runs looking for failing
+// objects before it gives up: about the cost of finding 15 failures among
+// 1,000 objects, far more than the one or two a search usually finds.
+const searchBudget = 300
 
 // mapValues returns m's values in key order.
 func mapValues(m map[string]string) []string {
