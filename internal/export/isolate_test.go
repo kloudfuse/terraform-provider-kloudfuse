@@ -72,8 +72,10 @@ func TestIsolateFailuresSharedError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "fails the same way for every part") {
 		t.Fatalf("found %v, err %v", found, err)
 	}
-	if n := plans(t, counter); n > 5 {
-		t.Errorf("%d plans, want at most 5", n)
+	// The whole set, its quarters, then four parts at each level of the
+	// first quarter down to one object: 1 + 4 + 4 + 4 for 64.
+	if n := plans(t, counter); n > 16 {
+		t.Errorf("%d plans, want at most 16", n)
 	}
 }
 
@@ -96,6 +98,26 @@ func TestIsolateFailuresSameMessage(t *testing.T) {
 	}
 	if n := plans(t, counter); n > 40 {
 		t.Errorf("%d plans", n)
+	}
+	t.Logf("%d plans", plans(t, counter))
+}
+
+// One object with the same error in each quarter isn't a shared failure:
+// each is found.
+func TestIsolateFailuresOnePerQuarter(t *testing.T) {
+	bin, counter := stubTerraform(t, []string{"f05", "f20", "f37", "f60"}, "Duplicate Set Element")
+	dir := t.TempDir()
+	tf, err := newTerraform(dir, bin, Config{Log: os.Stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := isolateFailures(context.Background(), tf, stubObjects(64),
+		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 4 {
+		t.Errorf("found %v", found)
 	}
 	t.Logf("%d plans", plans(t, counter))
 }
