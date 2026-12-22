@@ -23,6 +23,10 @@ func stubTerraform(t *testing.T, bad []string, msg string) (bin, counter string)
 	switch {
 	case len(bad) == 1 && bad[0] == "*always*":
 		match = "true"
+	case len(bad) == 1 && bad[0] == "*bare*":
+		// Fails as terraform does when it can't run at all: no JSON
+		// diagnostic, a message on stderr.
+		match = "echo 'Error: Failed to load plugin schemas' >&2; exit 1; true"
 	case len(bad) > 0:
 		var alts []string
 		for _, id := range bad {
@@ -85,6 +89,27 @@ func TestIsolateFailuresConfigError(t *testing.T) {
 		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
 	if err == nil || !strings.Contains(err.Error(), "fails even with no imports") || len(found) != 0 {
 		t.Fatalf("found %v, err %v", found, err)
+	}
+	if n := plans(t, counter); n != 1 {
+		t.Errorf("%d plans, want 1", n)
+	}
+}
+
+// A plan with no imports that fails without a diagnostic reports
+// terraform's own error, after that one plan.
+func TestIsolateFailuresBareError(t *testing.T) {
+	t.Parallel()
+	bin, counter := stubTerraform(t, []string{"*bare*"}, "")
+	dir := t.TempDir()
+	tf, err := newTerraform(dir, bin, Config{Log: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = isolateFailures(context.Background(), tf, stubObjects(),
+		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
+	if err == nil || !strings.Contains(err.Error(), "with no imports failed") ||
+		!strings.Contains(err.Error(), "Failed to load plugin schemas") {
+		t.Fatalf("err = %v", err)
 	}
 	if n := plans(t, counter); n != 1 {
 		t.Errorf("%d plans, want 1", n)
