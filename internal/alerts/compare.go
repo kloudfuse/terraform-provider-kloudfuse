@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -82,6 +85,10 @@ func Diff(expected, actual Rule) []string {
 		em, am := normalizeJSON(e.Model), normalizeJSON(a.Model)
 		emap, _ := em.(map[string]any)
 		amap, _ := am.(map[string]any)
+		if equivalentThreshold(emap, amap) {
+			continue
+		}
+		emap, amap = equivalentModels(emap, amap)
 		for _, k := range sortedKeys(emap) {
 			ev, av := emap[k], amap[k]
 			if k == "expr" && graphqlRuleTypes[expected.Annotations["ruleType"]] {
@@ -195,10 +202,45 @@ func withoutCreated(m map[string]string) map[string]string {
 	return out
 }
 
-// sameAnnotations compares annotations without the created stamp, and the
-// warning's contact points as a set.
+// editorStateAnnotations are annotations an older editor wrote that don't
+// change what the alert evaluates or who it notifies: the notification
+// link, whose template changed over editor releases, and every. Rewriting
+// the rule brings them up to date.
+var editorStateAnnotations = map[string]bool{
+	"every":            true, // firebird wrote it until 2026-10 (#1053)
+	KfSourceAnnotation: true,
+}
+
+// extraDataIsFormState are the rule types whose extraData annotation is
+// only the editor's form state: their query is the rule's own. For the
+// others (APM, events, RUM, traces) it holds the query, so it's compared.
+var extraDataIsFormState = map[string]bool{"logs": true, "metrics": true}
+
+// emptyMeansAbsent are annotations an editor stores as "" where the provider
+// writes none.
+var emptyMeansAbsent = map[string]bool{"summary": true, "description": true, "runbook_url": true, "defaultZero": true}
+
+// sameAnnotations compares annotations without the created stamp and the
+// editor's own state, an empty value as none, and the warning's contact
+// points as a set.
 func sameAnnotations(a, b map[string]string) bool {
-	a, b = withoutCreated(a), withoutCreated(b)
+	// An older editor version this package reads isn't a difference; an
+	// unknown one is, since that editor may store the query differently.
+	ignoreVersion := contains(KnownAlertVersions, b["kfuseAlertVersion"])
+	formState := extraDataIsFormState[a["ruleType"]] && a["ruleType"] == b["ruleType"]
+	clean := func(m map[string]string) map[string]string {
+		out := map[string]string{}
+		for k, v := range withoutCreated(m) {
+			switch {
+			case editorStateAnnotations[k], emptyMeansAbsent[k] && v == "",
+				k == "kfuseAlertVersion" && ignoreVersion, k == "extraData" && formState:
+				continue
+			}
+			out[k] = v
+		}
+		return out
+	}
+	a, b = clean(a), clean(b)
 	if len(a) != len(b) {
 		return false
 	}
@@ -243,4 +285,78 @@ func normalizeJSON(v any) any {
 	var out any
 	_ = json.Unmarshal(b, &out)
 	return out
+}
+
+// thresholdMathRE reads an older editor's condition, a math node comparing
+// the reduced series B with a number.
+var thresholdMathRE = regexp.MustCompile(`^\s*\$B\s*(>=|<=|>|<)\s*(-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$`)
+
+var mathOperator = map[string]string{">": OpGT, "<": OpLT, ">=": OpGTE, "<=": OpLTE}
+
+// equivalentThreshold reports whether actual is an older editor's math
+// condition ("$B > 90") that fires exactly when expected, the threshold node
+// the provider writes for it, does: same operator and value, and no
+// recovery threshold, which a math node can't express.
+func equivalentThreshold(expected, actual map[string]any) bool {
+	if expected["type"] != "threshold" || actual["type"] != "math" || expected["expression"] != "B" {
+		return false
+	}
+	conds, _ := expected["conditions"].([]any)
+	if len(conds) != 1 {
+		return false
+	}
+	c, _ := conds[0].(map[string]any)
+	if _, ok := c["unloadEvaluator"]; ok {
+		return false
+	}
+	ev, _ := c["evaluator"].(map[string]any)
+	params, _ := ev["params"].([]any)
+	if len(params) != 1 {
+		return false
+	}
+	want, _ := params[0].(float64)
+	expr, _ := actual["expression"].(string)
+	m := thresholdMathRE.FindStringSubmatch(expr)
+	if m == nil {
+		return false
+	}
+	got, err := strconv.ParseFloat(m[2], 64)
+	return err == nil && got == want && mathOperator[m[1]] == ev["type"]
+}
+
+// equivalentModels returns copies of a query model pair with the
+// differences that change nothing taken out: a conditions list on a node
+// that doesn't use it (only threshold and classic conditions nodes do), a
+// datasource stored without its uid but of the same type, hide unset
+// rather than false, and whitespace in a math expression.
+func equivalentModels(expected, actual map[string]any) (map[string]any, map[string]any) {
+	e, a := map[string]any{}, map[string]any{}
+	for k, v := range expected {
+		e[k] = v
+	}
+	for k, v := range actual {
+		a[k] = v
+	}
+	if t := e["type"]; t != "threshold" && t != "classic_conditions" {
+		delete(e, "conditions")
+		delete(a, "conditions")
+	}
+	if ed, ok := e["datasource"].(map[string]any); ok {
+		if ad, ok := a["datasource"].(map[string]any); ok {
+			if _, has := ad["uid"]; !has && ad["type"] == ed["type"] {
+				a["datasource"] = ed
+			}
+		}
+	}
+	if e["hide"] == false && a["hide"] == nil {
+		a["hide"] = false
+	}
+	if e["type"] == "math" {
+		es, _ := e["expression"].(string)
+		as, _ := a["expression"].(string)
+		if strings.Join(strings.Fields(es), "") == strings.Join(strings.Fields(as), "") {
+			a["expression"] = es
+		}
+	}
+	return e, a
 }
