@@ -549,7 +549,8 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 // searchBudget is how many plans isolateFailures runs looking for failing
 // objects before it gives up: about the cost of finding 15 failures among
 // 1,000 objects, far more than the one or two a search usually finds.
-const searchBudget = 300
+// (A variable so tests can make it small.)
+var searchBudget = 300
 
 // mapValues returns m's values in key order.
 func mapValues(m map[string]string) []string {

@@ -67,6 +67,7 @@ func stubObjects() []Object {
 // An error a plan with no imports also fails with is the configuration's:
 // the run stops after one plan, blaming no object.
 func TestIsolateFailuresConfigError(t *testing.T) {
+	t.Parallel()
 	bin, counter := stubTerraform(t, []string{"*always*"}, "Invalid provider configuration")
 	dir := t.TempDir()
 	tf, err := newTerraform(dir, bin, Config{Log: os.Stderr})
@@ -86,6 +87,7 @@ func TestIsolateFailuresConfigError(t *testing.T) {
 // Objects that all fail the same way are each found, however they sit:
 // no arrangement of them passes for a shared error.
 func TestIsolateFailuresArrangements(t *testing.T) {
+	t.Parallel()
 	ids := func(nums ...int) []string {
 		var out []string
 		for _, n := range nums {
@@ -109,6 +111,7 @@ func TestIsolateFailuresArrangements(t *testing.T) {
 		"spread through quarters": ids(perQuarter...),
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			bin, counter := stubTerraform(t, bad, "Duplicate Set Element")
 			dir := t.TempDir()
 			tf, err := newTerraform(dir, bin, Config{Log: io.Discard})
@@ -141,6 +144,7 @@ func TestIsolateFailuresArrangements(t *testing.T) {
 // Objects that fail on their own, with the same message, are still each
 // found: they don't fail every part.
 func TestIsolateFailuresSameMessage(t *testing.T) {
+	t.Parallel()
 	bin, counter := stubTerraform(t, []string{"f03", "f40"}, "Duplicate Set Element")
 	dir := t.TempDir()
 	tf, err := newTerraform(dir, bin, Config{Log: os.Stderr})
@@ -164,6 +168,9 @@ func TestIsolateFailuresSameMessage(t *testing.T) {
 // Past the budget the search stops, saying what the failures say, instead
 // of running plans for hours.
 func TestIsolateFailuresBudget(t *testing.T) {
+	// Not parallel: it lowers the budget the other tests use.
+	defer func(b int) { searchBudget = b }(searchBudget)
+	searchBudget = 40
 	var objs []Object
 	for i := 0; i < searchBudget; i++ {
 		objs = append(objs, Object{Type: "kloudfuse_dashboard", ID: fmt.Sprintf("d%03d", i), Name: fmt.Sprintf("d%03d", i)})
