@@ -236,15 +236,39 @@ func TestExport_EndToEnd(t *testing.T) {
 			t.Errorf("imports.tf lacks %q:\n%s", want, imports)
 		}
 	}
-	resources := run.file(t, "resources.tf")
-	for _, want := range []string{
-		`resource "kloudfuse_folder" "sre"`,
-		`resource "kloudfuse_dashboard" "errors_2"`,
-		`resource "kloudfuse_contact_point" "pager_duty"`,
+	// Tidied: one file per area, references instead of IDs, JSON in files,
+	// and no null or default attributes.
+	if _, err := os.Stat(filepath.Join(run.dir, "resources.tf")); !os.IsNotExist(err) {
+		t.Errorf("resources.tf should be split into area files: %v", err)
+	}
+	folders := run.file(t, "folders.tf")
+	dashboards := run.file(t, "dashboards.tf")
+	alerting := run.file(t, "alerting.tf")
+	for file, wants := range map[string][]string{
+		folders: {`resource "kloudfuse_folder" "sre" {`, `title = "SRE"`},
+		dashboards: {
+			`resource "kloudfuse_dashboard" "errors_2" {`,
+			`config_json = file("${path.module}/dashboards/errors_2.json")`,
+			"folder = kloudfuse_folder.sre.uid",
+			"folder = kloudfuse_folder.payments.uid",
+		},
+		alerting: {`resource "kloudfuse_contact_point" "pager_duty" {`, `uid = "pager-1"`},
 	} {
-		if !strings.Contains(resources, want) {
-			t.Errorf("resources.tf lacks %q:\n%s", want, resources)
+		for _, want := range wants {
+			if !strings.Contains(file, want) {
+				t.Errorf("lacks %q:\n%s", want, file)
+			}
 		}
+	}
+	for _, file := range []string{folders, dashboards, alerting} {
+		for _, unwanted := range []string{"= null", "__generated__", "overwrite", "mute_timings = []", "disable_resolve_message = false"} {
+			if strings.Contains(file, unwanted) {
+				t.Errorf("has %q:\n%s", unwanted, file)
+			}
+		}
+	}
+	if j := run.file(t, filepath.Join("dashboards", "errors_2.json")); !strings.Contains(j, `"uid":"sre-errors"`) {
+		t.Errorf("dashboards/errors_2.json: %s", j)
 	}
 	provider := run.file(t, "provider.tf")
 	if !strings.Contains(provider, `source = "kloudfuse/kloudfuse"`) || strings.Contains(provider, "version") {
@@ -305,6 +329,31 @@ func TestExport_Filters(t *testing.T) {
 		}
 		if report := run.file(t, "REPORT.md"); !strings.Contains(report, "| `kloudfuse_folder` | gone | It's in the IDs file") {
 			t.Errorf("REPORT.md should report the missing folder:\n%s", report)
+		}
+	})
+
+	t.Run("folder", func(t *testing.T) {
+		run := runExport(t, f, "--folder", "SRE")
+		if run.code != 0 {
+			t.Fatalf("exit %d\n%s", run.code, run.stderr)
+		}
+		imports := run.file(t, "imports.tf")
+		if strings.Count(imports, "import {") != 2 || !strings.Contains(imports, `id = "sre"`) || !strings.Contains(imports, `id = "sre-errors"`) {
+			t.Errorf("want the SRE folder and its dashboard only:\n%s", imports)
+		}
+		// Only folders were requested, so the dashboard references its folder.
+		if d := run.file(t, "dashboards.tf"); !strings.Contains(d, "kloudfuse_folder.sre.uid") {
+			t.Errorf("dashboards.tf:\n%s", d)
+		}
+		// An unknown folder fails before --clobber empties the directory.
+		cmd := exec.Command(filepath.Join(exportBins(t), "kloudfuse-tf-export"), "--output-dir", run.dir, "--clobber", "--folder", "Nope")
+		cmd.Env = append(os.Environ(), "KLOUDFUSE_URL="+f.URL(), "KLOUDFUSE_TOKEN=test-token")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), `no folder has the uid or path "Nope"`) {
+			t.Errorf("an unknown folder should fail, got %v:\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(run.dir, "imports.tf")); err != nil {
+			t.Errorf("the failed run emptied the output directory: %v", err)
 		}
 	})
 
@@ -443,5 +492,38 @@ func TestExport_ImportFailure(t *testing.T) {
 		if !strings.Contains(report, want) {
 			t.Errorf("REPORT.md lacks %q:\n%s", want, report)
 		}
+	}
+}
+
+// A nested folder refers to its parent; a reference whose target isn't
+// exported stays a literal; --folder combines with --include.
+func TestExport_FolderReferences(t *testing.T) {
+	f := newFakeUMS(t)
+	seedExportFixtures(f)
+	f.addFolder("sre-oncall", "On-call")
+	f.mu.Lock()
+	f.folders["sre-oncall"].ParentUID = "sre"
+	f.mu.Unlock()
+
+	run := runExport(t, f, "--include", "kloudfuse_folder.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s", run.code, run.stderr)
+	}
+	if folders := run.file(t, "folders.tf"); !strings.Contains(folders, "parent_folder_uid = kloudfuse_folder.sre.uid") {
+		t.Errorf("the nested folder should refer to its parent:\n%s", folders)
+	}
+
+	// Only SRE's dashboards: the folder isn't exported, so the dashboard
+	// keeps its folder uid as a literal.
+	run = runExport(t, f, "--folder", "sre", "--include", "kloudfuse_dashboard.*")
+	if run.code != 0 {
+		t.Fatalf("exit %d\n%s", run.code, run.stderr)
+	}
+	imports := run.file(t, "imports.tf")
+	if strings.Count(imports, "import {") != 1 || !strings.Contains(imports, `id = "sre-errors"`) {
+		t.Errorf("want SRE's one dashboard:\n%s", imports)
+	}
+	if d := run.file(t, "dashboards.tf"); !strings.Contains(d, `folder = "sre"`) {
+		t.Errorf("the unexported folder should stay a literal:\n%s", d)
 	}
 }

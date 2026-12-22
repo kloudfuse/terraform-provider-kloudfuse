@@ -133,7 +133,10 @@ func Run(ctx context.Context, cfg Config) (res *Result, err error) {
 	}
 	res = &Result{Exported: map[string]int{}}
 
-	objs, listingFailed := discover(ctx, cfg, res)
+	objs, listingFailed, err := discover(ctx, cfg, res)
+	if err != nil {
+		return nil, err
+	}
 	if len(objs) == 0 {
 		// Nothing to write: the directory stays as it was (a previous export
 		// isn't replaced by an empty one), and the problems go to the log
@@ -221,6 +224,11 @@ func Run(ctx context.Context, cfg Config) (res *Result, err error) {
 	}
 	if err := keepStoredStrings(filepath.Join(dir, resourcesFile), planned); err != nil {
 		return res, err
+	}
+
+	logf(cfg, "Tidying the configuration.")
+	if err := tidy(dir, objs, kept, planned); err != nil {
+		return res, fmt.Errorf("tidying the configuration: %w", err)
 	}
 
 	if !cfg.SkipVerify {

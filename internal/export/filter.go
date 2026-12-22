@@ -19,6 +19,9 @@ type Filter struct {
 	// IDs, when set, limits the export to exactly these objects: resource
 	// type → import IDs.
 	IDs map[string][]string
+	// Folders, when set, limits the export to these folders, their
+	// subfolders, and the objects in them, by folder uid or title path.
+	Folders []string
 }
 
 func (f Filter) validate() error {
@@ -104,7 +107,7 @@ func matchOne(p, typ, name, id string) bool {
 
 // narrows says whether the filter picks less than everything.
 func (f Filter) narrows() bool {
-	return len(f.Include) > 0 || len(f.Exclude) > 0 || f.IDs != nil
+	return len(f.Include) > 0 || len(f.Exclude) > 0 || f.IDs != nil || len(f.Folders) > 0
 }
 
 // unmatchedPatterns returns the --include patterns that match no listed

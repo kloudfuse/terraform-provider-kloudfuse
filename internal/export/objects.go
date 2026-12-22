@@ -20,6 +20,10 @@ type Object struct {
 	Label string
 	// Name is the resource name in its address, set by assignNames.
 	Name string
+	// Folder is the uid of the folder the object is in: a dashboard's, or a
+	// nested folder's parent. Empty for the General folder, a top-level
+	// folder, and objects outside folders.
+	Folder string
 	// Skip, when set, says why the object can't be exported; it goes in the
 	// report instead.
 	Skip string
@@ -33,6 +37,8 @@ func (o Object) address() string { return o.Type + "." + o.Name }
 // lister lists every object of one resource type.
 type lister struct {
 	typ string
+	// file is the file its resource blocks go in, one per area.
+	file string
 	// list returns every object, with Skip set on those it can't export.
 	list func(ctx context.Context, c *client.Client) ([]Object, error)
 }
@@ -40,9 +46,9 @@ type lister struct {
 // listers covers the resource types the exporter supports, in the order
 // their objects depend on each other.
 var listers = []lister{
-	{typ: "kloudfuse_folder", list: listFolders},
-	{typ: "kloudfuse_dashboard", list: listDashboards},
-	{typ: "kloudfuse_contact_point", list: listContactPoints},
+	{typ: "kloudfuse_folder", file: "folders.tf", list: listFolders},
+	{typ: "kloudfuse_dashboard", file: "dashboards.tf", list: listDashboards},
+	{typ: "kloudfuse_contact_point", file: "alerting.tf", list: listContactPoints},
 }
 
 // SupportedTypes returns the resource types the exporter can list.
@@ -61,7 +67,7 @@ func listFolders(ctx context.Context, c *client.Client) ([]Object, error) {
 	}
 	out := make([]Object, 0, len(hits))
 	for _, h := range hits {
-		out = append(out, Object{Type: "kloudfuse_folder", ID: h.UID, Label: h.Title})
+		out = append(out, Object{Type: "kloudfuse_folder", ID: h.UID, Label: h.Title, Folder: h.FolderUID})
 	}
 	return out, nil
 }
@@ -73,7 +79,7 @@ func listDashboards(ctx context.Context, c *client.Client) ([]Object, error) {
 	}
 	out := make([]Object, 0, len(hits))
 	for _, h := range hits {
-		out = append(out, Object{Type: "kloudfuse_dashboard", ID: h.UID, Label: h.Title})
+		out = append(out, Object{Type: "kloudfuse_dashboard", ID: h.UID, Label: h.Title, Folder: h.FolderUID})
 	}
 	return out, nil
 }
@@ -128,8 +134,8 @@ func nestedSecrets(settings map[string]any, prefix string) []string {
 // discover runs the listers the filter needs and returns the objects it
 // picks, and whether any lister failed. Picked objects that can't be
 // exported, and a lister's error, are reported; the other types still
-// export.
-func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool) {
+// export. A --folder that can't be resolved is an error.
+func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool, error) {
 	var all []Object
 	listed := map[string]bool{}
 	failed := false
@@ -150,6 +156,10 @@ func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool) {
 	}
 	// Names first, so the filter can match them.
 	assignNames(all)
+	inFolders, err := folderSet(ctx, cfg, all)
+	if err != nil {
+		return nil, failed, fmt.Errorf("--folder: %w", err)
+	}
 	var picked []Object
 	for _, o := range all {
 		if !cfg.Filter.wants(o.Type, o.Name, o.ID) {
@@ -159,6 +169,9 @@ func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool) {
 				res.Problems = append(res.Problems, Problem{Kind: NotExported, Type: o.Type, Object: o.Label,
 					Detail: "It's in the IDs file, but --include or --exclude leaves it out."})
 			}
+			continue
+		}
+		if inFolders != nil && !inFolders.contains(o) {
 			continue
 		}
 		if o.Skip != "" {
@@ -182,7 +195,7 @@ func discover(ctx context.Context, cfg Config, res *Result) ([]Object, bool) {
 		res.Problems = append(res.Problems, Problem{Kind: NeedsAttention, Type: strings.SplitN(p, ".", 2)[0],
 			Object: p, Detail: "This --include pattern matched no object."})
 	}
-	return picked, failed
+	return picked, failed, nil
 }
 
 // assignNames gives each object a resource name made from its label: lower
@@ -233,6 +246,16 @@ func cleanName(s string) string {
 	return strings.TrimSuffix(b.String(), "_")
 }
 
+// areaFile returns the file a resource type's blocks go in.
+func areaFile(typ string) string {
+	for _, l := range listers {
+		if l.typ == typ {
+			return l.file
+		}
+	}
+	return "other.tf"
+}
+
 func typeOrder(typ string) int {
 	for i, l := range listers {
 		if l.typ == typ {
@@ -263,4 +286,92 @@ func attentionNotes(objs []Object, kept map[string]bool) []Problem {
 		}
 	}
 	return out
+}
+
+// folders is a set of folder uids.
+type folders map[string]bool
+
+// contains says whether o is one of the folders or in one of them. Objects
+// outside folders aren't.
+func (f folders) contains(o Object) bool {
+	if o.Type == "kloudfuse_folder" && f[o.ID] {
+		return true
+	}
+	return o.Folder != "" && f[o.Folder]
+}
+
+// folderSet resolves --folder: each value is a folder uid or its title path
+// ("Team/On-call"), and its subfolders count too. It returns nil without
+// --folder. The folders are listed even when they aren't being exported.
+func folderSet(ctx context.Context, cfg Config, listed []Object) (folders, error) {
+	if len(cfg.Filter.Folders) == 0 {
+		return nil, nil
+	}
+	var all []Object
+	for _, o := range listed {
+		if o.Type == "kloudfuse_folder" {
+			all = append(all, o)
+		}
+	}
+	// List them here when they weren't, or their listing failed, so a
+	// failure shows the API's error, not "no folder".
+	if !cfg.Filter.wantsType("kloudfuse_folder") || len(all) == 0 {
+		var err error
+		if all, err = listFolders(ctx, cfg.Client); err != nil {
+			return nil, fmt.Errorf("listing folders: %w", err)
+		}
+	}
+	byUID := map[string]Object{}
+	children := map[string][]string{}
+	for _, o := range all {
+		byUID[o.ID] = o
+		children[o.Folder] = append(children[o.Folder], o.ID)
+	}
+	path := func(uid string) string {
+		var parts []string
+		for seen := map[string]bool{}; uid != "" && !seen[uid]; uid = byUID[uid].Folder {
+			seen[uid] = true
+			parts = append([]string{byUID[uid].Label}, parts...)
+		}
+		return strings.Join(parts, "/")
+	}
+	out := folders{}
+	var add func(uid string)
+	add = func(uid string) {
+		if out[uid] {
+			return
+		}
+		out[uid] = true
+		for _, c := range children[uid] {
+			add(c)
+		}
+	}
+	for _, want := range cfg.Filter.Folders {
+		want = strings.TrimSpace(want)
+		// A uid, exactly, names one folder.
+		if _, ok := byUID[want]; ok {
+			add(want)
+			continue
+		}
+		// Otherwise a title path, without regard to case. Titles can contain
+		// "/", so a path can name more than one folder: that's an error.
+		trimmed := strings.Trim(want, "/")
+		var matches []string
+		for _, o := range all {
+			if strings.EqualFold(path(o.ID), trimmed) {
+				matches = append(matches, o.ID)
+			}
+		}
+		switch len(matches) {
+		case 0:
+			return nil, fmt.Errorf("no folder has the uid or path %q", want)
+		case 1:
+			add(matches[0])
+		default:
+			sort.Strings(matches)
+			return nil, fmt.Errorf("the path %q names more than one folder (uids %s): pass a uid instead",
+				want, strings.Join(matches, ", "))
+		}
+	}
+	return out, nil
 }
