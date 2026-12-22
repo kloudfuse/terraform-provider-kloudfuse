@@ -225,6 +225,27 @@ func TestCheckDirInUse(t *testing.T) {
 			t.Errorf("got %v", err)
 		}
 	})
+	t.Run("backend in JSON", func(t *testing.T) {
+		dir := export(t)
+		write(t, filepath.Join(dir, "backend.tf.json"), `{"terraform": {"backend": {"s3": {"bucket": "b"}}}}`)
+		if _, err := checkDir(dir, true); err == nil || !strings.Contains(err.Error(), "configures a backend") {
+			t.Errorf("got %v", err)
+		}
+	})
+	t.Run("unreadable configuration", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("root reads any file")
+		}
+		dir := export(t)
+		p := filepath.Join(dir, "backend.tf")
+		write(t, p, "x")
+		if err := os.Chmod(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkDir(dir, true); err == nil || !strings.Contains(err.Error(), "can't be read") {
+			t.Errorf("got %v", err)
+		}
+	})
 	t.Run("initialized remote backend", func(t *testing.T) {
 		dir := export(t)
 		if err := os.Mkdir(filepath.Join(dir, ".terraform"), 0o755); err != nil {
