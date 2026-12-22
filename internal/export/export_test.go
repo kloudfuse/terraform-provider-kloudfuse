@@ -160,7 +160,16 @@ func TestUnexpectedChanges(t *testing.T) {
 			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, &tfjson.Importing{ID: n}))
 	}
 	rewrites["h"] = []string{`ruleGroup: want "tf_h", have "sre"`, `data[0].model.expr: want "a", have "b"`}
+	// A step that changes too is expected, with its own note.
+	plan.ResourceChanges = append(plan.ResourceChanges, change("kloudfuse_alert.j", "kloudfuse_alert", update,
+		map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, &tfjson.Importing{ID: "j"}))
+	rewrites["j"] = []string{`ruleGroup: want "tf_j", have "sre"`, `data[0].model.interval: want "20s", have "15s"`}
 	got := unexpectedChanges(plan, rewrites)
+	for _, p := range got {
+		if p.Object == "kloudfuse_alert.j" && !strings.Contains(p.Detail, "query step also changes") {
+			t.Errorf("j's note doesn't mention the step: %s", p.Detail)
+		}
+	}
 	var summary []string
 	for _, p := range got {
 		kind := map[ProblemKind]string{PlanChange: "change", NeedsAttention: "attention"}[p.Kind]
@@ -175,6 +184,7 @@ func TestUnexpectedChanges(t *testing.T) {
 		"attention 4 objects, such as kloudfuse_alert.g1: An alert made in the alert edi",
 		"change kloudfuse_alert.h: The first apply rewrites this ",
 		"change kloudfuse_alert.i: The plan changes in_sync, and ",
+		"attention kloudfuse_alert.j: An alert made in the alert edi",
 	}
 	if !reflect.DeepEqual(summary, want) {
 		t.Errorf("got\n%s\nwant\n%s", strings.Join(summary, "\n"), strings.Join(want, "\n"))
