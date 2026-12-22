@@ -229,6 +229,34 @@ func TestSLO_LatencyAndCustom(t *testing.T) {
 	})
 }
 
+// The editor's Metrics type is good over total events, as Custom.
+func TestSLO_Metrics(t *testing.T) {
+	ums := newFakeUMS(t)
+	config := sloConfig(ums.URL(), `
+  name               = "ingest_metrics"
+  type               = "Metrics"
+  good_events_query  = "sum(rate(kf_ingest_ok[{{.time_window}}]))"
+  total_events_query = "sum(rate(kf_ingest_total[{{.time_window}}]))"
+  objective          = 99.9
+`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: checkSLO(ums, func(slo *client.SLO, last map[string]any) error {
+					if last["type"] != "Metrics" || last["totalEventsSLIQuery"] != "sum(rate(kf_ingest_total[{{.time_window}}]))" {
+						return fmt.Errorf("sloParams = %v", last)
+					}
+					return nil
+				}),
+			},
+			{Config: config, PlanOnly: true},
+			{ResourceName: sloAddr, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 func TestSLO_Validation(t *testing.T) {
 	ums := newFakeUMS(t)
 	svc := `service = { name = "checkout", labels = {}, hash = "h" }`
@@ -246,7 +274,8 @@ func TestSLO_Validation(t *testing.T) {
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n annotations = { \"run-book\" = \"a\" }", `Invalid annotation key`},
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n annotations = { Kloudfuse_Source = \"a\" }", `Reserved annotation key`},
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 99\n time_window = 14", `value must be one of`},
-		{"name = \"x\"\n type = \"Metrics\"\n objective = 99", `value must be one of`},
+		{"name = \"x\"\n type = \"Metrics\"\n objective = 99", `A Metrics SLO needs good and total event SLI queries`},
+		{"name = \"x\"\n type = \"Ratio\"\n objective = 99", `value must be one of`},
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 0", `Invalid objective`},
 		{"name = \"x\"\n type = \"Availability\"\n " + svc + "\n objective = 100", `Invalid objective`},
 		{"name = \"Checkout latency\"\n type = \"Availability\"\n " + svc + "\n objective = 99", `letters, digits and underscores`},
