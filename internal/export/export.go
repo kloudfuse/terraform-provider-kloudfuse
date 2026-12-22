@@ -276,6 +276,10 @@ func checkDir(dir string, clobber bool) (string, error) {
 // backendBlock finds a backend or cloud block in a terraform block.
 var backendBlock = regexp.MustCompile(`(?m)^\s*(backend\s+"[^"]*"\s*\{|cloud\s*\{)`)
 
+// backendJSON finds a backend or cloud key in JSON configuration; it may
+// match where there's none (in a string), which only refuses --clobber.
+var backendJSON = regexp.MustCompile(`"(backend|cloud)"\s*:`)
+
 // inUse says why a previous export's directory mustn't be emptied, or "":
 // it's become a working configuration (a state with resources in it, a
 // backend that may hold one, or a git checkout), or it's a symbolic link,
@@ -289,9 +293,22 @@ func inUse(dir string) string {
 	}
 	// A backend or cloud block keeps the state elsewhere, so the local files
 	// say nothing about whether it was applied; the exporter writes neither.
-	if files, _ := filepath.Glob(filepath.Join(dir, "*.tf")); len(files) > 0 {
+	// A configuration file that can't be read counts as one that might.
+	for _, pattern := range []string{"*.tf", "*.tf.json"} {
+		files, err := filepath.Glob(filepath.Join(dir, pattern))
+		if err != nil {
+			return "its configuration files can't be listed: " + err.Error()
+		}
 		for _, f := range files {
-			if b, err := os.ReadFile(f); err == nil && backendBlock.Match(b) {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				return filepath.Base(f) + " can't be read, so it may configure a backend"
+			}
+			re := backendBlock
+			if strings.HasSuffix(f, ".json") {
+				re = backendJSON
+			}
+			if re.Match(b) {
 				return filepath.Base(f) + " configures a backend, which may hold its state"
 			}
 		}
@@ -479,11 +496,11 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		return true
 	}
 
-	// failsAllTheWay confirms that a failure every quarter shares isn't one
-	// bad object in each: it splits the first quarter in four again, down
-	// to single objects, and reports whether every part at every level
-	// fails the same way. Bad objects that happen to sit one per quarter
-	// stop sharing the failure within a split or two.
+	// failsAllTheWay confirms, for one quarter of a failure every quarter
+	// shares, that it isn't bad objects: it splits the quarter in four
+	// again, down to single objects, and reports whether every part at every
+	// level fails the same way. Bad objects stop sharing the failure within
+	// a split or two.
 	failsAllTheWay := func(set []Object, r result) (bool, error) {
 		for len(set) > 1 {
 			n := min(4, len(set))
@@ -508,8 +525,11 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 	}
 
 	out := map[string]string{}
-	var walk func(set []Object, r result) error
-	walk = func(set []Object, r result) error {
+	// top is set for a type's whole set: only there can a failure every
+	// part shares be the install's or the configuration's rather than
+	// objects'. Within a part, objects outside it may import fine.
+	var walk func(set []Object, r result, top bool) error
+	walk = func(set []Object, r result, top bool) error {
 		if !r.failed {
 			return nil
 		}
@@ -540,10 +560,18 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 				return err
 			}
 		}
-		if n == 4 && sameUnattributed(results) {
-			shared, err := failsAllTheWay(parts[0], results[0])
-			if err != nil {
-				return err
+		if top && n == 4 && sameUnattributed(results) {
+			// Every quarter, not only the first: a quarter of bad objects
+			// next to quarters with one each would otherwise look shared.
+			shared := true
+			for k := range parts {
+				var err error
+				if shared, err = failsAllTheWay(parts[k], results[k]); err != nil {
+					return err
+				}
+				if !shared {
+					break
+				}
 			}
 			if shared {
 				return fmt.Errorf("terraform plan -generate-config-out fails the same way for every part of the %s "+
@@ -552,7 +580,7 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 			}
 		}
 		for k, part := range parts {
-			if err := walk(part, results[k]); err != nil {
+			if err := walk(part, results[k], false); err != nil {
 				return err
 			}
 		}
@@ -568,7 +596,7 @@ func isolateFailures(ctx context.Context, tf *terraform, objs []Object, importsP
 		if err != nil {
 			return out, err
 		}
-		if err := walk(byType[typ], r); err != nil {
+		if err := walk(byType[typ], r, true); err != nil {
 			return out, err
 		}
 	}

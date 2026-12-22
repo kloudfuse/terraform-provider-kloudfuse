@@ -72,10 +72,10 @@ func TestIsolateFailuresSharedError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "fails the same way for every part") {
 		t.Fatalf("found %v, err %v", found, err)
 	}
-	// The whole set, its quarters, then four parts at each level of the
-	// first quarter down to one object: 1 + 4 + 4 + 4 for 64.
-	if n := plans(t, counter); n > 16 {
-		t.Errorf("%d plans, want at most 16", n)
+	// The whole set, its quarters, then four parts at each level of every
+	// quarter down to one object: 1 + 4 + 4×(4 + 4) for 64.
+	if n := plans(t, counter); n > 37 {
+		t.Errorf("%d plans, want at most 37", n)
 	}
 }
 
@@ -118,6 +118,31 @@ func TestIsolateFailuresOnePerQuarter(t *testing.T) {
 	}
 	if len(found) != 4 {
 		t.Errorf("found %v", found)
+	}
+	t.Logf("%d plans", plans(t, counter))
+}
+
+// A whole quarter of bad objects, next to quarters with one each, isn't a
+// shared failure: the others' good objects still export.
+func TestIsolateFailuresBadQuarter(t *testing.T) {
+	var bad []string
+	for i := 0; i < 16; i++ {
+		bad = append(bad, fmt.Sprintf("f%02d", i))
+	}
+	bad = append(bad, "f20", "f37", "f60")
+	bin, counter := stubTerraform(t, bad, "Duplicate Set Element")
+	dir := t.TempDir()
+	tf, err := newTerraform(dir, bin, Config{Log: os.Stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := isolateFailures(context.Background(), tf, stubObjects(64),
+		filepath.Join(dir, importsFile), filepath.Join(dir, resourcesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != len(bad) {
+		t.Errorf("found %d, want %d: %v", len(found), len(bad), found)
 	}
 	t.Logf("%d plans", plans(t, counter))
 }
