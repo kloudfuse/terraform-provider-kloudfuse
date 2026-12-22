@@ -251,6 +251,8 @@ func TestValidate_Combinations(t *testing.T) {
 		{"bad interval", Spec{Detection: Detection{Type: TypeForecast, Algorithm: ForecastSeasonal, Seasonality: Hourly, Interval: "1h"}, Condition: Condition{Threshold: f(1)}}, "hourly seasonal forecast offers"},
 		{"no threshold", Spec{}, "condition.threshold: required"},
 		{"bad query", Spec{Stream: Metrics{Query: "sum(rate(m[5m])"}, Condition: Condition{Threshold: f(1)}}, "doesn't parse"},
+		{"reserved annotation", Spec{Annotations: map[string]string{"summary": "x"}, Condition: Condition{Threshold: f(1)}}, `annotations: "summary" is reserved: the alert editor sets it from the alert's own settings; use summary`},
+		{"empty annotation key", Spec{Annotations: map[string]string{"": "x"}, Condition: Condition{Threshold: f(1)}}, "annotations: a key can't be empty"},
 		{"unshiftable change", Spec{Stream: Metrics{Query: "m offset $o"}, Detection: Detection{Type: TypeChange}, Condition: Condition{Threshold: f(1)}}, "can't add 1h to the offset $o"},
 	}
 	for _, c := range cases {
@@ -646,4 +648,48 @@ func deepCopyAny(v any) any {
 	var out any
 	_ = json.Unmarshal(b, &out)
 	return out
+}
+
+// Custom annotations, the ones the editor's Custom annotations field holds,
+// read back from a rule and are written again, on the warning rule too, so a
+// rule carrying them imports without drift.
+func TestImport_CustomAnnotations(t *testing.T) {
+	threshold := 90.0
+	spec := Spec{UID: "u", Title: "t", FolderUID: "f", Stream: Metrics{Query: "up"}, Window: "5m", EvaluateEvery: "1m",
+		NoDataState: "OK", ExecErrState: "Error",
+		Condition:   Condition{Operator: OpGT, Threshold: &threshold},
+		Warning:     &Warning{Threshold: 80},
+		Annotations: map[string]string{"impact": "checkout is degraded", "kube_namespace": "{{ .Labels.kube_namespace }}", "Alert1": ""}}
+	ds := Datasource{UID: "ds", Type: "prometheus", MinStepSecs: 15}
+	main, w, err := BuildRules(spec, ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []*Rule{&main, w} {
+		for k, v := range spec.Annotations {
+			if got, ok := r.Annotations[k]; !ok || got != v {
+				t.Errorf("rule %s: annotation %q = %q, want %q", r.UID, k, got, v)
+			}
+		}
+	}
+	read, err := FromRules(main, w, ReadOptions{IntervalSecs: 60, MinStepSecs: 15, DatasourceUID: "ds"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameStrings(read.Annotations, spec.Annotations) {
+		t.Errorf("read annotations %v, want %v", read.Annotations, spec.Annotations)
+	}
+	rebuilt, rw, err := BuildRules(read, ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := append(Diff(rebuilt, main), Diff(*rw, *w)...); len(d) > 0 {
+		t.Errorf("drift after a round trip: %v", d)
+	}
+	// The editor's own keys aren't custom annotations.
+	for k := range read.Annotations {
+		if ReservedAnnotations[k] {
+			t.Errorf("reserved annotation %q read as custom", k)
+		}
+	}
 }
