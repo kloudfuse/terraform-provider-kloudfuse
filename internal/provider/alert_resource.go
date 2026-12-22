@@ -1880,10 +1880,7 @@ func (r *AlertResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	state.InSync = types.BoolValue(len(drift) == 0)
 	switch {
 	case len(drift) > 0 && importing:
-		resp.Diagnostics.AddWarning("Imported alert will be rewritten by the next apply",
-			fmt.Sprintf("Alert %q isn't stored exactly as this provider writes it (%s). The first apply rewrites it, "+
-				"moving it and its warning rule into the rule group %q; an alert made in the alert editor always "+
-				"differs at least in its rule group.", uid, strings.Join(drift, "; "), alerts.GroupName(uid)))
+		resp.Diagnostics.AddWarning(ImportRewriteSummary, importRewriteDetail(uid, drift))
 	case len(drift) > 0:
 		resp.Diagnostics.AddWarning("Alert changed outside Terraform",
 			fmt.Sprintf("Alert %q differs from its configuration (%s). The next apply writes it back.", uid, strings.Join(drift, "; ")))
@@ -2101,4 +2098,49 @@ func (r *AlertResource) ImportState(ctx context.Context, req resource.ImportStat
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("uid"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+}
+
+// ImportRewriteSummary is the summary of the warning an import raises for an
+// alert not stored exactly as the provider writes it; ImportRewriteDrift
+// reads its detail.
+const ImportRewriteSummary = "Imported alert will be rewritten by the next apply"
+
+const (
+	importRewriteLead  = " isn't stored exactly as this provider writes it ("
+	importRewriteTrail = "). The first apply rewrites it"
+)
+
+func importRewriteDetail(uid string, drift []string) string {
+	return fmt.Sprintf("Alert %q"+importRewriteLead+"%s"+importRewriteTrail+", moving it and its warning rule "+
+		"into the rule group %q; an alert made in the alert editor always differs at least in its rule group.",
+		uid, strings.Join(drift, "; "), alerts.GroupName(uid))
+}
+
+// ImportRewriteDrift returns the alert uid an ImportRewriteSummary warning's
+// detail names, and what it says differs, one entry per difference; ok is
+// false when the detail isn't one. (Terraform gives the warning no resource
+// address, so the uid, which is the import ID, is how to match it.)
+func ImportRewriteDrift(detail string) (uid string, drift []string, ok bool) {
+	i := strings.Index(detail, importRewriteLead)
+	j := strings.LastIndex(detail, importRewriteTrail)
+	if i < 0 || j < i || !strings.HasPrefix(detail, "Alert ") {
+		return "", nil, false
+	}
+	uid, err := strconv.Unquote(detail[len("Alert "):i])
+	if err != nil {
+		return "", nil, false
+	}
+	return uid, strings.Split(detail[i+len(importRewriteLead):j], "; "), true
+}
+
+// ImportRewriteOnlyMoves reports whether drift, from ImportRewriteDrift, is
+// only the rule group: the difference every alert from the alert editor has,
+// which the first apply resolves by moving it, not by changing what it does.
+func ImportRewriteOnlyMoves(drift []string) bool {
+	for _, d := range drift {
+		if !strings.HasPrefix(d, "ruleGroup: ") {
+			return false
+		}
+	}
+	return len(drift) > 0
 }

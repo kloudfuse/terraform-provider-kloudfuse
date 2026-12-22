@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	tfjson "github.com/hashicorp/terraform-json"
 )
@@ -145,11 +147,20 @@ func TestUnexpectedChanges(t *testing.T) {
 		change("kloudfuse_dashboard.f", "kloudfuse_dashboard", update, map[string]any{"routed": false}, map[string]any{"routed": true}, imp),
 	}}
 	// The same note on more than three objects is one entry.
+	rewrites := map[string][]string{}
 	for _, n := range []string{"g1", "g2", "g3", "g4"} {
 		plan.ResourceChanges = append(plan.ResourceChanges, change("kloudfuse_alert."+n, "kloudfuse_alert", update,
-			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, imp))
+			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, &tfjson.Importing{ID: n}))
+		rewrites[n] = []string{`ruleGroup: want "tf_` + n + `", have "sre"`}
 	}
-	got := unexpectedChanges(plan)
+	// An alert that differs in more than its rule group is a plan change,
+	// with what differs; one the provider said nothing about is one too.
+	for _, n := range []string{"h", "i"} {
+		plan.ResourceChanges = append(plan.ResourceChanges, change("kloudfuse_alert."+n, "kloudfuse_alert", update,
+			map[string]any{"in_sync": false}, map[string]any{"in_sync": true}, &tfjson.Importing{ID: n}))
+	}
+	rewrites["h"] = []string{`ruleGroup: want "tf_h", have "sre"`, `data[0].model.expr: want "a", have "b"`}
+	got := unexpectedChanges(plan, rewrites)
 	var summary []string
 	for _, p := range got {
 		kind := map[ProblemKind]string{PlanChange: "change", NeedsAttention: "attention"}[p.Kind]
@@ -161,7 +172,9 @@ func TestUnexpectedChanges(t *testing.T) {
 		"change kloudfuse_folder.e: The plan would create it.",
 		// routed is expected only on contact points.
 		"change kloudfuse_dashboard.f: The plan changes routed.",
-		"attention 4 objects, such as kloudfuse_alert.g1: It isn't stored exactly as the",
+		"attention 4 objects, such as kloudfuse_alert.g1: An alert made in the alert edi",
+		"change kloudfuse_alert.h: The first apply rewrites this ",
+		"change kloudfuse_alert.i: The plan changes in_sync, and ",
 	}
 	if !reflect.DeepEqual(summary, want) {
 		t.Errorf("got\n%s\nwant\n%s", strings.Join(summary, "\n"), strings.Join(want, "\n"))
@@ -181,6 +194,59 @@ func TestPlanDiagnostics(t *testing.T) {
 	if !reflect.DeepEqual(general, []string{"Invalid provider configuration"}) {
 		t.Errorf("general = %v", general)
 	}
+}
+
+// --clobber leaves a previous export alone once it's in use: applied, under
+// git, or reached through a symbolic link.
+func TestCheckDirInUse(t *testing.T) {
+	export := func(t *testing.T) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "out")
+		if err := prepareDir(dir, false); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	write := func(t *testing.T, p, content string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("planned only", func(t *testing.T) {
+		dir := export(t)
+		write(t, filepath.Join(dir, "terraform.tfstate"), "") // what a plan leaves
+		if _, err := checkDir(dir, true); err != nil {
+			t.Errorf("an export that was only planned should be replaceable: %v", err)
+		}
+	})
+	t.Run("applied", func(t *testing.T) {
+		dir := export(t)
+		write(t, filepath.Join(dir, "terraform.tfstate"), `{"version":4,"resources":[{"type":"kloudfuse_folder"}]}`)
+		if _, err := checkDir(dir, true); err == nil || !strings.Contains(err.Error(), "holds Terraform state") {
+			t.Errorf("got %v", err)
+		}
+	})
+	t.Run("git", func(t *testing.T) {
+		dir := export(t)
+		if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkDir(dir, true); err == nil || !strings.Contains(err.Error(), "git checkout") {
+			t.Errorf("got %v", err)
+		}
+	})
+	t.Run("symlink", func(t *testing.T) {
+		dir := export(t)
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(dir, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkDir(link, true); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Errorf("got %v", err)
+		}
+	})
 }
 
 func TestPrepareDir(t *testing.T) {
@@ -303,14 +369,20 @@ func TestMentionedObject(t *testing.T) {
 
 func TestTransientError(t *testing.T) {
 	for msg, want := range map[string]bool{
-		"GET /grafana/api/dashboards/uid/x: 401: Unauthorized":       true,
-		"POST /config/graph/api: 503: Service Unavailable":           true,
-		"Get \"https://x\": context deadline exceeded":               true,
-		"reading response: unexpected EOF":                           true,
-		"Get \"https://x/api\": EOF":                                 true,
-		"write tcp 10.0.0.1:443: write: broken pipe":                 true,
-		"Unsupported alert rule: alert rule \"x\" has no annotation": false,
-		"Cannot import non-existent remote object":                   false,
+		"GET /grafana/api/dashboards/uid/x: 401: Unauthorized":                                         true,
+		"POST /config/graph/api: 503: Service Unavailable":                                             true,
+		"Get \"https://x\": context deadline exceeded":                                                 true,
+		"reading response: unexpected EOF":                                                             true,
+		"Get \"https://x/api\": EOF":                                                                   true,
+		"write tcp 10.0.0.1:443: write: broken pipe":                                                   true,
+		`Get "https://x": x509: certificate signed by unknown authority`:                               true,
+		`Get "https://x": net/http: request canceled (Client.Timeout exceeded while awaiting headers)`: true,
+		"dial tcp 10.0.0.1:443: connect: operation timed out":                                          true,
+		// An object's error that names one with such a word isn't the install's.
+		`Unsupported dashboard: "forbidden_requests" isn't one the editor wrote`:       false,
+		`Cannot import non-existent remote object kloudfuse_alert.unauthorized_logins`: false,
+		"Unsupported alert rule: alert rule \"x\" has no annotation":                   false,
+		"Cannot import non-existent remote object":                                     false,
 	} {
 		if got := transientError(nil, []string{msg}) != ""; got != want {
 			t.Errorf("%q: got %v", msg, got)
@@ -337,6 +409,10 @@ func TestSummarize(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("got %q, want it to contain %q", got, want)
 		}
+	}
+	// Cut by character, not byte.
+	if got := summarize([]string{strings.Repeat("é", 300)}); !utf8.ValidString(got) || !strings.Contains(got, strings.Repeat("é", 200)+"…") {
+		t.Errorf("got %q", got)
 	}
 	if got := summarize([]string{"one"}); got != "1 error doesn't name an object: one" {
 		t.Errorf("got %q", got)
@@ -456,5 +532,24 @@ func TestDiscoverSkipAndMissing(t *testing.T) {
 	ids := Filter{IDs: map[string][]string{"kloudfuse_dashboard": {"d1", "gone"}}, Exclude: []string{"kloudfuse_dashboard.errors"}}
 	if got := ids.missingIDs(all); !reflect.DeepEqual(got, [][2]string{{"kloudfuse_dashboard", "gone"}}) {
 		t.Errorf("an excluded ID was found, so only gone is missing: %v", got)
+	}
+}
+
+// A run that stopped on an error says so first, and doesn't tell anyone to
+// apply.
+func TestReportFailure(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{OutputDir: dir, now: func() time.Time { return time.Unix(0, 0) }}
+	res := &Result{Exported: map[string]int{"kloudfuse_folder": 2}, Failure: "terraform plan: GET /x: 401: the install's login page"}
+	if err := writeReport(cfg, res); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, reportFile))
+	report := string(b)
+	if !strings.Contains(report, "## The run failed") || !strings.Contains(report, "401: the install's login page") {
+		t.Errorf("report:\n%s", report)
+	}
+	if strings.Contains(report, "terraform apply") {
+		t.Errorf("a failed run's report says to apply:\n%s", report)
 	}
 }

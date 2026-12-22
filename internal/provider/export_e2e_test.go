@@ -358,6 +358,21 @@ func TestExport_Filters(t *testing.T) {
 		}
 	})
 
+	t.Run("IDs file and exclude", func(t *testing.T) {
+		ids := filepath.Join(t.TempDir(), "ids.txt")
+		if err := os.WriteFile(ids, []byte("kloudfuse_dashboard overview\nkloudfuse_contact_point Pager duty\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run := runExport(t, f, "--ids-file", ids, "--exclude", "kloudfuse_contact_point.*")
+		if run.code != 0 {
+			t.Fatalf("exit %d\n%s", run.code, run.stderr)
+		}
+		// An object in the IDs file that a pattern leaves out is reported.
+		if report := run.file(t, "REPORT.md"); !strings.Contains(report, "| `kloudfuse_contact_point` | Pager duty | It's in the IDs file, but --include or --exclude leaves it out.") {
+			t.Errorf("REPORT.md:\n%s", report)
+		}
+	})
+
 	t.Run("not empty", func(t *testing.T) {
 		run := runExport(t, f, "--include", "kloudfuse_folder.*")
 		if run.code != 0 {
@@ -658,7 +673,7 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 	report := run.file(t, "REPORT.md")
 	// The editor-grouped alert plans in_sync, which is explained, not a
 	// failure; the one already in tf_<uid> doesn't.
-	if n := strings.Count(report, "| It isn't stored exactly as the provider writes it"); n != 1 {
+	if n := strings.Count(report, "| An alert made in the alert editor is in a rule group it shares with others"); n != 1 {
 		t.Errorf("want one in_sync note, got %d:\n%s", n, report)
 	}
 	for _, want := range []string{
