@@ -545,6 +545,9 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 		return rules
 	}
 	rules := append(alert("threshold_basic.json", "cpu-alert"), alert("apm_warning.json", "apm-alert")...)
+	// The alert editor puts an alert in a rule group shared with others, not
+	// the provider's tf_<uid>, so it imports with in_sync false.
+	rules[0]["ruleGroup"] = "sre-alerts"
 	// One the alert editor didn't write (no kfuseAlertVersion), which the
 	// provider refuses to import, and one provisioned from a file.
 	legacy := alert("threshold_basic.json", "legacy-alert")[0]
@@ -581,7 +584,7 @@ func seedAccessAndAlertingFixtures(t *testing.T, f *fakeUMS) {
 			Weekdays: []string{"saturday"},
 		}}}
 		n.rules = append(n.rules, rules...)
-		n.alerts().intervals[alertGroupKey{"sre", "tf_cpu-alert"}] = 60
+		n.alerts().intervals[alertGroupKey{"sre", "sre-alerts"}] = 60
 		n.alerts().intervals[alertGroupKey{"sre", "tf_apm-alert"}] = 60
 		n.alerts().intervals[alertGroupKey{"sre", "tf_legacy-alert"}] = 60
 		n.alerts().intervals[alertGroupKey{"sre", "tf_file-alert"}] = 60
@@ -653,6 +656,11 @@ func TestExport_AccessAndAlerting(t *testing.T) {
 		t.Errorf("the APM alert should carry its warning block:\n%s", alerting)
 	}
 	report := run.file(t, "REPORT.md")
+	// The editor-grouped alert plans in_sync, which is explained, not a
+	// failure; the one already in tf_<uid> doesn't.
+	if n := strings.Count(report, "| It isn't stored exactly as the provider writes it"); n != 1 {
+		t.Errorf("want one in_sync note, got %d:\n%s", n, report)
+	}
 	for _, want := range []string{
 		"| `kloudfuse_alert` | 2 |",
 		"| `kloudfuse_service_account_token` | ci (tokens) | Its tokens can't be listed safely",
