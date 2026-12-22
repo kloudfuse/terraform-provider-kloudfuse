@@ -20,14 +20,16 @@ const (
 )
 
 // writeProviderFile writes the required_providers block, pinned to version
-// unless it's a development build, and an empty provider block: the provider
-// reads the install from KLOUDFUSE_URL and KLOUDFUSE_TOKEN.
-func writeProviderFile(fpath, version string) error {
+// unless unreleased says no release has it, and an empty provider block: the
+// provider reads the install from KLOUDFUSE_URL and KLOUDFUSE_TOKEN.
+func writeProviderFile(fpath, version string, unreleased bool) error {
 	f := hclwrite.NewEmptyFile()
 	tf := f.Body().AppendNewBlock("terraform", nil)
 	rp := tf.Body().AppendNewBlock("required_providers", nil)
 	attrs := map[string]cty.Value{"source": cty.StringVal("kloudfuse/kloudfuse")}
-	if v := strings.TrimPrefix(version, "v"); v != "" && v != "dev" {
+	// A development or snapshot build pins nothing: no release has its
+	// version.
+	if v := strings.TrimPrefix(version, "v"); !unreleased && v != "" && v != "dev" {
 		attrs["version"] = cty.StringVal(v)
 	}
 	rp.Body().SetAttributeValue("kloudfuse", cty.ObjectVal(attrs))

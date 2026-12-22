@@ -507,12 +507,21 @@ func TestRedactURL(t *testing.T) {
 
 func TestWriteProviderFile(t *testing.T) {
 	dir := t.TempDir()
-	for version, want := range map[string]string{
-		"v1.2.0": `version = "1.2.0"`,
-		"dev":    "",
+	for _, c := range []struct {
+		version    string
+		unreleased bool
+		want       string
+	}{
+		{"v1.2.0", false, `version = "1.2.0"`},
+		{"dev", false, ""},
+		{"1.0.0-SNAPSHOT-d286fbb", true, ""},
+		// A tagged release is pinned whatever its version says.
+		{"1.1.0-SNAPSHOT.1", false, `version = "1.1.0-SNAPSHOT.1"`},
+		{"1.1.0-rc1", false, `version = "1.1.0-rc1"`},
 	} {
+		version, want := c.version, c.want
 		p := filepath.Join(dir, version+".tf")
-		if err := writeProviderFile(p, version); err != nil {
+		if err := writeProviderFile(p, version, c.unreleased); err != nil {
 			t.Fatal(err)
 		}
 		b, _ := os.ReadFile(p)
