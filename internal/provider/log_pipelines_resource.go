@@ -186,7 +186,7 @@ var ruleTypes = []ruleType{
 			{tf: "match", api: "match", kind: argStrings, desc: "RENAME: the one name or pattern to move. REMOVE: the names and patterns to remove."},
 			{tf: "to", api: "to", serverDefault: true, desc: "RENAME: the new name, which may use the pattern's groups."},
 			{tf: "keep_source", api: "keepSource", kind: argBool, serverDefault: true, desc: "RENAME: keep the original."},
-			{tf: "except", api: "except", kind: argStrings, desc: "REMOVE: remove everything else, in each domain these name."},
+			{tf: "except", api: "except", kind: argStrings, desc: "REMOVE: remove everything else, in each domain these name. Kloudfuse no longer saves it: it is read from a pipeline saved before, which Terraform can keep unchanged, but a plan that would write a pipeline holding it is refused. Name what to remove in `match` instead."},
 		}},
 	{tf: "add_tag", input: "addTag", api: "ADD_TAG",
 		desc:   "Add a tag, which a later pipeline's conditions read with `__kf_tags`.",
@@ -815,6 +815,79 @@ func (r *LogPipelinesResource) ModifyPlan(ctx context.Context, req resource.Modi
 		return
 	}
 	requirePlanAvailable(ctx, r.client, "kloudfuse_log_pipelines", req, resp)
+	var plan, state LogPipelinesResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if !req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	refuseExceptWrites(plan.Pipelines, state.Pipelines, &resp.Diagnostics)
+}
+
+// refuseExceptWrites refuses, at plan time, a pipeline that would be written (created, or its content
+// changed) while it holds a TRANSFORM REMOVE with except: config-mgmt refuses saving one
+// (TRANSFORM_EXCEPT_UNSUPPORTED) and would fail the apply partway. A pipeline saved with except before
+// the API dropped it can stay as it is: its content isn't written, so it isn't refused.
+func refuseExceptWrites(plan, state types.List, diags *diag.Diagnostics) {
+	if plan.IsNull() || plan.IsUnknown() {
+		return
+	}
+	stored := priorByName(state)
+	for i, pv := range plan.Elements() {
+		p, ok := pv.(types.Object)
+		if !ok || p.IsNull() || p.IsUnknown() {
+			continue
+		}
+		rules := tfList(p.Attributes()["rules"])
+		if rules.IsUnknown() {
+			continue
+		}
+		var at []int
+		for j, rv := range rules.Elements() {
+			r, ok := rv.(types.Object)
+			if !ok || r.IsNull() || r.IsUnknown() {
+				continue
+			}
+			if t := tfObject(r.Attributes()["transform"]); !t.IsNull() && !t.IsUnknown() {
+				if e := t.Attributes()["except"]; e != nil && !e.IsNull() {
+					at = append(at, j)
+				}
+			}
+		}
+		if len(at) == 0 {
+			continue
+		}
+		name := tfString(p.Attributes()["name"])
+		if name.IsUnknown() {
+			continue
+		}
+		if st, ok := stored[strings.ToLower(name.ValueString())]; ok && pipelineToAPI(st).in.Equal(pipelineToAPI(p).in) {
+			continue // unchanged: nothing is saved
+		}
+		for _, j := range at {
+			diags.AddAttributeError(path.Root("pipelines").AtListIndex(i).AtName("rules").AtListIndex(j).AtName("transform").AtName("except"),
+				exceptSummary, exceptDetail(name.ValueString()))
+		}
+	}
+}
+
+const exceptSummary = "Kloudfuse no longer takes except"
+
+func exceptDetail(name string) string {
+	return fmt.Sprintf("Pipeline %q would be saved, and Kloudfuse refuses saving a TRANSFORM REMOVE with except "+
+		"(keep only these names). Name what to remove in match instead, or delete the rule. A pipeline "+
+		"saved with except before can stay as it is, as long as its content doesn't change.", name)
+}
+
+// holdsExcept reports whether a pipeline to write has a TRANSFORM REMOVE with except.
+func (w wantPipeline) holdsExcept() bool {
+	return slices.ContainsFunc(w.in.Rules, func(r client.ParserPipelineRuleInput) bool {
+		t, ok := r.Arguments["transform"].(map[string]any)
+		_, has := t["except"]
+		return ok && has
+	})
 }
 
 func (r *LogPipelinesResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -1172,6 +1245,16 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 		keptOrder = append(keptOrder, strings.ToLower(p.Name))
 		if !sameContent(p, want[wi], priorOf(p.Name)) {
 			update[p.ID], changes = true, true
+		}
+	}
+	// A pipeline holding except that would be saved is refused here too, before any write, for what
+	// ModifyPlan judged against stale state (a plan made with -refresh=false, or pipelines changed since):
+	// the API would refuse it partway.
+	for _, w := range want {
+		p, exists := byName[strings.ToLower(w.in.Name)]
+		if w.holdsExcept() && (!exists || update[p.ID]) {
+			diags.AddError(exceptSummary, exceptDetail(w.in.Name))
+			return
 		}
 	}
 	var wantKept []string

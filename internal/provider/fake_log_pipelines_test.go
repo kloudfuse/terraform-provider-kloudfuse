@@ -231,6 +231,10 @@ func decodePipelineInput(vars map[string]any) (*fakePipeline, *configErr) {
 			if _, ok := v["chain"]; chainOnly[k] && (!ok || len(v) != 1) {
 				return nil, &configErr{msg: fmt.Sprintf("rules[%d]: %s takes only chain", i, k)}
 			}
+			if _, ok := v["except"]; ok && k == "transform" {
+				// config-mgmt no longer saves REMOVE's except (TransformExceptError).
+				return nil, &configErr{msg: fmt.Sprintf("rules[%d]: TRANSFORM REMOVE no longer takes except", i), code: "TRANSFORM_EXCEPT_UNSUPPORTED"}
+			}
 			if e := normalizeFakeArgs(k, v); e != nil {
 				return nil, &configErr{msg: fmt.Sprintf("rules[%d]: %s", i, e.msg)}
 			}

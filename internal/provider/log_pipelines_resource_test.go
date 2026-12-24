@@ -1,11 +1,14 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -939,7 +942,7 @@ func TestLogPipelines_EveryRuleType(t *testing.T) {
         { auto_extract = { enabled = true, kv = false, json_depth = 3, separators = ["=", ":"], value_terminators = [], message_keys = ["msg"] } },
         { transform = { op = "SET", target = "#svc", value = "$${@service}", if_absent = false, case = "LOWER" } },
         { transform = { op = "RENAME", match = ["@/svc_(.*)/"], to = "@service_$1", keep_source = false } },
-        { transform = { op = "REMOVE", except = ["@status"] } },
+        { transform = { op = "REMOVE", match = ["@status"] } },
         { add_tag = { tag = "t" }, enabled = false, description = "off" },
         { set_source = { chain = [{ kind = "LABEL", value = "app" }, { kind = "AGENT_SOURCE" }, { kind = "LITERAL", value = "fallback" }] } },
         { set_log_level = { chain = [{ kind = "FACET", value = "level" }] } },
@@ -954,4 +957,110 @@ func TestLogPipelines_EveryRuleType(t *testing.T) {
 			{Config: cfg, PlanOnly: true},
 		},
 	})
+}
+
+// TestLogPipelines_Except keeps a pipeline saved with REMOVE's except before Kloudfuse dropped it, as long as
+// it isn't written, and refuses at plan time, before any write, a plan that would save one.
+func TestLogPipelines_Except(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() {
+		ums.pipelinesState().list = []*fakePipeline{{ID: "old-1", Name: "keep-status", Editable: true, Enabled: true, Version: 3,
+			Rules: []fakePipelineRule{{Enabled: true, Input: "transform", Args: map[string]any{"op": "REMOVE", "except": []any{"@status"}}}}}}
+	})
+	legacy := func(description, remove string) string {
+		return fmt.Sprintf(`
+    {
+      name        = "keep-status"
+      description = %q
+      rules       = [{ transform = { op = "REMOVE", %s } }]
+    }`, description, remove)
+	}
+	kept := legacy("", `except = ["@status"]`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: pipelinesConfig(ums.URL(), kept), ResourceName: pipelinesAddr, ImportState: true, ImportStateId: "default", ImportStatePersist: true},
+			{
+				// Saving it again with a new description would be refused by the API: refused at plan.
+				Config:      pipelinesConfig(ums.URL(), legacy("changed", `except = ["@status"]`)),
+				ExpectError: regexp.MustCompile(`Kloudfuse no longer takes except[\s\S]*"keep-status" would be saved`),
+			},
+			{
+				// So is a new pipeline that holds it.
+				Config:      pipelinesConfig(ums.URL(), kept+","+strings.Replace(kept, `"keep-status"`, `"new-one"`, 1)),
+				ExpectError: regexp.MustCompile(`Kloudfuse no longer takes except[\s\S]*"new-one" would be saved`),
+			},
+			{
+				// A name known only at apply (terraform_data's id): Terraform plans again with it known before
+				// the apply writes, and that plan refuses it.
+				Config:      pipelinesConfig(ums.URL(), kept+","+strings.Replace(kept, `"keep-status"`, `"new-${terraform_data.name.id}"`, 1)) + "\nresource \"terraform_data\" \"name\" {}\n",
+				ExpectError: regexp.MustCompile(`Kloudfuse no longer takes except[\s\S]*"new-[^"]+" would be saved`),
+			},
+			{
+				// Kept unchanged, it isn't written: the apply only locks and adds the new pipeline.
+				Config: pipelinesConfig(ums.URL(), kept+","+pipeHealth),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkOps(ums, "create drop-health,enable=true drop-health"), // and nothing before: the refusals wrote nothing
+					checkPipelines(ums, "keep-status:true:v3\ndrop-health:true:v1"),
+				),
+			},
+			{Config: pipelinesConfig(ums.URL(), kept+","+pipeHealth), PlanOnly: true},
+			{
+				// Rewritten with match, it is saved.
+				Config: pipelinesConfig(ums.URL(), legacy("", `match = ["@other"]`)+","+pipeHealth),
+				Check:  resource.TestCheckResourceAttr(pipelinesAddr, "pipelines.0.rules.0.transform.match.0", "@other"),
+			},
+		},
+	})
+}
+
+// TestLogPipelines_ExceptRefusedAtApply covers what ModifyPlan can't see, such as a plan made with
+// -refresh=false against pipelines changed since: apply refuses saving a pipeline that holds except,
+// created or updated, before any write.
+func TestLogPipelines_ExceptRefusedAtApply(t *testing.T) {
+	except := func(name string, keep ...string) wantPipeline {
+		return wantPipeline{enabled: true, in: client.ParserPipelineInput{Name: name, Rules: []client.ParserPipelineRuleInput{{
+			Enabled: true, Arguments: map[string]any{"transform": map[string]any{"op": "REMOVE", "except": keep}}}}}}
+	}
+	stored := func() *fakePipeline {
+		return &fakePipeline{ID: "old-1", Name: "keep-status", Editable: true, Enabled: true, Version: 3,
+			Rules: []fakePipelineRule{{Enabled: true, Input: "transform", Args: map[string]any{"op": "REMOVE", "except": []any{"@status"}}}}}
+	}
+	for _, tc := range []struct {
+		name    string
+		want    []wantPipeline
+		refused string
+	}{
+		{"unchanged", []wantPipeline{except("keep-status", "@status")}, ""},
+		{"changed since the plan", []wantPipeline{except("keep-status", "@level")}, `"keep-status" would be saved`},
+		{"deleted since the plan", []wantPipeline{{enabled: true, in: client.ParserPipelineInput{Name: "web",
+			Rules: []client.ParserPipelineRuleInput{{Enabled: true, Arguments: map[string]any{"addTag": map[string]any{"tag": "web"}}}}}},
+			except("gone", "@status")}, `"gone" would be saved`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ums := newFakeUMS(t)
+			ums.withConfig(func() { ums.pipelinesState().list = []*fakePipeline{stored()} })
+			c, err := client.New(client.Config{URL: ums.URL(), Token: "test-token"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var diags diag.Diagnostics
+			(&LogPipelinesResource{client: c}).apply(context.Background(), tc.want,
+				types.ListNull(pipelineObjType), types.ListNull(pipelineObjType), &diags)
+			var ops []string
+			ums.withConfig(func() { ops = ums.pipelinesState().ops })
+			if tc.refused == "" {
+				if diags.HasError() {
+					t.Fatalf("refused: %v", diags)
+				}
+				return
+			}
+			if !diags.HasError() || !strings.Contains(diags[0].Detail(), tc.refused) || diags[0].Summary() != exceptSummary {
+				t.Fatalf("diags %v, want %s: %s", diags, exceptSummary, tc.refused)
+			}
+			if len(ops) != 0 {
+				t.Errorf("writes before the refusal: %v", ops)
+			}
+		})
+	}
 }

@@ -254,7 +254,7 @@ Required:
 Optional:
 
 - `case` (String) SET: LOWER or UPPER.
-- `except` (List of String) REMOVE: remove everything else, in each domain these name.
+- `except` (List of String) REMOVE: remove everything else, in each domain these name. Kloudfuse no longer saves it: it is read from a pipeline saved before, which Terraform can keep unchanged, but a plan that would write a pipeline holding it is refused. Name what to remove in `match` instead.
 - `from` (String) SET: the label or facet `regex` reads.
 - `if_absent` (Boolean) SET: write only when the target is absent.
 - `keep_source` (Boolean) RENAME: keep the original.
