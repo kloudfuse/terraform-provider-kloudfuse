@@ -868,12 +868,26 @@ func refuseExceptWrites(plan, state types.List, diags *diag.Diagnostics) {
 		}
 		for _, j := range at {
 			diags.AddAttributeError(path.Root("pipelines").AtListIndex(i).AtName("rules").AtListIndex(j).AtName("transform").AtName("except"),
-				"Kloudfuse no longer takes except",
-				fmt.Sprintf("Pipeline %q would be saved, and Kloudfuse refuses saving a TRANSFORM REMOVE with except "+
-					"(keep only these names). Name what to remove in match instead, or delete the rule. A pipeline "+
-					"saved with except before can stay as it is, as long as its content doesn't change.", name.ValueString()))
+				exceptSummary, exceptDetail(name.ValueString()))
 		}
 	}
+}
+
+const exceptSummary = "Kloudfuse no longer takes except"
+
+func exceptDetail(name string) string {
+	return fmt.Sprintf("Pipeline %q would be saved, and Kloudfuse refuses saving a TRANSFORM REMOVE with except "+
+		"(keep only these names). Name what to remove in match instead, or delete the rule. A pipeline "+
+		"saved with except before can stay as it is, as long as its content doesn't change.", name)
+}
+
+// holdsExcept reports whether a pipeline to write has a TRANSFORM REMOVE with except.
+func (w wantPipeline) holdsExcept() bool {
+	return slices.ContainsFunc(w.in.Rules, func(r client.ParserPipelineRuleInput) bool {
+		t, ok := r.Arguments["transform"].(map[string]any)
+		_, has := t["except"]
+		return ok && has
+	})
 }
 
 func (r *LogPipelinesResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -1231,6 +1245,16 @@ func (r *LogPipelinesResource) apply(ctx context.Context, want []wantPipeline, p
 		keptOrder = append(keptOrder, strings.ToLower(p.Name))
 		if !sameContent(p, want[wi], priorOf(p.Name)) {
 			update[p.ID], changes = true, true
+		}
+	}
+	// A pipeline holding except that would be saved is refused here too, before any write, for what
+	// ModifyPlan judged against stale state (a plan made with -refresh=false, or pipelines changed since):
+	// the API would refuse it partway.
+	for _, w := range want {
+		p, exists := byName[strings.ToLower(w.in.Name)]
+		if w.holdsExcept() && (!exists || update[p.ID]) {
+			diags.AddError(exceptSummary, exceptDetail(w.in.Name))
+			return
 		}
 	}
 	var wantKept []string
