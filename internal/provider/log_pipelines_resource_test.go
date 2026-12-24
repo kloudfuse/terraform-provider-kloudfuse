@@ -939,7 +939,7 @@ func TestLogPipelines_EveryRuleType(t *testing.T) {
         { auto_extract = { enabled = true, kv = false, json_depth = 3, separators = ["=", ":"], value_terminators = [], message_keys = ["msg"] } },
         { transform = { op = "SET", target = "#svc", value = "$${@service}", if_absent = false, case = "LOWER" } },
         { transform = { op = "RENAME", match = ["@/svc_(.*)/"], to = "@service_$1", keep_source = false } },
-        { transform = { op = "REMOVE", except = ["@status"] } },
+        { transform = { op = "REMOVE", match = ["@status"] } },
         { add_tag = { tag = "t" }, enabled = false, description = "off" },
         { set_source = { chain = [{ kind = "LABEL", value = "app" }, { kind = "AGENT_SOURCE" }, { kind = "LITERAL", value = "fallback" }] } },
         { set_log_level = { chain = [{ kind = "FACET", value = "level" }] } },
@@ -952,6 +952,55 @@ func TestLogPipelines_EveryRuleType(t *testing.T) {
 		Steps: []resource.TestStep{
 			{Config: cfg, Check: checkPipelines(ums, "everything:true:v1")},
 			{Config: cfg, PlanOnly: true},
+		},
+	})
+}
+
+// TestLogPipelines_Except keeps a pipeline saved with REMOVE's except before Kloudfuse dropped it, as long as
+// it isn't written, and refuses at plan time, before any write, a plan that would save one.
+func TestLogPipelines_Except(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() {
+		ums.pipelinesState().list = []*fakePipeline{{ID: "old-1", Name: "keep-status", Editable: true, Enabled: true, Version: 3,
+			Rules: []fakePipelineRule{{Enabled: true, Input: "transform", Args: map[string]any{"op": "REMOVE", "except": []any{"@status"}}}}}}
+	})
+	legacy := func(description, remove string) string {
+		return fmt.Sprintf(`
+    {
+      name        = "keep-status"
+      description = %q
+      rules       = [{ transform = { op = "REMOVE", %s } }]
+    }`, description, remove)
+	}
+	kept := legacy("", `except = ["@status"]`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: pipelinesConfig(ums.URL(), kept), ResourceName: pipelinesAddr, ImportState: true, ImportStateId: "default", ImportStatePersist: true},
+			{
+				// Saving it again with a new description would be refused by the API: refused at plan.
+				Config:      pipelinesConfig(ums.URL(), legacy("changed", `except = ["@status"]`)),
+				ExpectError: regexp.MustCompile(`Kloudfuse no longer takes except[\s\S]*"keep-status" would be saved`),
+			},
+			{
+				// So is a new pipeline that holds it.
+				Config:      pipelinesConfig(ums.URL(), kept+","+strings.Replace(kept, `"keep-status"`, `"new-one"`, 1)),
+				ExpectError: regexp.MustCompile(`Kloudfuse no longer takes except[\s\S]*"new-one" would be saved`),
+			},
+			{
+				// Kept unchanged, it isn't written: the apply only locks and adds the new pipeline.
+				Config: pipelinesConfig(ums.URL(), kept+","+pipeHealth),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkOps(ums, "create drop-health,enable=true drop-health"), // and nothing before: the refusals wrote nothing
+					checkPipelines(ums, "keep-status:true:v3\ndrop-health:true:v1"),
+				),
+			},
+			{Config: pipelinesConfig(ums.URL(), kept+","+pipeHealth), PlanOnly: true},
+			{
+				// Rewritten with match, it is saved.
+				Config: pipelinesConfig(ums.URL(), legacy("", `match = ["@other"]`)+","+pipeHealth),
+				Check:  resource.TestCheckResourceAttr(pipelinesAddr, "pipelines.0.rules.0.transform.match.0", "@other"),
+			},
 		},
 	})
 }
