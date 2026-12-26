@@ -784,14 +784,17 @@ func TestIngestKey_OAuthClientOnAnotherKey(t *testing.T) {
 			OAuthClients: []client.IngestKeyOAuthClient{{ID: "c-1", Issuer: testIssuer, ClientID: "taken"}}}}
 	})
 	cfg := func(extra string) string {
-		return ingestKeyConfig(ums.URL(), "  display_name = \"acme\"\n"+extra)
+		return ingestKeyConfig(ums.URL(), "  display_name = \"acme\"\n  create_token = false\n"+extra)
 	}
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{Config: cfg(oauthClients("a"))},
 			{Config: cfg(oauthClients("a", "taken")), ExpectError: regexp.MustCompile(`already on an\s+auth key`)},
+			// a stays: without it nothing could send with the key.
+			{Config: cfg(oauthClients("taken")), ExpectError: regexp.MustCompile(`already on an\s+auth key`)},
 			{Config: cfg(oauthClients("a")), PlanOnly: true},
+			{Config: cfg(oauthClients("a")), Check: checkIngestClients(ums, 0, "a")},
 		},
 	})
 }
@@ -818,6 +821,9 @@ func TestIngestKey_NoToken(t *testing.T) {
 				}),
 			)},
 			{Config: cfg("  create_token = false\n"), PlanOnly: true},
+			// An unused expiry isn't checked, on an update or a create.
+			{Config: cfg("  create_token = false\n  token_expires_at = \"2020-01-01T00:00:00Z\"\n"), Check: checkIngestClients(ums, 0, "a")},
+			{Config: cfg("  create_token = false\n  token_expires_at = \"2020-01-01T00:00:00Z\"\n"), Taint: []string{ingestKeyAddr}, Check: checkIngestClients(ums, 0, "a")},
 			{Config: cfg("  create_token = false\n  token_name = \"x\"\n"), Check: checkIngestClients(ums, 0, "a")},
 			{Config: cfg(""), ConfigPlanChecks: replace, Check: resource.ComposeAggregateTestCheckFunc(
 				checkIngestClients(ums, 1, "a"), resource.TestCheckResourceAttrSet(ingestKeyAddr, "token"))},

@@ -358,7 +358,7 @@ func (r *IngestKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	// (An imported key, without a Terraform-created token, isn't rotated, so
 	// its token arguments aren't sent.)
 	rotating := ingestKeyRotating(state, &plan)
-	if (state == nil || rotating) && ingestKnown(plan.TokenExpiresAt) {
+	if ingestKeyCreatesToken(&plan) && (state == nil || rotating) && ingestKnown(plan.TokenExpiresAt) {
 		if t, err := time.Parse(time.RFC3339, plan.TokenExpiresAt.ValueString()); err == nil && !t.After(time.Now()) {
 			resp.Diagnostics.AddAttributeError(path.Root("token_expires_at"), "token_expires_at is in the past",
 				fmt.Sprintf("Kloudfuse refuses a token that has already expired (%s). Set a time in the future, or leave it unset.",
@@ -380,7 +380,7 @@ func (r *IngestKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	// A forced replacement (terraform apply -replace) leaves the token
 	// arguments as they are, so the plan can't tell it from any other: warn
 	// whenever the Terraform-created token has expired, before anyone runs it.
-	if state != nil && !rotating && !state.TokenID.IsNull() && ingestKnown(plan.TokenExpiresAt) {
+	if ingestKeyCreatesToken(&plan) && state != nil && !rotating && !state.TokenID.IsNull() && ingestKnown(plan.TokenExpiresAt) {
 		if t, err := time.Parse(time.RFC3339, plan.TokenExpiresAt.ValueString()); err == nil && !t.After(time.Now()) {
 			resp.Diagnostics.AddAttributeWarning(path.Root("token_expires_at"), "The ingest key's token has expired",
 				fmt.Sprintf("token_expires_at (%s) has passed. Replacing the key (terraform apply -replace) would destroy it and then "+
@@ -497,16 +497,22 @@ func (r *IngestKeyResource) syncClients(ctx context.Context, id string, state, p
 		return func(b client.IngestKeyOAuthClient) bool { return a.Issuer == b.Issuer && a.ClientID == b.ClientID }
 	}
 	failed := false
+	addFailed := false
 	// Add before removing: senders being switched to a new client are never refused.
 	for _, c := range want {
 		if !slices.ContainsFunc(k.OAuthClients, same(c)) {
 			if err := r.client.AddIngestKeyOAuthClient(ctx, id, c); err != nil {
-				failed = true
+				failed, addFailed = true, true
 				diags.AddError("Failed to add an OAuth client to the ingest key", fmt.Sprintf("Client %q of %s: %s", c.ClientID, c.Issuer, err))
 			}
 		}
 	}
+	// If one couldn't be added, remove none: the key may be left with no way to
+	// send data. The next apply does the rest.
 	for _, c := range k.OAuthClients {
+		if addFailed {
+			break
+		}
 		if !slices.ContainsFunc(want, same(c)) {
 			if err := r.client.DeleteIngestKeyOAuthClient(ctx, id, c.ID); err != nil {
 				failed = true
