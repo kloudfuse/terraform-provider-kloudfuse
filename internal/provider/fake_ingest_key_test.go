@@ -29,6 +29,11 @@ type fakeIngestKeys struct {
 	lastCreate, lastUpdate map[string]any
 	creates, updates       int
 	tokenWrites            int
+	// clientAdds are the client ids addAuthKeyOAuthClient added, in order.
+	clientAdds []string
+	// noOAuthClients answers as a release without OAuth clients.
+	noOAuthClients bool
+	failClientDel  bool
 }
 
 type fakeIngestKey struct {
@@ -65,6 +70,7 @@ func (k *fakeIngestKey) view() *client.IngestKey {
 	for _, t := range k.tokens {
 		v.Tokens = append(v.Tokens, t.IngestKeyToken)
 	}
+	v.OAuthClients = append([]client.IngestKeyOAuthClient{}, k.key.OAuthClients...)
 	return &v
 }
 
@@ -108,6 +114,20 @@ func fakeIngestValidateToken(name, secret string, expiresAt *string) *configErr 
 			return &configErr{msg: "expiresAt must be in the future"}
 		}
 	}
+	return nil
+}
+
+// addClient puts an OAuth client on k; one on any key is refused.
+func (s *fakeIngestKeys) addClient(k *fakeIngestKey, o client.IngestKeyOAuthClient) *configErr {
+	for _, other := range s.keys {
+		for _, have := range other.key.OAuthClients {
+			if have.Issuer == o.Issuer && have.ClientID == o.ClientID {
+				return &configErr{msg: "OAuth client is already on an auth key"}
+			}
+		}
+	}
+	o.ID = s.newID()
+	k.key.OAuthClients = append(k.key.OAuthClients, o)
 	return nil
 }
 
@@ -167,8 +187,10 @@ func init() {
 		if in.DisplayName == "" || len(in.DisplayName) > ingestKeyDisplayNameMax {
 			return nil, &configErr{msg: "displayName is required"}
 		}
-		if e := fakeIngestValidateToken(in.TokenName, in.Token, in.ExpiresAt); e != nil {
-			return nil, e
+		if in.Token != "" || in.TokenName != "" || len(in.OAuthClients) == 0 {
+			if e := fakeIngestValidateToken(in.TokenName, in.Token, in.ExpiresAt); e != nil {
+				return nil, e
+			}
 		}
 		if e := fakeIngestValidateLabels(in.Labels); e != nil {
 			return nil, e
@@ -180,10 +202,17 @@ func init() {
 		id := s.newID()
 		k := &fakeIngestKey{
 			key: client.IngestKey{ID: id, DisplayName: in.DisplayName, Labels: in.Labels, Enabled: true, Source: "user"},
-			tokens: []fakeIngestToken{{
+		}
+		if in.Token != "" {
+			k.tokens = []fakeIngestToken{{
 				IngestKeyToken: client.IngestKeyToken{ID: s.newID(), Name: in.TokenName, ExpiresAt: in.ExpiresAt},
 				hash:           ingestHash(in.Token),
-			}},
+			}}
+		}
+		for _, o := range in.OAuthClients {
+			if e := s.addClient(k, o); e != nil {
+				return nil, e
+			}
 		}
 		if k.key.Labels == nil {
 			k.key.Labels = []client.IngestKeyLabel{}
@@ -267,6 +296,46 @@ func init() {
 		t := fakeIngestToken{IngestKeyToken: client.IngestKeyToken{ID: s.newID(), Name: strings.TrimSpace(in.Name), ExpiresAt: in.ExpiresAt}, hash: ingestHash(in.Token)}
 		k.tokens = append(k.tokens, t)
 		return t.IngestKeyToken, nil
+	})
+	registerConfigOp("addAuthKeyOAuthClient", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
+		s := f.ingestKeys()
+		id, _ := vars["authKeyId"].(string)
+		if e := f.configLocked(client.ManagedTypeIngestKey, id, terraform); e != nil {
+			return nil, e
+		}
+		var in client.IngestKeyOAuthClient
+		if err := decodeVar(vars, "input", &in); err != nil {
+			return nil, &configErr{msg: err.Error()}
+		}
+		k, ok := s.keys[id]
+		if !ok {
+			return nil, &configErr{msg: "auth key not found"}
+		}
+		if e := s.addClient(k, in); e != nil {
+			return nil, e
+		}
+		s.clientAdds = append(s.clientAdds, in.ClientID)
+		return k.key.OAuthClients[len(k.key.OAuthClients)-1], nil
+	})
+	registerConfigOp("deleteAuthKeyOAuthClient", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
+		s := f.ingestKeys()
+		id, _ := vars["authKeyId"].(string)
+		clientID, _ := vars["id"].(string)
+		if e := f.configLocked(client.ManagedTypeIngestKey, id, terraform); e != nil {
+			return nil, e
+		}
+		if s.failClientDel {
+			return nil, &configErr{msg: "internal error"}
+		}
+		if k, ok := s.keys[id]; ok {
+			for i, o := range k.key.OAuthClients {
+				if o.ID == clientID {
+					k.key.OAuthClients = append(k.key.OAuthClients[:i:i], k.key.OAuthClients[i+1:]...)
+					return true, nil
+				}
+			}
+		}
+		return false, nil
 	})
 	registerConfigOp("deleteAuthKeyToken", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
 		s := f.ingestKeys()

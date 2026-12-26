@@ -112,6 +112,11 @@ func (f *fakeUMS) serveConfigGraph(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": `Cannot query field "` + root + `"`}}})
 		return
 	}
+	if strings.Contains(body.Query, "oauthClients") && f.ingestKeys().noOAuthClients {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": `Cannot query field "oauthClients" on type "AuthKeyLabel".`}}})
+		return
+	}
 	// serve already holds f.mu.
 	if strings.HasPrefix(strings.TrimSpace(body.Query), "mutation") {
 		f.configWrites++

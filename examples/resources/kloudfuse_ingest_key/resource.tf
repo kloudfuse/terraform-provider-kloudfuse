@@ -17,6 +17,18 @@ resource "kloudfuse_ingest_key" "staging" {
   token_expires_at = "2027-06-30T00:00:00Z"
 }
 
+# Data an Okta application sends to /ingester/oauth2 gets this key's labels and
+# rate limits. No token is created, so only the application can use the key.
+resource "kloudfuse_ingest_key" "partner" {
+  display_name = "partner"
+  labels       = { org_id = "partner" }
+  create_token = false
+  oauth_clients = [{
+    issuer    = "https://example.okta.com/oauth2/default"
+    client_id = "0oa1example"
+  }]
+}
+
 # The token is sensitive and lives in state: use an encrypted backend. To
 # rotate it, change token_name or token_expires_at: a new token is added to the
 # key, then the old one is deleted in the same apply, so senders still on the

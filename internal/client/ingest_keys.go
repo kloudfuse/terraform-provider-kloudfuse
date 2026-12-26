@@ -29,6 +29,16 @@ type IngestKey struct {
 	Source      string           `json:"source"`
 	ShadowsYaml bool             `json:"shadowsYaml"`
 	Tokens      []IngestKeyToken `json:"tokens"`
+	// OAuthClients is nil when the install predates them.
+	OAuthClients []IngestKeyOAuthClient `json:"oauthClients"`
+}
+
+// IngestKeyOAuthClient is an AuthKeyOAuthClient: data sent with the client's
+// OAuth token gets the key's labels.
+type IngestKeyOAuthClient struct {
+	ID       string `json:"id,omitempty"`
+	Issuer   string `json:"issuer"`
+	ClientID string `json:"clientId"`
 }
 
 // IngestKeyLabel is an AuthKeyLabelEntry.
@@ -44,13 +54,16 @@ type IngestKeyToken struct {
 	ExpiresAt *string `json:"expiresAt"`
 }
 
-// CreateIngestKeyInput is CreateAuthKeyLabelInput.
+// CreateIngestKeyInput is CreateAuthKeyLabelInput. It has a token, OAuth
+// clients or both; the omitted fields keep it valid on an install without them.
 type CreateIngestKeyInput struct {
 	DisplayName string           `json:"displayName"`
-	TokenName   string           `json:"tokenName"`
-	Token       string           `json:"token"`
+	TokenName   string           `json:"tokenName,omitempty"`
+	Token       string           `json:"token,omitempty"`
 	ExpiresAt   *string          `json:"expiresAt,omitempty"`
 	Labels      []IngestKeyLabel `json:"labels"`
+
+	OAuthClients []IngestKeyOAuthClient `json:"oauthClients,omitempty"`
 }
 
 // UpdateIngestKeyInput is UpdateAuthKeyLabelInput: every field is required
@@ -92,11 +105,20 @@ func localIngestKeyToken() (string, error) {
 	return "kf_" + hex.EncodeToString(b), nil
 }
 
-// GetIngestKey returns the key, or nil if there is none with that id.
+// GetIngestKey returns the key with its OAuth clients, or nil if there is none
+// with that id.
 func (c *Client) GetIngestKey(ctx context.Context, id string) (*IngestKey, error) {
-	var k *IngestKey
-	err := c.ConfigGraphQL(ctx, `query($id: ID!) { getAuthKeyLabel(id: $id) { `+ingestKeyFields+` } }`,
-		map[string]any{"id": id}, "getAuthKeyLabel", &k)
+	get := func(fields string) (*IngestKey, error) {
+		var k *IngestKey
+		err := c.ConfigGraphQL(ctx, `query($id: ID!) { getAuthKeyLabel(id: $id) { `+fields+` } }`,
+			map[string]any{"id": id}, "getAuthKeyLabel", &k)
+		return k, err
+	}
+	k, err := get(ingestKeyFields + ` oauthClients { id issuer clientId }`)
+	var gqlErr *ConfigGraphQLError
+	if errors.As(err, &gqlErr) && strings.Contains(gqlErr.Message, "Cannot query field") && strings.Contains(gqlErr.Message, "oauthClients") {
+		return get(ingestKeyFields) // an install without OAuth clients
+	}
 	return k, err
 }
 
@@ -119,7 +141,7 @@ func (c *Client) ListYAMLIngestKeyNames(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-// CreateIngestKey creates a key with its initial token.
+// CreateIngestKey creates a key with its initial token, OAuth clients or both.
 func (c *Client) CreateIngestKey(ctx context.Context, in CreateIngestKeyInput) (*IngestKey, error) {
 	if in.Labels == nil {
 		in.Labels = []IngestKeyLabel{}
@@ -174,4 +196,18 @@ func (c *Client) AddIngestKeyToken(ctx context.Context, keyID, name, secret stri
 func (c *Client) DeleteIngestKeyToken(ctx context.Context, keyID, tokenID string) error {
 	return c.ConfigGraphQL(ctx, `mutation($authKeyId: ID!, $tokenId: ID!) { deleteAuthKeyToken(authKeyId: $authKeyId, tokenId: $tokenId) }`,
 		map[string]any{"authKeyId": keyID, "tokenId": tokenID}, "deleteAuthKeyToken", nil)
+}
+
+// AddIngestKeyOAuthClient adds an OAuth client to the key
+// (addAuthKeyOAuthClient). One that is on any key is refused.
+func (c *Client) AddIngestKeyOAuthClient(ctx context.Context, keyID string, o IngestKeyOAuthClient) error {
+	return c.ConfigGraphQL(ctx, `mutation($authKeyId: ID!, $input: AuthKeyOAuthClientInput!) { addAuthKeyOAuthClient(authKeyId: $authKeyId, input: $input) { id } }`,
+		map[string]any{"authKeyId": keyID, "input": map[string]any{"issuer": o.Issuer, "clientId": o.ClientID}}, "addAuthKeyOAuthClient", nil)
+}
+
+// DeleteIngestKeyOAuthClient removes one of the key's OAuth clients, by its id
+// (not its client ID). One that's already gone isn't an error.
+func (c *Client) DeleteIngestKeyOAuthClient(ctx context.Context, keyID, id string) error {
+	return c.ConfigGraphQL(ctx, `mutation($authKeyId: ID!, $id: ID!) { deleteAuthKeyOAuthClient(authKeyId: $authKeyId, id: $id) }`,
+		map[string]any{"authKeyId": keyID, "id": id}, "deleteAuthKeyOAuthClient", nil)
 }

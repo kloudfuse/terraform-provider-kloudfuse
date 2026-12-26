@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -11,11 +12,13 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -69,7 +72,19 @@ type IngestKeyResourceModel struct {
 	Token          types.String `tfsdk:"token"`
 	TokenID        types.String `tfsdk:"token_id"`
 	Managed        types.Bool   `tfsdk:"managed"`
+	OAuthClients   types.Set    `tfsdk:"oauth_clients"`
+	CreateToken    types.Bool   `tfsdk:"create_token"`
 }
+
+// ingestOAuthClientModel is one of oauth_clients.
+type ingestOAuthClientModel struct {
+	Issuer   types.String `tfsdk:"issuer"`
+	ClientID types.String `tfsdk:"client_id"`
+}
+
+var ingestOAuthClientType = types.ObjectType{AttrTypes: map[string]attr.Type{
+	"issuer": types.StringType, "client_id": types.StringType,
+}}
 
 func (r *IngestKeyResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_ingest_key"
@@ -148,8 +163,52 @@ func (r *IngestKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
+			"create_token": schema.BoolAttribute{
+				MarkdownDescription: "Whether Terraform creates a token with the key. `false` makes a key that only `oauth_clients` " +
+					"can send with; `token` and `token_id` are then null. Unset is `true`. Changing it replaces the key, except " +
+					"after an import, when it's only recorded.",
+				Optional: true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplaceIf(ingestKeyCreateTokenReplaces,
+					"Changing whether the key has a Terraform-created token replaces it.",
+					"Changing whether the key has a Terraform-created token replaces it.")},
+			},
+			"oauth_clients": schema.SetNestedAttribute{
+				MarkdownDescription: "OAuth clients (such as Okta applications) whose data, sent to `/ingester/oauth2`, gets the " +
+					"key's labels and rate limits. A client can be on one key only. To move one to another key, remove it, " +
+					"apply, then add it there. Every client of the key is managed: one that isn't listed is removed. " +
+					"Never put the client's secret here. Needs a Kloudfuse release with OAuth clients on ingest keys.",
+				Optional: true,
+				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+					"issuer": schema.StringAttribute{
+						MarkdownDescription: "The login system's issuer URL, exactly as in its tokens' `iss` claim (a trailing slash matters).",
+						Required:            true,
+					},
+					"client_id": schema.StringAttribute{
+						MarkdownDescription: "The client ID the login system gave the application.",
+						Required:            true,
+					},
+				}},
+			},
 		},
 	}
+}
+
+// ingestKeyCreateTokenReplaces: a key made with a token can't become one made
+// without it, or back. After an import neither is known, so nothing is replaced.
+func ingestKeyCreateTokenReplaces(ctx context.Context, req planmodifier.BoolRequest, resp *boolplanmodifier.RequiresReplaceIfFuncResponse) {
+	if req.PlanValue.IsUnknown() {
+		return
+	}
+	var tokenID types.String
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("token_id"), &tokenID)...)
+	noTokenBefore := !req.StateValue.IsNull() && !req.StateValue.ValueBool()
+	noTokenNow := !req.PlanValue.IsNull() && !req.PlanValue.ValueBool()
+	resp.RequiresReplace = noTokenBefore != noTokenNow && (noTokenBefore || !tokenID.IsNull())
+}
+
+// ingestKeyCreatesToken reports whether Terraform creates the key with a token.
+func ingestKeyCreatesToken(m *IngestKeyResourceModel) bool {
+	return m.CreateToken.IsNull() || m.CreateToken.ValueBool()
 }
 
 // ingestKeyRotating reports whether plan rotates the token Terraform
@@ -218,6 +277,30 @@ func (r *IngestKeyResource) ValidateConfig(ctx context.Context, req resource.Val
 		if _, err := time.Parse(time.RFC3339, m.TokenExpiresAt.ValueString()); err != nil {
 			resp.Diagnostics.AddAttributeError(path.Root("token_expires_at"), "Invalid token_expires_at",
 				fmt.Sprintf("%q isn't an RFC 3339 time, such as 2027-06-30T00:00:00Z.", m.TokenExpiresAt.ValueString()))
+		}
+	}
+	if !m.CreateToken.IsUnknown() && !ingestKeyCreatesToken(&m) && !m.OAuthClients.IsUnknown() && len(m.OAuthClients.Elements()) == 0 {
+		resp.Diagnostics.AddAttributeError(path.Root("create_token"), "The key has no way to send data",
+			"With create_token = false the key needs at least one of oauth_clients.")
+	}
+	if !m.OAuthClients.IsNull() && !m.OAuthClients.IsUnknown() {
+		var clients []ingestOAuthClientModel
+		resp.Diagnostics.Append(m.OAuthClients.ElementsAs(ctx, &clients, false)...)
+		for _, c := range clients {
+			if ingestKnown(c.Issuer) {
+				v := c.Issuer.ValueString()
+				if u, err := url.Parse(v); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || strings.TrimSpace(v) != v {
+					resp.Diagnostics.AddAttributeError(path.Root("oauth_clients"), "Invalid issuer",
+						fmt.Sprintf("%q isn't an http(s) URL. Use the issuer exactly as in the tokens' iss claim.", v))
+				}
+			}
+			if ingestKnown(c.ClientID) {
+				v := c.ClientID.ValueString()
+				if v == "" || strings.TrimSpace(v) != v || ingestHasControl(v) {
+					resp.Diagnostics.AddAttributeError(path.Root("oauth_clients"), "Invalid client_id",
+						fmt.Sprintf("%q: a client ID isn't empty and has no surrounding spaces or control characters.", v))
+				}
+			}
 		}
 	}
 	if !m.Labels.IsNull() && !m.Labels.IsUnknown() {
@@ -364,26 +447,108 @@ func applyIngestKey(m *IngestKeyResourceModel, k *client.IngestKey) {
 	m.Labels = stringMapValue(m.Labels, labels, "")
 }
 
+// applyIngestKeyClients copies a read key's OAuth clients into m. No clients
+// keeps m's form (null or empty).
+func applyIngestKeyClients(ctx context.Context, m *IngestKeyResourceModel, k *client.IngestKey, diags *diag.Diagnostics) {
+	if len(k.OAuthClients) == 0 {
+		if m.OAuthClients.IsNull() || m.OAuthClients.IsUnknown() || len(m.OAuthClients.Elements()) > 0 {
+			m.OAuthClients = types.SetNull(ingestOAuthClientType)
+		}
+		return
+	}
+	clients := make([]ingestOAuthClientModel, len(k.OAuthClients))
+	for i, c := range k.OAuthClients {
+		clients[i] = ingestOAuthClientModel{Issuer: types.StringValue(c.Issuer), ClientID: types.StringValue(c.ClientID)}
+	}
+	set, d := types.SetValueFrom(ctx, ingestOAuthClientType, clients)
+	diags.Append(d...)
+	m.OAuthClients = set
+}
+
+// ingestKeyClients is m's OAuth clients as the API takes them.
+func ingestKeyClients(ctx context.Context, m *IngestKeyResourceModel, diags *diag.Diagnostics) []client.IngestKeyOAuthClient {
+	if m.OAuthClients.IsNull() || m.OAuthClients.IsUnknown() {
+		return nil
+	}
+	var clients []ingestOAuthClientModel
+	diags.Append(m.OAuthClients.ElementsAs(ctx, &clients, false)...)
+	out := make([]client.IngestKeyOAuthClient, len(clients))
+	for i, c := range clients {
+		out[i] = client.IngestKeyOAuthClient{Issuer: c.Issuer.ValueString(), ClientID: c.ClientID.ValueString()}
+	}
+	return out
+}
+
+// syncClients makes the key's OAuth clients plan's. On a failure it puts the
+// clients the key really has (or state's, if they can't be read) in plan, for
+// state, so the next plan shows the rest.
+func (r *IngestKeyResource) syncClients(ctx context.Context, id string, state, plan *IngestKeyResourceModel, diags *diag.Diagnostics) {
+	want := ingestKeyClients(ctx, plan, diags)
+	k, err := r.client.GetIngestKey(ctx, id)
+	if err == nil && k == nil {
+		err = fmt.Errorf("ingest key %s no longer exists", id)
+	}
+	if err != nil {
+		diags.AddError("Failed to read the ingest key's OAuth clients", err.Error())
+		plan.OAuthClients = state.OAuthClients
+		return
+	}
+	same := func(a client.IngestKeyOAuthClient) func(client.IngestKeyOAuthClient) bool {
+		return func(b client.IngestKeyOAuthClient) bool { return a.Issuer == b.Issuer && a.ClientID == b.ClientID }
+	}
+	failed := false
+	// Add before removing: senders being switched to a new client are never refused.
+	for _, c := range want {
+		if !slices.ContainsFunc(k.OAuthClients, same(c)) {
+			if err := r.client.AddIngestKeyOAuthClient(ctx, id, c); err != nil {
+				failed = true
+				diags.AddError("Failed to add an OAuth client to the ingest key", fmt.Sprintf("Client %q of %s: %s", c.ClientID, c.Issuer, err))
+			}
+		}
+	}
+	for _, c := range k.OAuthClients {
+		if !slices.ContainsFunc(want, same(c)) {
+			if err := r.client.DeleteIngestKeyOAuthClient(ctx, id, c.ID); err != nil {
+				failed = true
+				diags.AddError("Failed to remove an OAuth client from the ingest key", fmt.Sprintf("Client %q of %s can still send data: %s", c.ClientID, c.Issuer, err))
+			}
+		}
+	}
+	if failed {
+		plan.OAuthClients = state.OAuthClients
+		if k, err := r.client.GetIngestKey(ctx, id); err == nil && k != nil {
+			applyIngestKeyClients(ctx, plan, k, diags)
+		}
+	}
+}
+
 func (r *IngestKeyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan IngestKeyResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	secret, err := r.client.GenerateIngestKeyToken(ctx)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to generate the ingest key's token", err.Error())
-		return
-	}
 	in := client.CreateIngestKeyInput{
-		DisplayName: plan.DisplayName.ValueString(),
-		TokenName:   plan.TokenName.ValueString(),
-		Token:       secret,
-		Labels:      ingestKeyLabels(ctx, plan.Labels),
+		DisplayName:  plan.DisplayName.ValueString(),
+		Labels:       ingestKeyLabels(ctx, plan.Labels),
+		OAuthClients: ingestKeyClients(ctx, &plan, &resp.Diagnostics),
 	}
-	if ingestKnown(plan.TokenExpiresAt) {
-		v := plan.TokenExpiresAt.ValueString()
-		in.ExpiresAt = &v
+	plan.Token, plan.TokenID = types.StringNull(), types.StringNull()
+	if ingestKeyCreatesToken(&plan) {
+		secret, err := r.client.GenerateIngestKeyToken(ctx)
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to generate the ingest key's token", err.Error())
+			return
+		}
+		in.TokenName, in.Token = plan.TokenName.ValueString(), secret
+		if ingestKnown(plan.TokenExpiresAt) {
+			v := plan.TokenExpiresAt.ValueString()
+			in.ExpiresAt = &v
+		}
+		plan.Token = types.StringValue(secret)
+	}
+	if resp.Diagnostics.HasError() {
+		return
 	}
 	k, err := r.client.CreateIngestKey(ctx, in)
 	if err != nil {
@@ -393,10 +558,8 @@ func (r *IngestKeyResource) Create(ctx context.Context, req resource.CreateReque
 	wantEnabled := plan.Enabled.ValueBool()
 
 	// The secret can't be read back: save it before anything else can fail.
-	plan.Token = types.StringValue(secret)
-	plan.TokenID = types.StringNull()
 	for _, t := range k.Tokens {
-		if t.Name == in.TokenName {
+		if in.Token != "" && t.Name == in.TokenName {
 			plan.TokenID = types.StringValue(t.ID)
 		}
 	}
@@ -448,6 +611,7 @@ func (r *IngestKeyResource) Read(ctx context.Context, req resource.ReadRequest, 
 		return
 	}
 	applyIngestKey(&state, k)
+	applyIngestKeyClients(ctx, &state, k, &resp.Diagnostics)
 	// The token Terraform created is gone (deleted in the UI after a detach):
 	// its secret no longer works.
 	if ingestKnown(state.TokenID) {
@@ -498,6 +662,9 @@ func (r *IngestKeyResource) Update(ctx context.Context, req resource.UpdateReque
 	}
 	applyIngestKey(&plan, k)
 	plan.Token, plan.TokenID = state.Token, state.TokenID
+	if !plan.OAuthClients.Equal(state.OAuthClients) {
+		r.syncClients(ctx, id, &state, &plan, &resp.Diagnostics)
+	}
 	stale := getStaleTokens(ctx, req.Private.GetKey)
 	if ingestKeyRotating(&state, &plan) {
 		// Add the new token, then delete the old one: the key never lacks a
@@ -592,4 +759,5 @@ func (r *IngestKeyResource) ImportState(ctx context.Context, req resource.Import
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("token"), types.StringNull())...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("token_id"), types.StringNull())...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("labels"), types.MapNull(types.StringType))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("oauth_clients"), types.SetNull(ingestOAuthClientType))...)
 }
