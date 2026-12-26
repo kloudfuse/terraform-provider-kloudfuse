@@ -329,6 +329,10 @@ func TestIngestKey_Validation(t *testing.T) {
 		{"display_name = \"otel\"\n labels = { " + strings.Join(many, ", ") + " }", `Too many labels`},
 		{"display_name = \"otel\"\n token_expires_at = \"next week\"", `isn't an RFC 3339 time`},
 		{"display_name = \"otel\"\n token_expires_at = \"2020-01-01T00:00:00Z\"", `token_expires_at is in the past`},
+		{"display_name = \"otel\"\n create_token = false", `The key has no way to send data`},
+		{"display_name = \"otel\"\n create_token = false\n oauth_clients = []", `The key has no way to send data`},
+		{"display_name = \"otel\"\n oauth_clients = [{ issuer = \"idp.example.com\", client_id = \"a\" }]", `Invalid issuer`},
+		{"display_name = \"otel\"\n oauth_clients = [{ issuer = \"https://idp.example.com\", client_id = \"a \" }]", `Invalid client_id`},
 	} {
 		resource.UnitTest(t, resource.TestCase{
 			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
@@ -698,6 +702,155 @@ func TestIngestKey_ReplacementWithPastExpiry(t *testing.T) {
 					return nil
 				},
 			},
+		},
+	})
+}
+
+// oauthClients is an oauth_clients argument with these client IDs.
+func oauthClients(ids ...string) string {
+	var b strings.Builder
+	for _, id := range ids {
+		fmt.Fprintf(&b, "{ issuer = %q, client_id = %q },", testIssuer, id)
+	}
+	return "  oauth_clients = [" + b.String() + "]\n"
+}
+
+const testIssuer = "https://idp.example.com/oauth2/default"
+
+// checkIngestClients checks the key's stored OAuth clients and number of tokens.
+func checkIngestClients(ums *fakeUMS, tokens int, ids ...string) resource.TestCheckFunc {
+	return checkIngestKey(ums, func(k *fakeIngestKey, _ *fakeIngestKeys, _ map[string]string) error {
+		var got []string
+		for _, c := range k.key.OAuthClients {
+			if c.Issuer != testIssuer {
+				return fmt.Errorf("issuer %q", c.Issuer)
+			}
+			got = append(got, c.ClientID)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, ids) || len(k.tokens) != tokens {
+			return fmt.Errorf("clients %v, %d tokens; want %v, %d", got, len(k.tokens), ids, tokens)
+		}
+		return nil
+	})
+}
+
+func TestIngestKey_OAuthClients(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(extra string) string {
+		return ingestKeyConfig(ums.URL(), "  display_name = \"acme\"\n"+extra)
+	}
+	inPlace := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(ingestKeyAddr, plancheck.ResourceActionUpdate)}}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg(oauthClients("a", "b")), Check: checkIngestClients(ums, 1, "a", "b")},
+			{Config: cfg(oauthClients("b", "a")), PlanOnly: true},
+			{ResourceName: ingestKeyAddr, ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"token", "token_id", "token_name", "managed"}},
+			{Config: cfg(oauthClients("b", "c")), ConfigPlanChecks: inPlace, Check: checkIngestClients(ums, 1, "b", "c")},
+			{
+				// One added outside Terraform is removed by the next apply.
+				PreConfig: func() {
+					ums.withIngestKeys(func(f *fakeIngestKeys) {
+						for _, k := range f.keys {
+							_ = f.addClient(k, client.IngestKeyOAuthClient{Issuer: testIssuer, ClientID: "ui"})
+						}
+					})
+				},
+				Config: cfg(oauthClients("b", "c")), ConfigPlanChecks: inPlace, Check: checkIngestClients(ums, 1, "b", "c"),
+			},
+			{
+				// c can't be removed: state keeps it, so the next apply tries again.
+				PreConfig:   func() { ums.withIngestKeys(func(f *fakeIngestKeys) { f.failClientDel = true }) },
+				Config:      cfg(oauthClients("b")),
+				ExpectError: regexp.MustCompile(`can still send data`),
+			},
+			{
+				PreConfig: func() { ums.withIngestKeys(func(f *fakeIngestKeys) { f.failClientDel = false }) },
+				Config:    cfg(oauthClients("b")), ConfigPlanChecks: inPlace, Check: checkIngestClients(ums, 1, "b"),
+			},
+			{Config: cfg(oauthClients()), ConfigPlanChecks: inPlace, Check: checkIngestClients(ums, 1)},
+			{Config: cfg(oauthClients()), PlanOnly: true},
+			{Config: cfg(""), Check: checkIngestClients(ums, 1)},
+			{Config: cfg(""), PlanOnly: true},
+		},
+	})
+}
+
+func TestIngestKey_OAuthClientOnAnotherKey(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withIngestKeys(func(f *fakeIngestKeys) {
+		f.keys["other"] = &fakeIngestKey{key: client.IngestKey{ID: "other", DisplayName: "other", Enabled: true, Source: "user",
+			OAuthClients: []client.IngestKeyOAuthClient{{ID: "c-1", Issuer: testIssuer, ClientID: "taken"}}}}
+	})
+	cfg := func(extra string) string {
+		return ingestKeyConfig(ums.URL(), "  display_name = \"acme\"\n  create_token = false\n"+extra)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg(oauthClients("a"))},
+			{Config: cfg(oauthClients("a", "taken")), ExpectError: regexp.MustCompile(`already on an\s+auth key`)},
+			// a stays: without it nothing could send with the key.
+			{Config: cfg(oauthClients("taken")), ExpectError: regexp.MustCompile(`already on an\s+auth key`)},
+			{Config: cfg(oauthClients("a")), PlanOnly: true},
+			{Config: cfg(oauthClients("a")), Check: checkIngestClients(ums, 0, "a")},
+		},
+	})
+}
+
+// A key only OAuth clients send with. Switching to a token replaces it.
+func TestIngestKey_NoToken(t *testing.T) {
+	ums := newFakeUMS(t)
+	cfg := func(extra string) string {
+		return ingestKeyConfig(ums.URL(), "  display_name = \"acme\"\n"+oauthClients("a")+extra)
+	}
+	replace := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(ingestKeyAddr, plancheck.ResourceActionReplace)}}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg("  create_token = false\n"), Check: resource.ComposeAggregateTestCheckFunc(
+				checkIngestClients(ums, 0, "a"),
+				resource.TestCheckNoResourceAttr(ingestKeyAddr, "token"),
+				resource.TestCheckNoResourceAttr(ingestKeyAddr, "token_id"),
+				checkIngestKey(ums, func(_ *fakeIngestKey, f *fakeIngestKeys, _ map[string]string) error {
+					if _, sent := f.lastCreate["token"]; sent || len(f.generated) != 0 {
+						return fmt.Errorf("a token was generated or sent")
+					}
+					return nil
+				}),
+			)},
+			{Config: cfg("  create_token = false\n"), PlanOnly: true},
+			// An unused expiry isn't checked, on an update or a create.
+			{Config: cfg("  create_token = false\n  token_expires_at = \"2020-01-01T00:00:00Z\"\n"), Check: checkIngestClients(ums, 0, "a")},
+			{Config: cfg("  create_token = false\n  token_expires_at = \"2020-01-01T00:00:00Z\"\n"), Taint: []string{ingestKeyAddr}, Check: checkIngestClients(ums, 0, "a")},
+			{Config: cfg("  create_token = false\n  token_name = \"x\"\n"), Check: checkIngestClients(ums, 0, "a")},
+			{Config: cfg(""), ConfigPlanChecks: replace, Check: resource.ComposeAggregateTestCheckFunc(
+				checkIngestClients(ums, 1, "a"), resource.TestCheckResourceAttrSet(ingestKeyAddr, "token"))},
+			{Config: cfg("  create_token = true\n"), Check: checkIngestClients(ums, 1, "a")},
+			{Config: cfg("  create_token = false\n"), ConfigPlanChecks: replace, Check: checkIngestClients(ums, 0, "a")},
+		},
+	})
+}
+
+// A release without OAuth clients: a key that has none works as before.
+func TestIngestKey_InstallWithoutOAuthClients(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withIngestKeys(func(f *fakeIngestKeys) { f.noOAuthClients = true })
+	cfg := func(extra string) string {
+		return ingestKeyConfig(ums.URL(), "  display_name = \"acme\"\n"+extra)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: cfg(""), Check: checkIngestKey(ums, func(_ *fakeIngestKey, f *fakeIngestKeys, _ map[string]string) error {
+				if _, sent := f.lastCreate["oauthClients"]; sent {
+					return fmt.Errorf("create sent oauthClients")
+				}
+				return nil
+			})},
+			{Config: cfg(""), PlanOnly: true},
+			{Config: cfg("  enabled = false\n"), Check: resource.TestCheckResourceAttr(ingestKeyAddr, "enabled", "false")},
 		},
 	})
 }

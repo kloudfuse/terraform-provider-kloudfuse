@@ -1,3 +1,9 @@
+## Unreleased
+
+FEATURES:
+
+* `kloudfuse_ingest_key`: `oauth_clients`, the OAuth clients whose data sent to `/ingester/oauth2` gets the key's labels and rate limits, and `create_token = false` for a key that only those clients use. Both need a Kloudfuse release with OAuth clients on ingest keys; on earlier releases the resource works as before without them.
+
 ## 1.0.0 (December 17, 2026)
 
 First release. Requires Kloudfuse 4.4.1 or later, which includes the "Managed by Terraform" support in user-mgmt-service and the owning services; every run checks this and stops on an install without it.
