@@ -10,7 +10,7 @@ import (
 
 // The fake's Tiered Storage: config-mgmt-service's objectStoreTiering /
 // setObjectStoreTiering (defaults for a stream without a stored tiering,
-// validation, the disabled-stream rule, expectNew / expectedUpdatedAt, a
+// validation, expectNew / expectedUpdatedAt, a
 // no-change save writing nothing, the lock) and objectStoreCache /
 // setObjectStoreCachePercent (the controller's bounds, null resetting to
 // the default, the lock).
@@ -19,8 +19,6 @@ type fakeTieredStorage struct {
 	// stored is the saved tierings by stream; a stream without one reads as
 	// the defaults.
 	stored map[string]*client.ObjectStoreTiering
-	// disabled streams have object store off (enabled false).
-	disabled map[string]bool
 	// tieringWrites counts saves that wrote; lastInput is the last input.
 	tieringWrites int
 	lastInput     *client.ObjectStoreTieringInput
@@ -37,7 +35,7 @@ type fakeTieredStorage struct {
 
 func (f *fakeUMS) tieredStorage() *fakeTieredStorage {
 	return configState(f, "tieredStorage", func() *fakeTieredStorage {
-		return &fakeTieredStorage{stored: map[string]*client.ObjectStoreTiering{}, disabled: map[string]bool{}}
+		return &fakeTieredStorage{stored: map[string]*client.ObjectStoreTiering{}}
 	})
 }
 
@@ -48,7 +46,6 @@ func (s *fakeTieredStorage) tiering(stream string) client.ObjectStoreTiering {
 		t = *st
 		t.Rules = append([]client.ObjectStoreTierRule{}, st.Rules...)
 	}
-	t.Enabled = !s.disabled[stream]
 	return t
 }
 
@@ -166,9 +163,6 @@ func init() {
 		}
 		cur := s.tiering(in.Stream)
 		unchanged := stored != nil && sameTiering(&cur, in)
-		if s.disabled[in.Stream] && tieringCanMove(in) && !unchanged {
-			return nil, &configErr{msg: fmt.Sprintf("object store is not enabled for stream %s", in.Stream)}
-		}
 		if unchanged {
 			return cur, nil
 		}

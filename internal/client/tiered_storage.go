@@ -64,7 +64,6 @@ type ObjectStoreTierRule struct {
 // UpdatedAt nil. Rules come ordered by class, then resolution.
 type ObjectStoreTiering struct {
 	Stream    string                `json:"stream"`
-	Enabled   bool                  `json:"enabled"`
 	MaxTasks  int64                 `json:"maxTasks"`
 	Paused    bool                  `json:"paused"`
 	Rules     []ObjectStoreTierRule `json:"rules"`
@@ -86,7 +85,7 @@ type ObjectStoreTieringInput struct {
 	ExpectNew         *bool                 `json:"expectNew,omitempty"`
 }
 
-const objectStoreTieringFields = `stream enabled maxTasks paused rules { class resolution objectStoreAfter { value unit } } updatedBy updatedAt`
+const objectStoreTieringFields = `stream maxTasks paused rules { class resolution objectStoreAfter { value unit } } updatedBy updatedAt`
 
 // GetObjectStoreTierings reads every stream's tiering, in enum order.
 func (c *Client) GetObjectStoreTierings(ctx context.Context) ([]ObjectStoreTiering, error) {

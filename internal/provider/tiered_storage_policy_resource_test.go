@@ -77,7 +77,6 @@ func TestTieredStoragePolicy_Lifecycle(t *testing.T) {
 					resource.TestCheckNoResourceAttr(tsPolicyAddr, "rules.0.resolution"),
 					resource.TestCheckResourceAttr(tsPolicyAddr, "max_tasks", "4"),
 					resource.TestCheckResourceAttr(tsPolicyAddr, "paused", "false"),
-					resource.TestCheckResourceAttr(tsPolicyAddr, "enabled", "true"),
 					resource.TestCheckResourceAttr(tsPolicyAddr, "managed", "true"),
 					checkTieredStorage(ums, func(s *fakeTieredStorage) error {
 						if got := storedRules(s, "LOGS"); got != "__kf_default/=1 DAYS" {
@@ -399,11 +398,10 @@ func (c saveBeforeApplyCheck) CheckPlan(context.Context, plancheck.CheckPlanRequ
 	c.fn()
 }
 
-// On a stream with object store off, only a policy that moves nothing is
-// accepted, and the plan says so.
-func TestTieredStoragePolicy_DisabledStream(t *testing.T) {
+// Every stream can tier: a policy that moves data is accepted on any of
+// them, AGENTIC included.
+func TestTieredStoragePolicy_EveryStream(t *testing.T) {
 	ums := newFakeUMS(t)
-	ums.withConfig(func() { ums.tieredStorage().disabled["AGENTIC"] = true })
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -411,47 +409,14 @@ func TestTieredStoragePolicy_DisabledStream(t *testing.T) {
 				Config: tsPolicyConfig(ums.URL(), `
   stream = "AGENTIC"
   rules  = [`+tsRule("7d")+`]`),
-				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`(?s)Object store is off for this stream.*global.agentic.objectstore.enabled`),
-			},
-			{
-				Config: tsPolicyConfig(ums.URL(), `
-  stream = "AGENTIC"
-  rules  = [`+tsRule("never")+`]`),
-				Check: resource.TestCheckResourceAttr(tsPolicyAddr, "enabled", "false"),
-			},
-			{
-				Config: tsPolicyConfig(ums.URL(), `
-  stream = "AGENTIC"
-  paused = true
-  rules  = [`+tsRule("7d")+`]`),
-				Check: resource.TestCheckResourceAttr(tsPolicyAddr, "paused", "true"),
-			},
-		},
-	})
-}
-
-// A stream whose object store was turned off after its policy was saved:
-// re-locking it after a detach plans and applies, since the policy itself
-// doesn't change.
-func TestTieredStoragePolicy_RelockOnDisabledStream(t *testing.T) {
-	ums := newFakeUMS(t)
-	cfg := tsPolicyConfig(ums.URL(), `
-  stream = "LOGS_VIEWS"
-  rules  = [`+tsRule("7d")+`]`)
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{Config: cfg},
-			{
-				PreConfig: func() {
-					ums.withConfig(func() { ums.tieredStorage().disabled["LOGS_VIEWS"] = true })
-					ums.detachMarker(client.ManagedTypeObjectStorePolicy, "logs_views")
-				},
-				Config: cfg,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(tsPolicyAddr, "managed", "true"),
-					resource.TestCheckResourceAttr(tsPolicyAddr, "enabled", "false"),
+					resource.TestCheckResourceAttr(tsPolicyAddr, "paused", "false"),
+					checkTieredStorage(ums, func(s *fakeTieredStorage) error {
+						if got := storedRules(s, "AGENTIC"); got != "__kf_default/=7 DAYS" {
+							return fmt.Errorf("stored = %s", got)
+						}
+						return nil
+					}),
 				),
 			},
 		},
@@ -668,7 +633,7 @@ func (p *tsPolicyPlanner) value(stream string, paused bool, rules ...tftypes.Val
 	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
 	return objValue(p.typ, map[string]tftypes.Value{
 		"id": str(stream), "stream": str(stream), "max_tasks": tftypes.NewValue(tftypes.Number, 4),
-		"paused": tftypes.NewValue(tftypes.Bool, paused), "enabled": tftypes.NewValue(tftypes.Bool, true),
+		"paused":  tftypes.NewValue(tftypes.Bool, paused),
 		"managed": tftypes.NewValue(tftypes.Bool, true), "rules": tftypes.NewValue(p.rulesType, rules),
 	})
 }

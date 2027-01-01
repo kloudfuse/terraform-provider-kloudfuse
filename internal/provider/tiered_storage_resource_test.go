@@ -173,8 +173,8 @@ func TestTieredStorage_UnavailableNoOp(t *testing.T) {
 	ums := newFakeUMS(t)
 	ums.set(func(f *fakeUMS) {
 		f.capsUnavailable = map[string]string{
-			"kloudfuse_tiered_storage_policy": "object store disabled for every stream",
-			"kloudfuse_tiered_storage_cache":  "object store disabled for every stream",
+			"kloudfuse_tiered_storage_policy": "user-mgmt-service disabled",
+			"kloudfuse_tiered_storage_cache":  "user-mgmt-service disabled",
 		}
 		f.failConfigOps = map[string]int{"objectStoreTiering": 100, "objectStoreCache": 100}
 	})
@@ -191,7 +191,7 @@ func TestTieredStorage_UnavailableNoOp(t *testing.T) {
 	}{
 		{"policy", &TieredStoragePolicyResource{client: c}, map[string]tftypes.Value{
 			"id": str("RUM"), "stream": str("RUM"), "max_tasks": tftypes.NewValue(tftypes.Number, 4),
-			"paused": boolean(false), "enabled": boolean(true),
+			"paused": boolean(false),
 		}},
 		{"cache", &TieredStorageCacheResource{client: c}, map[string]tftypes.Value{
 			"id": str("default"), "percent": tftypes.NewValue(tftypes.Number, 20),

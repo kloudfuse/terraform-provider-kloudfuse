@@ -65,7 +65,6 @@ type TieredStoragePolicyResourceModel struct {
 	MaxTasks types.Int64  `tfsdk:"max_tasks"`
 	Paused   types.Bool   `tfsdk:"paused"`
 	Rules    types.Set    `tfsdk:"rules"`
-	Enabled  types.Bool   `tfsdk:"enabled"`
 	Managed  types.Bool   `tfsdk:"managed"`
 }
 
@@ -106,9 +105,7 @@ func (r *TieredStoragePolicyResource) Schema(ctx context.Context, req resource.S
 			"the Tiered Storage page can't change it. Destroying the resource stops managing the policy, removes the " +
 			"lock and leaves the policy as it is; nothing moves back. Creating it fails if the stream already has a " +
 			"saved policy that differs from the configuration, or if another configuration manages it; import it " +
-			"instead. Object store must be on for the stream (`global.<stream>.objectstore.enabled` in the Helm " +
-			"chart): on a stream where it's off, only a policy that moves nothing (`paused = true`, or every rule " +
-			"`never`) can be saved. Needs a Kloudfuse release that offers this resource at schema version 2.",
+			"instead. Every stream can tier: its rules alone decide what moves. Needs a Kloudfuse release that offers this resource at schema version 2.",
 		Attributes: map[string]schema.Attribute{
 			"managed": managedAttribute(),
 			"id": schema.StringAttribute{
@@ -168,11 +165,6 @@ func (r *TieredStoragePolicyResource) Schema(ctx context.Context, req resource.S
 						Validators: []validator.String{objectStoreAfterValidator{}},
 					},
 				}},
-			},
-			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether object store is on for the stream (`global.<stream>.objectstore.enabled` " +
-					"in the Helm chart). Read from the install.",
-				Computed: true,
 			},
 		},
 	}
@@ -255,9 +247,8 @@ func (r *TieredStoragePolicyResource) Configure(ctx context.Context, req resourc
 	r.client = c
 }
 
-// ModifyPlan plans enabled from the install, refuses a policy that would
-// move data on a stream whose object store is off, and warns before data
-// moves back to Server disk.
+// ModifyPlan checks the rules and the stream, and warns before data moves
+// back to Server disk.
 func (r *TieredStoragePolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -291,24 +282,13 @@ func (r *TieredStoragePolicyResource) ModifyPlan(ctx context.Context, req resour
 			fmt.Sprintf("This Kloudfuse release doesn't list a Tiered Storage policy for stream %s.", plan.Stream.ValueString()))
 		return
 	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("enabled"), live.Enabled)...)
-
 	if !rulesKnown || plan.Paused.IsUnknown() || plan.MaxTasks.IsUnknown() {
 		return
 	}
 	in := tieringInput(plan.Stream.ValueString(), plan.MaxTasks.ValueInt64(), plan.Paused.ValueBool(), rules)
 	// A plan whose policy is what's stored (only the lock changes, or nothing
-	// is saved yet but it matches) changes nothing, and the server accepts it
-	// on a stream whose object store is off.
+	// is saved yet but it matches) changes nothing: no data moves.
 	if sameTiering(live, in) {
-		return
-	}
-	if !live.Enabled && tieringCanMove(in) {
-		resp.Diagnostics.AddAttributeError(path.Root("rules"), "Object store is off for this stream",
-			fmt.Sprintf("Object store is off for stream %s (global.%s.objectstore.enabled in the Helm chart), so nothing "+
-				"would move its data. Turn it on in the chart first, or save a policy that moves nothing: set every "+
-				"rule's object_store_after to \"never\", or set paused = true.",
-				plan.Stream.ValueString(), client.ObjectStoreStreamKey(plan.Stream.ValueString())))
 		return
 	}
 	// Warned even when the plan pauses the policy: the stored age is gone
@@ -383,20 +363,6 @@ func sameTiering(t *client.ObjectStoreTiering, in client.ObjectStoreTieringInput
 	return true
 }
 
-// tieringCanMove reports whether a tiering can start moves: not paused, and
-// some rule has an age.
-func tieringCanMove(in client.ObjectStoreTieringInput) bool {
-	if in.Paused {
-		return false
-	}
-	for _, r := range in.Rules {
-		if r.ObjectStoreAfter != nil {
-			return true
-		}
-	}
-	return false
-}
-
 // movesBack names the stored rules with an age that in removes, sets to
 // never or lengthens: their data in the object store may move back. (A
 // removed metrics resolution rule falls back to the class's rollup or
@@ -432,7 +398,6 @@ func (m *TieredStoragePolicyResourceModel) set(ctx context.Context, t *client.Ob
 	m.Stream = types.StringValue(t.Stream)
 	m.MaxTasks = types.Int64Value(t.MaxTasks)
 	m.Paused = types.BoolValue(t.Paused)
-	m.Enabled = types.BoolValue(t.Enabled)
 	spelled := map[[2]string]string{}
 	for _, p := range prior {
 		spelled[p.key()] = p.ObjectStoreAfter.ValueString()
