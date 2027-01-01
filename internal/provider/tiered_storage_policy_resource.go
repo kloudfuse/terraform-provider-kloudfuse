@@ -204,19 +204,29 @@ func (r *TieredStoragePolicyResource) ValidateConfig(ctx context.Context, req re
 	}
 	var rules []tieredStorageRuleModel
 	resp.Diagnostics.Append(data.Rules.ElementsAs(ctx, &rules, false)...)
+	checkTieringRules(data.Stream, rules, &resp.Diagnostics)
+}
+
+// checkTieringRules refuses a resolution on a stream other than METRICS and
+// two rules for one (class, resolution). Values still unknown are skipped:
+// ValidateConfig calls it with what the configuration knows, and ModifyPlan
+// again once the plan knows the stream and every rule (Terraform plans once
+// more at apply, with every value known), so a rule that was unknown at
+// validate time never reaches setObjectStoreTiering unchecked.
+func checkTieringRules(stream types.String, rules []tieredStorageRuleModel, diags *diag.Diagnostics) {
 	seen := map[[2]string]bool{}
 	for _, rule := range rules {
-		if !rule.Resolution.IsNull() && !rule.Resolution.IsUnknown() && !data.Stream.IsUnknown() && !data.Stream.IsNull() &&
-			data.Stream.ValueString() != client.ObjectStoreStreamMetrics {
-			resp.Diagnostics.AddAttributeError(path.Root("rules"), "Only metrics rules take a resolution",
+		if !rule.Resolution.IsNull() && !rule.Resolution.IsUnknown() && !stream.IsUnknown() && !stream.IsNull() &&
+			stream.ValueString() != client.ObjectStoreStreamMetrics {
+			diags.AddAttributeError(path.Root("rules"), "Only metrics rules take a resolution",
 				fmt.Sprintf("The rule for class %q sets resolution %q, but stream %s has no rollups: only METRICS rules "+
-					"take a resolution.", rule.Class.ValueString(), rule.Resolution.ValueString(), data.Stream.ValueString()))
+					"take a resolution.", rule.Class.ValueString(), rule.Resolution.ValueString(), stream.ValueString()))
 		}
 		if rule.Class.IsUnknown() || rule.Resolution.IsUnknown() {
 			continue
 		}
 		if seen[rule.key()] {
-			resp.Diagnostics.AddAttributeError(path.Root("rules"), "Two rules for one class and resolution",
+			diags.AddAttributeError(path.Root("rules"), "Two rules for one class and resolution",
 				fmt.Sprintf("Class %q %s has more than one rule; give each class and resolution one rule.",
 					rule.Class.ValueString(), describeResolution(rule.Resolution.ValueString())))
 		}
@@ -264,6 +274,13 @@ func (r *TieredStoragePolicyResource) ModifyPlan(ctx context.Context, req resour
 	if resp.Diagnostics.HasError() || plan.Stream.IsUnknown() {
 		return
 	}
+	rules, rulesKnown := plan.rules(ctx, &resp.Diagnostics)
+	if rulesKnown {
+		checkTieringRules(plan.Stream, rules, &resp.Diagnostics)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	live, err := r.client.GetObjectStoreTiering(ctx, plan.Stream.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read the Tiered Storage policies", err.Error())
@@ -276,8 +293,7 @@ func (r *TieredStoragePolicyResource) ModifyPlan(ctx context.Context, req resour
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("enabled"), live.Enabled)...)
 
-	rules, ok := plan.rules(ctx, &resp.Diagnostics)
-	if !ok || plan.Paused.IsUnknown() || plan.MaxTasks.IsUnknown() {
+	if !rulesKnown || plan.Paused.IsUnknown() || plan.MaxTasks.IsUnknown() {
 		return
 	}
 	in := tieringInput(plan.Stream.ValueString(), plan.MaxTasks.ValueInt64(), plan.Paused.ValueBool(), rules)
@@ -295,12 +311,18 @@ func (r *TieredStoragePolicyResource) ModifyPlan(ctx context.Context, req resour
 				plan.Stream.ValueString(), client.ObjectStoreStreamKey(plan.Stream.ValueString())))
 		return
 	}
-	if back := movesBack(live, in); len(back) > 0 && !in.Paused {
+	// Warned even when the plan pauses the policy: the stored age is gone
+	// after this apply, so the plan that unpauses it has nothing to warn about.
+	if back := movesBack(live, in); len(back) > 0 {
+		when := "are downloaded back"
+		if in.Paused {
+			when = "are downloaded back once the policy is unpaused (paused = false)"
+		}
 		resp.Diagnostics.AddAttributeWarning(path.Root("rules"), "Data may move back to Server disk",
 			fmt.Sprintf("This plan removes, lengthens or sets to never the rules for %s of stream %s, so its segments in "+
-				"the object store that the new rules keep on Server disk are downloaded back to the Pinot servers' "+
-				"disks. Check that the servers have room for them; the Tiered Storage page shows the disk each server "+
-				"has.", strings.Join(back, ", "), plan.Stream.ValueString()))
+				"the object store that the new rules keep on Server disk %s to the Pinot servers' disks. Check that the "+
+				"servers have room for them; the Tiered Storage page shows the disk each server has.",
+				strings.Join(back, ", "), plan.Stream.ValueString(), when))
 	}
 }
 

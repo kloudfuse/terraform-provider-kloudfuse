@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 
@@ -27,83 +26,95 @@ const tieredStorageNever = "never"
 
 var periodPattern = regexp.MustCompile(`^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$`)
 
-// parsePeriod is a period's length, and false when s isn't a period.
-func parsePeriod(s string) (time.Duration, bool) {
+// Lengths are whole seconds in an int64, not time.Duration (which ends at
+// about 292 years): a period's components are signed 32-bit, as are the
+// server's age values, so 2147483647d (or 2147483647 YEARS) must still
+// have a length.
+
+const (
+	secondsPerMinute int64 = 60
+	secondsPerHour         = 60 * secondsPerMinute
+	secondsPerDay          = 24 * secondsPerHour
+)
+
+// parsePeriod is a period's length in seconds, and false when s isn't a
+// period (or a component doesn't fit a signed 32-bit integer).
+func parsePeriod(s string) (int64, bool) {
 	m := periodPattern.FindStringSubmatch(s)
 	if s == "" || m == nil {
 		return 0, false
 	}
-	units := []time.Duration{24 * time.Hour, time.Hour, time.Minute, time.Second}
-	var total time.Duration
+	units := []int64{secondsPerDay, secondsPerHour, secondsPerMinute, 1}
+	var total int64
 	for i, unit := range units {
 		if m[i+1] == "" {
 			continue
 		}
 		n, err := strconv.ParseInt(m[i+1], 10, 32)
-		if err != nil || time.Duration(n) > (math.MaxInt64-total)/unit {
+		if err != nil {
 			return 0, false
 		}
-		total += time.Duration(n) * unit
+		total += n * unit // at most 4 * 2^31 * 86400: no overflow
 	}
 	return total, true
 }
 
-// formatPeriod is d as a period, in days, hours, minutes and seconds ("0d"
-// for zero).
-func formatPeriod(d time.Duration) string {
-	if d <= 0 {
+// formatPeriod is a length in seconds as a period, in days, hours, minutes
+// and seconds ("0d" for zero).
+func formatPeriod(secs int64) string {
+	if secs <= 0 {
 		return "0d"
 	}
 	var b strings.Builder
 	for _, u := range []struct {
-		len  time.Duration
+		len  int64
 		name string
-	}{{24 * time.Hour, "d"}, {time.Hour, "h"}, {time.Minute, "m"}, {time.Second, "s"}} {
-		if n := d / u.len; n > 0 {
+	}{{secondsPerDay, "d"}, {secondsPerHour, "h"}, {secondsPerMinute, "m"}, {1, "s"}} {
+		if n := secs / u.len; n > 0 {
 			fmt.Fprintf(&b, "%d%s", n, u.name)
-			d %= u.len
+			secs %= u.len
 		}
 	}
 	return b.String()
 }
 
 // objectStoreAgeUnits are the age units config-mgmt-service stores, with
-// their lengths, longest first.
+// their lengths in seconds, longest first.
 var objectStoreAgeUnits = []struct {
 	unit string
-	len  time.Duration
+	len  int64
 }{
-	{"YEARS", 365 * 24 * time.Hour}, {"MONTHS", 30 * 24 * time.Hour}, {"WEEKS", 7 * 24 * time.Hour},
-	{"DAYS", 24 * time.Hour}, {"HOURS", time.Hour}, {"MINUTES", time.Minute}, {"SECONDS", time.Second},
+	{"YEARS", 365 * secondsPerDay}, {"MONTHS", 30 * secondsPerDay}, {"WEEKS", 7 * secondsPerDay},
+	{"DAYS", secondsPerDay}, {"HOURS", secondsPerHour}, {"MINUTES", secondsPerMinute}, {"SECONDS", 1},
 }
 
 // ageFromPeriod is a period as the age config-mgmt-service takes: a whole
 // number of the longest of days, hours, minutes and seconds that divides it
 // (the units a period is written in). False when s isn't a period or the
-// number doesn't fit a GraphQL Int.
+// number doesn't fit a GraphQL Int (signed 32-bit).
 func ageFromPeriod(s string) (client.ObjectStoreAge, bool) {
-	d, ok := parsePeriod(s)
+	secs, ok := parsePeriod(s)
 	if !ok {
 		return client.ObjectStoreAge{}, false
 	}
 	for _, u := range objectStoreAgeUnits[3:] {
-		if d%u.len == 0 {
-			n := int64(d / u.len)
+		if secs%u.len == 0 {
+			n := secs / u.len
 			return client.ObjectStoreAge{Value: n, Unit: u.unit}, n <= math.MaxInt32
 		}
 	}
-	return client.ObjectStoreAge{}, false // unreachable: a period is whole seconds
+	return client.ObjectStoreAge{}, false // unreachable: SECONDS divides everything
 }
 
-// ageLength is an age's length; false for a unit config-mgmt-service
-// doesn't store, or an overflow.
-func ageLength(a client.ObjectStoreAge) (time.Duration, bool) {
+// ageLength is an age's length in seconds; false for a unit
+// config-mgmt-service doesn't store, a negative value, or an overflow.
+func ageLength(a client.ObjectStoreAge) (int64, bool) {
 	for _, u := range objectStoreAgeUnits {
 		if u.unit == a.Unit {
-			if a.Value < 0 || time.Duration(a.Value) > math.MaxInt64/u.len {
+			if a.Value < 0 || a.Value > math.MaxInt64/u.len {
 				return 0, false
 			}
-			return time.Duration(a.Value) * u.len, true
+			return a.Value * u.len, true
 		}
 	}
 	return 0, false
@@ -116,8 +127,8 @@ func afterFromAge(a *client.ObjectStoreAge) string {
 	if a == nil {
 		return tieredStorageNever
 	}
-	if d, ok := ageLength(*a); ok {
-		return formatPeriod(d)
+	if secs, ok := ageLength(*a); ok {
+		return formatPeriod(secs)
 	}
 	return fmt.Sprintf("%d %s", a.Value, a.Unit)
 }

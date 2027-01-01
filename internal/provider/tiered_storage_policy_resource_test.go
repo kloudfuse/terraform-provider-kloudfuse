@@ -7,6 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -591,5 +595,187 @@ func TestTieredStoragePolicy_MovesBack(t *testing.T) {
 	in.Rules[0].ObjectStoreAfter = age(8, "DAYS")
 	if got := movesBack(stored, in); len(got) != 3 {
 		t.Errorf("a longer age isn't a move back: %v", got)
+	}
+}
+
+// Values known only at apply (terraform_data's id): the checks can't run
+// when the configuration is first validated, and nothing invalid is sent
+// once the values are known. (Terraform validates and plans again at apply;
+// TestTieredStoragePolicy_ModifyPlanChecksRules covers ModifyPlan's check
+// on its own.)
+func TestTieredStoragePolicy_RulesCheckedOnceKnown(t *testing.T) {
+	ums := newFakeUMS(t)
+	for _, tc := range []struct{ body, want string }{
+		// The stream is unknown at validate time: the resolution isn't checked there.
+		{`stream = trimsuffix("LOGS${terraform_data.x.id}", terraform_data.x.id)
+  rules  = [` + tsRule("1d", "rollup") + `]`, `Only metrics rules take a\s+resolution`},
+		// A resolution unknown at validate time makes the two rules one key.
+		{`stream = "METRICS"
+  rules  = [` + tsRule("1d", "rollup") + `,
+    { class = "__kf_default", resolution = trimsuffix("rollup${terraform_data.x.id}", terraform_data.x.id), object_store_after = "2d" }]`,
+			`Two rules for one class and\s+resolution`},
+	} {
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+			Steps: []resource.TestStep{{
+				Config:      tsPolicyConfig(ums.URL(), tc.body) + "\nresource \"terraform_data\" \"x\" {}\n",
+				ExpectError: regexp.MustCompile(tc.want),
+			}},
+		})
+		ums.withConfig(func() {
+			s := ums.tieredStorage()
+			if s.lastInput != nil {
+				t.Errorf("an invalid rule was sent: %+v", *s.lastInput)
+			}
+		})
+	}
+}
+
+// tsPolicyPlanner calls the resource's ModifyPlan directly, against ums.
+type tsPolicyPlanner struct {
+	r         *TieredStoragePolicyResource
+	sr        fwresource.SchemaResponse
+	typ       tftypes.Object
+	rulesType tftypes.Set
+}
+
+func newTSPolicyPlanner(t *testing.T, ums *fakeUMS) *tsPolicyPlanner {
+	t.Helper()
+	c, err := client.New(client.Config{URL: ums.URL(), Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &tsPolicyPlanner{r: &TieredStoragePolicyResource{client: c}}
+	p.r.Schema(context.Background(), fwresource.SchemaRequest{}, &p.sr)
+	p.typ, _ = p.sr.Schema.Type().TerraformType(context.Background()).(tftypes.Object)
+	p.rulesType, _ = p.typ.AttributeTypes["rules"].(tftypes.Set)
+	return p
+}
+
+// rule is a rules element; resolution "" is null.
+func (p *tsPolicyPlanner) rule(resolution, after string) tftypes.Value {
+	res := tftypes.NewValue(tftypes.String, nil)
+	if resolution != "" {
+		res = tftypes.NewValue(tftypes.String, resolution)
+	}
+	return tftypes.NewValue(p.rulesType.ElementType, map[string]tftypes.Value{
+		"class": tftypes.NewValue(tftypes.String, client.ObjectStoreDefaultClass), "resolution": res,
+		"object_store_after": tftypes.NewValue(tftypes.String, after)})
+}
+
+// value is the resource with every value known.
+func (p *tsPolicyPlanner) value(stream string, paused bool, rules ...tftypes.Value) tftypes.Value {
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	return objValue(p.typ, map[string]tftypes.Value{
+		"id": str(stream), "stream": str(stream), "max_tasks": tftypes.NewValue(tftypes.Number, 4),
+		"paused": tftypes.NewValue(tftypes.Bool, paused), "enabled": tftypes.NewValue(tftypes.Bool, true),
+		"managed": tftypes.NewValue(tftypes.Bool, true), "rules": tftypes.NewValue(p.rulesType, rules),
+	})
+}
+
+// plan runs ModifyPlan from state to plan.
+func (p *tsPolicyPlanner) plan(state, plan tftypes.Value) diag.Diagnostics {
+	req := fwresource.ModifyPlanRequest{
+		State: tfsdk.State{Schema: p.sr.Schema, Raw: state},
+		Plan:  tfsdk.Plan{Schema: p.sr.Schema, Raw: plan},
+	}
+	resp := fwresource.ModifyPlanResponse{Plan: req.Plan}
+	p.r.ModifyPlan(context.Background(), req, &resp)
+	return resp.Diagnostics
+}
+
+// ModifyPlan checks the rules itself, whatever ValidateConfig could see, and
+// refuses before reading or writing the tiering.
+func TestTieredStoragePolicy_ModifyPlanChecksRules(t *testing.T) {
+	ums := newFakeUMS(t)
+	p := newTSPolicyPlanner(t, ums)
+	for _, tc := range []struct {
+		name string
+		plan tftypes.Value
+		want string
+	}{
+		{"resolution off metrics", p.value("LOGS", false, p.rule("rollup", "1d")), "Only metrics rules take a resolution"},
+		{"duplicate", p.value("METRICS", false, p.rule("1800", "1d"), p.rule("1800", "2d")), "Two rules for one class and resolution"},
+	} {
+		diags := p.plan(tftypes.NewValue(p.typ, nil), tc.plan)
+		var got []string
+		for _, d := range diags {
+			if d.Severity() == diag.SeverityError {
+				got = append(got, d.Summary())
+			}
+		}
+		if len(got) != 1 || got[0] != tc.want {
+			t.Errorf("%s: errors %v, want %q", tc.name, got, tc.want)
+		}
+	}
+	// A valid metrics plan passes.
+	if diags := p.plan(tftypes.NewValue(p.typ, nil), p.value("METRICS", false, p.rule("", "7d"), p.rule("rollup", "30d"))); diags.HasError() {
+		t.Errorf("valid plan refused: %v", diags)
+	}
+}
+
+// Setting an age to never while pausing still warns, saying when the
+// download starts: the plan that unpauses has no stored age left to warn of.
+func TestTieredStoragePolicy_MovesBackWarnsWhenPaused(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() {
+		ums.tieredStorage().save(client.ObjectStoreTiering{Stream: "LOGS", MaxTasks: 4, Rules: []client.ObjectStoreTierRule{
+			{Class: client.ObjectStoreDefaultClass, ObjectStoreAfter: age(7, "DAYS")}}}, "admin@example.com")
+	})
+	p := newTSPolicyPlanner(t, ums)
+	for _, tc := range []struct {
+		paused bool
+		want   string
+	}{
+		{false, "are downloaded back to"},
+		{true, "once the policy is unpaused"},
+	} {
+		diags := p.plan(p.value("LOGS", false, p.rule("", "7d")), p.value("LOGS", tc.paused, p.rule("", "never")))
+		var warned bool
+		for _, d := range diags {
+			if d.Severity() == diag.SeverityError {
+				t.Errorf("paused=%v: error %s: %s", tc.paused, d.Summary(), d.Detail())
+			}
+			warned = warned || (d.Summary() == "Data may move back to Server disk" && strings.Contains(d.Detail(), tc.want))
+		}
+		if !warned {
+			t.Errorf("paused=%v: no move-back warning saying %q: %v", tc.paused, tc.want, diags)
+		}
+	}
+}
+
+// Ages reach the signed 32-bit limit of a period's components and of the
+// server's age values, past what a time.Duration holds (~292 years).
+func TestTieredStoragePolicy_AgesAt32BitLimit(t *testing.T) {
+	for _, p := range []string{"106752d", "2147483647d", "2147483647h", "2147483647s"} {
+		a, ok := ageFromPeriod(p)
+		if !ok {
+			t.Errorf("ageFromPeriod(%q) refused", p)
+			continue
+		}
+		back := afterFromAge(&a)
+		if !sameAfter(back, p) {
+			t.Errorf("%q -> %+v -> %q: not the same length", p, a, back)
+		}
+		if a2, ok := ageFromPeriod(back); !ok || !sameAge(&a, &a2) {
+			t.Errorf("%q -> %q isn't configurable again (%+v, %v)", p, back, a2, ok)
+		}
+	}
+	if got := afterFromAge(age(106752, "DAYS")); got != "106752d" {
+		t.Errorf("a UI-saved 106752 DAYS reads %q", got)
+	}
+	if got := afterFromAge(age(2147483647, "DAYS")); got != "2147483647d" {
+		t.Errorf("2147483647 DAYS reads %q", got)
+	}
+	for _, p := range []string{"2147483648d", "2147483647d1s"} {
+		if a, ok := ageFromPeriod(p); ok {
+			t.Errorf("ageFromPeriod(%q) = %+v: past a GraphQL Int", p, a)
+		}
+	}
+	if !sameAge(age(1, "YEARS"), age(365, "DAYS")) || !sameAfter("106752d", "2562048h") {
+		t.Error("lengths past time.Duration don't compare")
+	}
+	if _, ok := ageLength(client.ObjectStoreAge{Value: 2147483647, Unit: "YEARS"}); !ok {
+		t.Error("2147483647 YEARS has no length")
 	}
 }
