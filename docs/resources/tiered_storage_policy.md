@@ -44,7 +44,7 @@ resource "kloudfuse_tiered_storage_policy" "metrics" {
 
 ### Optional
 
-- `max_tasks` (Number) How many segment moves the Pinot controller runs at once for the stream. At least 1; defaults to 4.
+- `max_tasks` (Number) How many segment moves and repacks the Pinot controller runs at once in each of the stream's tables. At least 1; defaults to 4.
 - `paused` (Boolean) Stops new moves for the stream, keeping the rest of the policy. Defaults to `false`.
 
 ### Read-Only

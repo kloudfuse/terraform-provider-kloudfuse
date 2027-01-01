@@ -124,8 +124,8 @@ func (r *TieredStoragePolicyResource) Schema(ctx context.Context, req resource.S
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"max_tasks": schema.Int64Attribute{
-				MarkdownDescription: "How many segment moves the Pinot controller runs at once for the stream. At least " +
-					"1; defaults to 4.",
+				MarkdownDescription: "How many segment moves and repacks the Pinot controller runs at once in each of " +
+					"the stream's tables. At least 1; defaults to 4.",
 				Optional:   true,
 				Computed:   true,
 				Default:    int64default.StaticInt64(tieredStorageDefaultMaxTasks),
