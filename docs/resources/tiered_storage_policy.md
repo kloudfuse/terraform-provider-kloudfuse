@@ -3,32 +3,34 @@
 page_title: "kloudfuse_tiered_storage_policy Resource - kloudfuse"
 subcategory: ""
 description: |-
-  A stream's Tiered Storage policy: which tier the stream's segments move to once they're in an age window, and whether its queries read the object store copy. This is a stream's card on the Tiered Storage page. Every stream has a policy (the defaults until one is saved), so declare one resource per stream you manage; changing stream replaces it. While Terraform manages a stream's policy it's locked: the Tiered Storage page can't change it. Destroying the resource stops managing the policy, removes the lock and leaves the policy as it is; nothing moves back. Creating it fails if the stream already has a saved policy that differs from the configuration, or if another configuration manages it; import it instead. Object store must be on for the stream (global.<stream>.objectstore.enabled in the Helm chart): on a stream where it's off, only a policy that starts no work (no target_mode, or paused = true) can be saved.
+  A stream's Tiered Storage policy: when each retention class's data moves from Server disk to the object store ("Object store after"), how many moves run at once, and whether moves are paused. This is a stream's card on the Tiered Storage page. Data moves by segment, once the segment is older (from ingest time) than its class's rule; a class with no rule, or whose rule is never, stays on Server disk. Only segments in format v4 (packs) move: older segments stay on Server disk until repacked from the Tiered Storage page. Every stream has a policy (no rules until one is saved), so declare one resource per stream you manage; changing stream replaces it. While Terraform manages a stream's policy it's locked: the Tiered Storage page can't change it. Destroying the resource stops managing the policy, removes the lock and leaves the policy as it is; nothing moves back. Creating it fails if the stream already has a saved policy that differs from the configuration, or if another configuration manages it; import it instead. Object store must be on for the stream (global.<stream>.objectstore.enabled in the Helm chart): on a stream where it's off, only a policy that moves nothing (paused = true, or every rule never) can be saved. Needs a Kloudfuse release that offers this resource at schema version 2.
 ---
 
 # kloudfuse_tiered_storage_policy (Resource)
 
-A stream's Tiered Storage policy: which tier the stream's segments move to once they're in an age window, and whether its queries read the object store copy. This is a stream's card on the Tiered Storage page. Every stream has a policy (the defaults until one is saved), so declare one resource per stream you manage; changing `stream` replaces it. While Terraform manages a stream's policy it's locked: the Tiered Storage page can't change it. Destroying the resource stops managing the policy, removes the lock and leaves the policy as it is; nothing moves back. Creating it fails if the stream already has a saved policy that differs from the configuration, or if another configuration manages it; import it instead. Object store must be on for the stream (`global.<stream>.objectstore.enabled` in the Helm chart): on a stream where it's off, only a policy that starts no work (no `target_mode`, or `paused = true`) can be saved.
+A stream's Tiered Storage policy: when each retention class's data moves from Server disk to the object store ("Object store after"), how many moves run at once, and whether moves are paused. This is a stream's card on the Tiered Storage page. Data moves by segment, once the segment is older (from ingest time) than its class's rule; a class with no rule, or whose rule is `never`, stays on Server disk. Only segments in format v4 (packs) move: older segments stay on Server disk until repacked from the Tiered Storage page. Every stream has a policy (no rules until one is saved), so declare one resource per stream you manage; changing `stream` replaces it. While Terraform manages a stream's policy it's locked: the Tiered Storage page can't change it. Destroying the resource stops managing the policy, removes the lock and leaves the policy as it is; nothing moves back. Creating it fails if the stream already has a saved policy that differs from the configuration, or if another configuration manages it; import it instead. Object store must be on for the stream (`global.<stream>.objectstore.enabled` in the Helm chart): on a stream where it's off, only a policy that moves nothing (`paused = true`, or every rule `never`) can be saved. Needs a Kloudfuse release that offers this resource at schema version 2.
 
 ## Example Usage
 
 ```terraform
-# Logs older than a day live only in the object store.
+# Logs move to the object store once they're a day old.
 resource "kloudfuse_tiered_storage_policy" "logs" {
-  stream      = "LOGS"
-  target_mode = "OBJECTSTORE"
-  min_age     = "1d"
+  stream = "LOGS"
+  rules = [
+    { class = "__kf_default", object_store_after = "1d" },
+  ]
 }
 
-# Metrics between 7 and 90 days old get a copy in the object store and keep
-# the one on server disk, which their queries go on reading.
+# Metrics: raw data after 7 days, rollups after 30, except the 30-minute
+# rollup (1800 seconds), which stays on Server disk. Two moves at a time.
 resource "kloudfuse_tiered_storage_policy" "metrics" {
-  stream                 = "METRICS"
-  target_mode            = "BOTH"
-  min_age                = "7d"
-  max_age                = "90d"
-  max_tasks              = 2
-  query_use_object_store = false
+  stream    = "METRICS"
+  max_tasks = 2
+  rules = [
+    { class = "__kf_default", object_store_after = "7d" },
+    { class = "__kf_default", resolution = "rollup", object_store_after = "30d" },
+    { class = "__kf_default", resolution = "1800", object_store_after = "never" },
+  ]
 }
 ```
 
@@ -37,22 +39,31 @@ resource "kloudfuse_tiered_storage_policy" "metrics" {
 
 ### Required
 
+- `rules` (Attributes Set) The stream's whole rule set, at most one rule per `class` and `resolution`: a saved rule not listed is removed. An empty set moves nothing. (see [below for nested schema](#nestedatt--rules))
 - `stream` (String) The stream: `LOGS`, `LOGS_VIEWS`, `METRICS`, `TRACES`, `EVENTS`, `RUM` or `AGENTIC`. Changing it replaces the resource.
 
 ### Optional
 
-- `max_age` (String) The window's upper bound: segments older than this don't move. A period, longer than `min_age`. Unset: no upper bound.
 - `max_tasks` (Number) How many segment moves the Pinot controller runs at once for the stream. At least 1; defaults to 4.
-- `min_age` (String) The window's lower bound: segments younger than this don't move. A period: days, hours, minutes and seconds, each optional, in that order (`7d`, `1d12h`, `90m`). Periods of the same length are equal (`168h` is `7d`). Defaults to `7d`.
 - `paused` (Boolean) Stops new moves for the stream, keeping the rest of the policy. Defaults to `false`.
-- `query_use_object_store` (Boolean) Whether the stream's queries read the object store copy of segments that have both (`BOTH`). Off, they read the server copy; segments only in the object store are always read from it. Defaults to `true`.
-- `target_mode` (String) Where segments in the age window go: `LOCAL` (server disk only; "Server disk" on the Tiered Storage page), `BOTH` (server disk and the object store) or `OBJECTSTORE` (the object store only; servers read it through their cache). Unset: nothing moves. Segments outside the window stay where they are.
 
 ### Read-Only
 
 - `enabled` (Boolean) Whether object store is on for the stream (`global.<stream>.objectstore.enabled` in the Helm chart). Read from the install.
 - `id` (String) The stream, and the import ID.
 - `managed` (Boolean) Whether the object carries the "Managed by Terraform" lock, which blocks changes from the UI and other API clients. Terraform sets it on every create and update. It reads `false` after an import, or after an admin detaches the object in the UI; the next apply locks it again.
+
+<a id="nestedatt--rules"></a>
+### Nested Schema for `rules`
+
+Required:
+
+- `class` (String) The retention class: `__kf_default` for the stream's default class, whose rule segments with no class follow. Until retention classes come from the Helm chart, Kloudfuse accepts only `__kf_default`.
+- `object_store_after` (String) The age, from ingest time, at which the data moves to the object store: a period of days, hours, minutes and seconds, each optional, in that order (`30d`, `1d12h`, `90m`; `0d` moves a segment as soon as it's committed), or `never` to keep the data on Server disk. Periods of the same length are equal (`168h` is `7d`); an age saved on the Tiered Storage page in weeks, months or years reads as days (a month is 30 days, a year 365).
+
+Optional:
+
+- `resolution` (String) `METRICS` only: `rollup` for every rollup resolution without a rule of its own, or a rollup resolution in seconds (`"1800"`). Unset: the stream's data. A rollup segment follows its class's rule for its resolution, then for `rollup`, then the one with no resolution.
 
 ## Import
 

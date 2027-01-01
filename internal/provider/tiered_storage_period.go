@@ -6,21 +6,24 @@ import (
 	"math"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
 
-// Pinot period strings, the ages of a Tiered Storage policy: days, hours,
-// minutes and seconds, each optional, in that order ("7d", "1d12h", "90m").
-// config-mgmt-service compares them by length, so "168h" over a stored "7d"
-// changes nothing and the stored text stays; PeriodValue does the same, so
-// that plans no change.
+// A tiering rule's "object store after": a period (days, hours, minutes and
+// seconds, each optional, in that order: "7d", "1d12h", "90m", "0d") or
+// "never". config-mgmt-service takes an age as a whole number of a unit and
+// compares ages by length, so "168h" over a stored 7 DAYS changes nothing;
+// the provider compares them the same way and keeps the spelling it last
+// planned or read, so such a configuration plans no change.
+
+// tieredStorageNever is the object_store_after of a rule whose data never
+// moves (objectStoreAfter null).
+const tieredStorageNever = "never"
 
 var periodPattern = regexp.MustCompile(`^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$`)
 
@@ -45,86 +48,84 @@ func parsePeriod(s string) (time.Duration, bool) {
 	return total, true
 }
 
-// periodValidator requires a period longer than zero.
-type periodValidator struct{}
-
-func (periodValidator) Description(context.Context) string {
-	return "must be a period such as 7d, 1d12h or 90m, longer than zero"
-}
-
-func (v periodValidator) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
-
-func (periodValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
+// formatPeriod is d as a period, in days, hours, minutes and seconds ("0d"
+// for zero).
+func formatPeriod(d time.Duration) string {
+	if d <= 0 {
+		return "0d"
 	}
-	d, ok := parsePeriod(req.ConfigValue.ValueString())
-	if !ok || d <= 0 {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid period",
-			fmt.Sprintf("%q isn't a period longer than zero. Use days, hours, minutes and seconds, each optional, in that "+
-				"order, for example 7d, 1d12h or 90m.", req.ConfigValue.ValueString()))
+	var b strings.Builder
+	for _, u := range []struct {
+		len  time.Duration
+		name string
+	}{{24 * time.Hour, "d"}, {time.Hour, "h"}, {time.Minute, "m"}, {time.Second, "s"}} {
+		if n := d / u.len; n > 0 {
+			fmt.Fprintf(&b, "%d%s", n, u.name)
+			d %= u.len
+		}
 	}
+	return b.String()
 }
 
-// PeriodType is a string type for a period whose values are equal when they
-// are the same length.
-type PeriodType struct {
-	basetypes.StringType
+// objectStoreAgeUnits are the age units config-mgmt-service stores, with
+// their lengths, longest first.
+var objectStoreAgeUnits = []struct {
+	unit string
+	len  time.Duration
+}{
+	{"YEARS", 365 * 24 * time.Hour}, {"MONTHS", 30 * 24 * time.Hour}, {"WEEKS", 7 * 24 * time.Hour},
+	{"DAYS", 24 * time.Hour}, {"HOURS", time.Hour}, {"MINUTES", time.Minute}, {"SECONDS", time.Second},
 }
 
-var (
-	_ basetypes.StringTypable                    = PeriodType{}
-	_ basetypes.StringValuableWithSemanticEquals = PeriodValue{}
-)
-
-func (t PeriodType) Equal(o attr.Type) bool {
-	_, ok := o.(PeriodType)
-	return ok
-}
-
-func (t PeriodType) String() string { return "PeriodType" }
-
-func (t PeriodType) ValueFromString(_ context.Context, in basetypes.StringValue) (basetypes.StringValuable, diag.Diagnostics) {
-	return PeriodValue{StringValue: in}, nil
-}
-
-func (t PeriodType) ValueFromTerraform(ctx context.Context, in tftypes.Value) (attr.Value, error) {
-	v, err := t.StringType.ValueFromTerraform(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-	sv, ok := v.(basetypes.StringValue)
+// ageFromPeriod is a period as the age config-mgmt-service takes: a whole
+// number of the longest of days, hours, minutes and seconds that divides it
+// (the units a period is written in). False when s isn't a period or the
+// number doesn't fit a GraphQL Int.
+func ageFromPeriod(s string) (client.ObjectStoreAge, bool) {
+	d, ok := parsePeriod(s)
 	if !ok {
-		return nil, fmt.Errorf("unexpected value type %T", v)
+		return client.ObjectStoreAge{}, false
 	}
-	return PeriodValue{StringValue: sv}, nil
-}
-
-func (t PeriodType) ValueType(context.Context) attr.Value { return PeriodValue{} }
-
-// PeriodValue is a value of PeriodType.
-type PeriodValue struct {
-	basetypes.StringValue
-}
-
-func (v PeriodValue) Type(context.Context) attr.Type { return PeriodType{} }
-
-func (v PeriodValue) Equal(o attr.Value) bool {
-	other, ok := o.(PeriodValue)
-	return ok && v.StringValue.Equal(other.StringValue)
-}
-
-// StringSemanticEquals reports whether the two periods are the same length;
-// text that isn't a period compares as text.
-func (v PeriodValue) StringSemanticEquals(_ context.Context, newValuable basetypes.StringValuable) (bool, diag.Diagnostics) {
-	newValue, ok := newValuable.(PeriodValue)
-	if !ok {
-		return false, nil
+	for _, u := range objectStoreAgeUnits[3:] {
+		if d%u.len == 0 {
+			n := int64(d / u.len)
+			return client.ObjectStoreAge{Value: n, Unit: u.unit}, n <= math.MaxInt32
+		}
 	}
-	return samePeriod(v.ValueString(), newValue.ValueString()), nil
+	return client.ObjectStoreAge{}, false // unreachable: a period is whole seconds
 }
 
-func samePeriod(a, b string) bool {
+// ageLength is an age's length; false for a unit config-mgmt-service
+// doesn't store, or an overflow.
+func ageLength(a client.ObjectStoreAge) (time.Duration, bool) {
+	for _, u := range objectStoreAgeUnits {
+		if u.unit == a.Unit {
+			if a.Value < 0 || time.Duration(a.Value) > math.MaxInt64/u.len {
+				return 0, false
+			}
+			return time.Duration(a.Value) * u.len, true
+		}
+	}
+	return 0, false
+}
+
+// afterFromAge is a stored objectStoreAfter as object_store_after: a period,
+// or "never" for nil. An age the provider can't read keeps its value and
+// unit ("2 FORTNIGHTS"), which no configuration matches.
+func afterFromAge(a *client.ObjectStoreAge) string {
+	if a == nil {
+		return tieredStorageNever
+	}
+	if d, ok := ageLength(*a); ok {
+		return formatPeriod(d)
+	}
+	return fmt.Sprintf("%d %s", a.Value, a.Unit)
+}
+
+// sameAfter reports whether two object_store_after values are the same:
+// both never, or periods of the same length. Text that is neither compares
+// as text.
+func sameAfter(a, b string) bool {
 	da, okA := parsePeriod(a)
 	db, okB := parsePeriod(b)
 	if !okA || !okB {
@@ -133,34 +134,25 @@ func samePeriod(a, b string) bool {
 	return da == db
 }
 
-// NewPeriodValue wraps a string.
-func NewPeriodValue(s string) PeriodValue {
-	return PeriodValue{StringValue: basetypes.NewStringValue(s)}
+// objectStoreAfterValidator requires a period (zero or longer) or "never".
+type objectStoreAfterValidator struct{}
+
+func (objectStoreAfterValidator) Description(context.Context) string {
+	return `must be a period such as 7d, 1d12h or 90m, or "never"`
 }
 
-// NewPeriodNull is a null period.
-func NewPeriodNull() PeriodValue {
-	return PeriodValue{StringValue: basetypes.NewStringNull()}
+func (v objectStoreAfterValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
 }
 
-// samePeriodKeepsState plans the prior state's spelling when the configured
-// period is the same length, so a policy imported (or saved on the page) as
-// 7d under a configuration that says 168h plans no change.
-type samePeriodKeepsState struct{}
-
-func (samePeriodKeepsState) Description(context.Context) string {
-	return "Keeps the stored spelling of a period of the same length."
-}
-
-func (m samePeriodKeepsState) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-
-func (samePeriodKeepsState) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+func (objectStoreAfterValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || req.ConfigValue.ValueString() == tieredStorageNever {
 		return
 	}
-	if req.StateValue.ValueString() != req.PlanValue.ValueString() && samePeriod(req.StateValue.ValueString(), req.PlanValue.ValueString()) {
-		resp.PlanValue = req.StateValue
+	if _, ok := ageFromPeriod(req.ConfigValue.ValueString()); !ok {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid object_store_after",
+			fmt.Sprintf("%q isn't a period or \"never\". Use days, hours, minutes and seconds, each optional, in that "+
+				"order, for example 7d, 1d12h or 90m (0d moves data as soon as it's written), or \"never\" to keep the "+
+				"data on Server disk.", req.ConfigValue.ValueString()))
 	}
 }

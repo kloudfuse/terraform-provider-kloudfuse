@@ -1,3 +1,14 @@
+## Unreleased
+
+BREAKING CHANGES:
+
+* `kloudfuse_tiered_storage_policy` follows Tiered Storage on segment format v4, which has two modes, Server disk and Object store. It drops `target_mode`, `min_age`, `max_age` and `query_use_object_store`, and gains `rules`: per retention class (`class`, for now only `__kf_default`) and, for `METRICS`, per rollup resolution (`resolution`: `rollup` or a resolution in seconds), the age at which the data moves to the object store (`object_store_after`, a period such as `30d`) or `never`. `max_tasks` and `paused` stay. It writes through config-mgmt-service's `setObjectStoreTiering`, with the same `expectNew` / `expectedUpdatedAt` checks and lock. There's no state upgrader: no Kloudfuse release offered the earlier version (its capability table left the type out), so no state holds it. The provider refuses the resource unless the install offers it at schema version 2.
+
+ENHANCEMENTS:
+
+* Each resource is checked against the schema version the install offers for it (`kloudfuse_capabilities`' `schema_version`): an older version is refused ("isn't supported by this Kloudfuse release"), and a newer one asks to upgrade the provider. Every type but `kloudfuse_tiered_storage_policy` is at version 1.
+* `kloudfuse-tf-export` lists the Tiered Storage policies from `objectStoreTiering`.
+
 ## 1.0.0 (December 17, 2026)
 
 First release. Requires Kloudfuse 4.4.1 or later, which includes the "Managed by Terraform" support in user-mgmt-service and the owning services; every run checks this and stops on an install without it.

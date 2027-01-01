@@ -1,17 +1,19 @@
-# Logs older than a day live only in the object store.
+# Logs move to the object store once they're a day old.
 resource "kloudfuse_tiered_storage_policy" "logs" {
-  stream      = "LOGS"
-  target_mode = "OBJECTSTORE"
-  min_age     = "1d"
+  stream = "LOGS"
+  rules = [
+    { class = "__kf_default", object_store_after = "1d" },
+  ]
 }
 
-# Metrics between 7 and 90 days old get a copy in the object store and keep
-# the one on server disk, which their queries go on reading.
+# Metrics: raw data after 7 days, rollups after 30, except the 30-minute
+# rollup (1800 seconds), which stays on Server disk. Two moves at a time.
 resource "kloudfuse_tiered_storage_policy" "metrics" {
-  stream                 = "METRICS"
-  target_mode            = "BOTH"
-  min_age                = "7d"
-  max_age                = "90d"
-  max_tasks              = 2
-  query_use_object_store = false
+  stream    = "METRICS"
+  max_tasks = 2
+  rules = [
+    { class = "__kf_default", object_store_after = "7d" },
+    { class = "__kf_default", resolution = "rollup", object_store_after = "30d" },
+    { class = "__kf_default", resolution = "1800", object_store_after = "never" },
+  ]
 }

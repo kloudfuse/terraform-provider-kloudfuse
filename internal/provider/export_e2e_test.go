@@ -855,8 +855,7 @@ resource "kloudfuse_rate_control_policy" "metrics" {
 
 resource "kloudfuse_tiered_storage_policy" "logs" {
   stream = "LOGS"
-  target_mode = "OBJECTSTORE"
-  min_age = "1d"
+  rules = [{ class = "__kf_default", object_store_after = "1d" }]
 }
 `, map[string]string{"regions.csv": "code,region\nus,United States\neu,Europe\n"})
 	// Objects the provider can't import, each of which used to abort the

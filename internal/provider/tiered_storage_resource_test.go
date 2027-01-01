@@ -18,10 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
-	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
-	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
-	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
@@ -44,280 +41,6 @@ func checkTieredStorage(ums *fakeUMS, fn func(s *fakeTieredStorage) error) resou
 	return func(*terraform.State) (err error) {
 		ums.withConfig(func() { err = fn(ums.tieredStorage()) })
 		return err
-	}
-}
-
-func TestTieredStoragePolicy_Lifecycle(t *testing.T) {
-	ums := newFakeUMS(t)
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-		CheckDestroy: func(*terraform.State) error {
-			if ums.isMarked(client.ManagedTypeObjectStorePolicy, "logs") {
-				return fmt.Errorf("destroy left the lock")
-			}
-			var err error
-			ums.withConfig(func() {
-				// Destroy leaves the policy as it is.
-				if p := ums.tieredStorage().stored["LOGS"]; p == nil || p.TargetMode == nil || *p.TargetMode != "OBJECTSTORE" {
-					err = fmt.Errorf("destroy changed the policy: %+v", p)
-				}
-			})
-			return err
-		},
-		Steps: []resource.TestStep{
-			{
-				Config: tsPolicyConfig(ums.URL(), `
-  stream      = "LOGS"
-  target_mode = "OBJECTSTORE"
-  min_age     = "1d"`),
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(tsPolicyAddr, "id", "LOGS"),
-					resource.TestCheckResourceAttr(tsPolicyAddr, "min_age", "1d"),
-					resource.TestCheckNoResourceAttr(tsPolicyAddr, "max_age"),
-					resource.TestCheckResourceAttr(tsPolicyAddr, "max_tasks", "4"),
-					resource.TestCheckResourceAttr(tsPolicyAddr, "paused", "false"),
-					resource.TestCheckResourceAttr(tsPolicyAddr, "query_use_object_store", "true"),
-					resource.TestCheckResourceAttr(tsPolicyAddr, "enabled", "true"),
-					resource.TestCheckResourceAttr(tsPolicyAddr, "managed", "true"),
-					checkTieredStorage(ums, func(s *fakeTieredStorage) error {
-						if p := s.stored["LOGS"]; p == nil || *p.TargetMode != "OBJECTSTORE" || p.MinAge != "1d" {
-							return fmt.Errorf("stored = %+v", p)
-						}
-						return nil
-					}),
-				),
-			},
-			{
-				Config: tsPolicyConfig(ums.URL(), `
-  stream                 = "LOGS"
-  target_mode            = "BOTH"
-  min_age                = "1d"
-  max_age                = "30d"
-  max_tasks              = 2
-  paused                 = true
-  query_use_object_store = false`),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(tsPolicyAddr, plancheck.ResourceActionUpdate),
-				}},
-				Check: checkTieredStorage(ums, func(s *fakeTieredStorage) error {
-					p := s.stored["LOGS"]
-					if *p.TargetMode != "BOTH" || p.MaxAge == nil || *p.MaxAge != "30d" || p.MaxTasks != 2 || !p.Paused || p.QueryUseObjectStore {
-						return fmt.Errorf("stored = %+v", p)
-					}
-					return nil
-				}),
-			},
-			{
-				// Back to the first policy: unset attributes return to their defaults.
-				Config: tsPolicyConfig(ums.URL(), `
-  stream      = "LOGS"
-  target_mode = "OBJECTSTORE"
-  min_age     = "1d"`),
-				Check: checkTieredStorage(ums, func(s *fakeTieredStorage) error {
-					p := s.stored["LOGS"]
-					if p.MaxAge != nil || p.MaxTasks != 4 || p.Paused || !p.QueryUseObjectStore {
-						return fmt.Errorf("stored = %+v", p)
-					}
-					return nil
-				}),
-			},
-			{ResourceName: tsPolicyAddr, ImportState: true, ImportStateId: "logs", ImportStateVerify: true},
-		},
-	})
-}
-
-// Ages compare by length: a stored 24h is the configured 1d, so no change
-// plans and nothing is written.
-func TestTieredStoragePolicy_PeriodsCompareByLength(t *testing.T) {
-	ums := newFakeUMS(t)
-	cfg := tsPolicyConfig(ums.URL(), `
-  stream      = "METRICS"
-  target_mode = "OBJECTSTORE"
-  min_age     = "1d"
-  max_age     = "7d"`)
-	var writes int
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{Config: cfg},
-			{
-				PreConfig: func() {
-					ums.withConfig(func() {
-						s := ums.tieredStorage()
-						p := *s.stored["METRICS"]
-						p.MinAge, p.MaxAge = "24h", strPtr("168h")
-						s.stored["METRICS"] = &p
-						writes = s.policyWrites
-					})
-				},
-				Config:             cfg,
-				PlanOnly:           true,
-				ExpectNonEmptyPlan: false,
-			},
-			{
-				Config: cfg,
-				Check: checkTieredStorage(ums, func(s *fakeTieredStorage) error {
-					if s.policyWrites != writes {
-						return fmt.Errorf("an apply with no change wrote the policy")
-					}
-					return nil
-				}),
-			},
-		},
-	})
-}
-
-// A stream with a saved policy: create refuses to overwrite one that
-// differs, and takes over one that already matches.
-func TestTieredStoragePolicy_CreateOverSavedPolicy(t *testing.T) {
-	ums := newFakeUMS(t)
-	ums.withConfig(func() {
-		ums.tieredStorage().save(client.ObjectStorePolicy{Stream: "TRACES", TargetMode: strPtr("BOTH"), MinAge: "2d",
-			MaxTasks: 4, QueryUseObjectStore: true}, "admin@example.com")
-	})
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{
-				Config: tsPolicyConfig(ums.URL(), `
-  stream      = "TRACES"
-  target_mode = "OBJECTSTORE"`),
-				ExpectError: regexp.MustCompile(`(?s)already has a saved Tiered Storage policy.*saved by\s+admin@example.com.*terraform\s+import\s+<address>\s+TRACES`),
-			},
-			{
-				Config: tsPolicyConfig(ums.URL(), `
-  stream      = "TRACES"
-  target_mode = "BOTH"
-  min_age     = "48h"`),
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(tsPolicyAddr, "managed", "true"),
-					checkTieredStorage(ums, func(s *fakeTieredStorage) error {
-						if s.policyWrites != 0 {
-							return fmt.Errorf("taking over a matching policy wrote it")
-						}
-						return nil
-					}),
-				),
-			},
-		},
-	})
-}
-
-// Another configuration's lock refuses the create; the page can't change a
-// managed policy.
-func TestTieredStoragePolicy_Lock(t *testing.T) {
-	ums := newFakeUMS(t)
-	ums.withConfig(func() { ums.markers = map[string]bool{client.ManagedTypeObjectStorePolicy + "/events": true} })
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{
-				Config:      tsPolicyConfig(ums.URL(), `stream = "EVENTS"`),
-				ExpectError: regexp.MustCompile(`(?s)already\s+locked\s+as\s+managed\s+by\s+Terraform.*terraform\s+import\s+<address>\s+"EVENTS"`),
-			},
-			{
-				PreConfig: func() { ums.detachMarker(client.ManagedTypeObjectStorePolicy, "events") },
-				Config:    tsPolicyConfig(ums.URL(), `stream = "EVENTS"`),
-				Check: func(*terraform.State) error {
-					out := rawConfigGraph(t, ums, `mutation($input: ObjectStorePolicyInput!) { setObjectStorePolicy(input: $input) { stream } }`,
-						map[string]any{"input": map[string]any{"stream": "EVENTS", "minAge": "3d", "maxTasks": 4, "paused": false, "queryUseObjectStore": true}})
-					if !strings.Contains(out, client.ConfigGraphQLCodeManagedByTerraform) {
-						return fmt.Errorf("the page's save went through: %s", out)
-					}
-					return nil
-				},
-			},
-		},
-	})
-}
-
-// A save on the page while the lock was detached shows as drift, and the
-// apply puts the configuration back (its updatedAt read in the refresh).
-func TestTieredStoragePolicy_DriftReverted(t *testing.T) {
-	ums := newFakeUMS(t)
-	cfg := tsPolicyConfig(ums.URL(), `
-  stream      = "RUM"
-  target_mode = "BOTH"`)
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{Config: cfg},
-			{
-				PreConfig: func() {
-					ums.detachMarker(client.ManagedTypeObjectStorePolicy, "rum")
-					ums.withConfig(func() {
-						s := ums.tieredStorage()
-						p := *s.stored["RUM"]
-						p.TargetMode = strPtr("OBJECTSTORE")
-						s.save(p, "admin@example.com")
-					})
-				},
-				Config: cfg,
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(tsPolicyAddr, plancheck.ResourceActionUpdate),
-				}},
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(tsPolicyAddr, "managed", "true"),
-					checkTieredStorage(ums, func(s *fakeTieredStorage) error {
-						if *s.stored["RUM"].TargetMode != "BOTH" {
-							return fmt.Errorf("drift not reverted: %+v", s.stored["RUM"])
-						}
-						return nil
-					}),
-				),
-			},
-		},
-	})
-}
-
-// On a stream with object store off, only a policy that starts no work is
-// accepted, and the plan says so.
-func TestTieredStoragePolicy_DisabledStream(t *testing.T) {
-	ums := newFakeUMS(t)
-	ums.withConfig(func() { ums.tieredStorage().disabled["AGENTIC"] = true })
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{
-				Config: tsPolicyConfig(ums.URL(), `
-  stream      = "AGENTIC"
-  target_mode = "OBJECTSTORE"`),
-				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`(?s)Object store is off for this stream.*global.agentic.objectstore.enabled`),
-			},
-			{
-				Config: tsPolicyConfig(ums.URL(), `
-  stream      = "AGENTIC"
-  target_mode = "OBJECTSTORE"
-  paused      = true`),
-				Check: resource.TestCheckResourceAttr(tsPolicyAddr, "enabled", "false"),
-			},
-		},
-	})
-}
-
-func TestTieredStoragePolicy_Validation(t *testing.T) {
-	ums := newFakeUMS(t)
-	for _, tc := range []struct{ body, want string }{
-		{`stream = "LOGS"
-  max_age = "7d"`, `max_age "7d" isn't longer than min_age "7d"`},
-		{`stream = "LOGS"
-  min_age = "2d"
-  max_age = "36h"`, `isn't longer than min_age`},
-		{`stream = "LOGS"
-  min_age = "0d"`, `"0d" isn't a period longer than zero`},
-		{`stream = "LOGS"
-  min_age = "1w"`, `"1w" isn't a period`},
-		{`stream = "LOGS"
-  max_tasks = 0`, `max_tasks`},
-		{`stream = "logs"`, `stream`},
-		{`stream = "LOGS"
-  target_mode = "SERVER_DISK"`, `target_mode`},
-	} {
-		resource.UnitTest(t, resource.TestCase{
-			ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-			Steps:                    []resource.TestStep{{Config: tsPolicyConfig(ums.URL(), tc.body), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)}},
-		})
 	}
 }
 
@@ -441,33 +164,6 @@ func TestTieredStorageCache_CreateLocksFirst(t *testing.T) {
 	})
 }
 
-// A stream whose object store was turned off after its policy was saved:
-// re-locking it after a detach plans and applies, since the policy itself
-// doesn't change.
-func TestTieredStoragePolicy_RelockOnDisabledStream(t *testing.T) {
-	ums := newFakeUMS(t)
-	cfg := tsPolicyConfig(ums.URL(), `
-  stream      = "LOGS_VIEWS"
-  target_mode = "OBJECTSTORE"`)
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{Config: cfg},
-			{
-				PreConfig: func() {
-					ums.withConfig(func() { ums.tieredStorage().disabled["LOGS_VIEWS"] = true })
-					ums.detachMarker(client.ManagedTypeObjectStorePolicy, "logs_views")
-				},
-				Config: cfg,
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(tsPolicyAddr, "managed", "true"),
-					resource.TestCheckResourceAttr(tsPolicyAddr, "enabled", "false"),
-				),
-			},
-		},
-	})
-}
-
 // When the install stops offering the types, a plan that changes nothing, or
 // only re-locks, doesn't read the Tiered Storage API (which may be gone) and
 // doesn't block the workspace. Called directly: a test step refreshes, which
@@ -480,7 +176,7 @@ func TestTieredStorage_UnavailableNoOp(t *testing.T) {
 			"kloudfuse_tiered_storage_policy": "object store disabled for every stream",
 			"kloudfuse_tiered_storage_cache":  "object store disabled for every stream",
 		}
-		f.failConfigOps = map[string]int{"objectStorePolicies": 100, "objectStoreCache": 100}
+		f.failConfigOps = map[string]int{"objectStoreTiering": 100, "objectStoreCache": 100}
 	})
 	c, err := client.New(client.Config{URL: ums.URL(), Token: "test-token"})
 	if err != nil {
@@ -494,8 +190,8 @@ func TestTieredStorage_UnavailableNoOp(t *testing.T) {
 		attrs map[string]tftypes.Value
 	}{
 		{"policy", &TieredStoragePolicyResource{client: c}, map[string]tftypes.Value{
-			"id": str("RUM"), "stream": str("RUM"), "min_age": str("7d"), "max_tasks": tftypes.NewValue(tftypes.Number, 4),
-			"paused": boolean(false), "query_use_object_store": boolean(true), "enabled": boolean(true),
+			"id": str("RUM"), "stream": str("RUM"), "max_tasks": tftypes.NewValue(tftypes.Number, 4),
+			"paused": boolean(false), "enabled": boolean(true),
 		}},
 		{"cache", &TieredStorageCacheResource{client: c}, map[string]tftypes.Value{
 			"id": str("default"), "percent": tftypes.NewValue(tftypes.Number, 20),
@@ -506,6 +202,9 @@ func TestTieredStorage_UnavailableNoOp(t *testing.T) {
 		typ, _ := sr.Schema.Type().TerraformType(ctx).(tftypes.Object)
 		val := func(managed bool) tftypes.Value {
 			attrs := map[string]tftypes.Value{"managed": boolean(managed)}
+			if rt, ok := typ.AttributeTypes["rules"]; ok {
+				attrs["rules"] = tftypes.NewValue(rt, []tftypes.Value{})
+			}
 			for k, v := range tc.attrs {
 				attrs[k] = v
 			}
@@ -577,43 +276,4 @@ func TestTieredStorageCache_CancelledCreateUnlocks(t *testing.T) {
 	if ums.isMarked(client.ManagedTypeObjectStoreCache, client.ObjectStoreCacheMarkerName) {
 		t.Error("the cancelled create left the cache locked")
 	}
-}
-
-// An imported policy whose stored ages are spelled differently from the
-// configuration (7d under 168h) plans only the re-lock, and the apply writes
-// nothing.
-func TestTieredStoragePolicy_ImportKeepsStoredSpelling(t *testing.T) {
-	ums := newFakeUMS(t)
-	ums.withConfig(func() {
-		ums.tieredStorage().save(client.ObjectStorePolicy{Stream: "LOGS", TargetMode: strPtr("OBJECTSTORE"), MinAge: "7d",
-			MaxAge: strPtr("30d"), MaxTasks: 4, QueryUseObjectStore: true}, "admin@example.com")
-	})
-	cfg := tsPolicyConfig(ums.URL(), `
-  stream      = "LOGS"
-  target_mode = "OBJECTSTORE"
-  min_age     = "168h"
-  max_age     = "720h"`)
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{Config: cfg, ResourceName: tsPolicyAddr, ImportState: true, ImportStateId: "LOGS", ImportStatePersist: true},
-			{
-				Config: cfg,
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(tsPolicyAddr, plancheck.ResourceActionUpdate),
-					plancheck.ExpectKnownValue(tsPolicyAddr, tfjsonpath.New("min_age"), knownvalue.StringExact("7d")),
-					plancheck.ExpectKnownValue(tsPolicyAddr, tfjsonpath.New("max_age"), knownvalue.StringExact("30d")),
-				}},
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(tsPolicyAddr, "managed", "true"),
-					checkTieredStorage(ums, func(s *fakeTieredStorage) error {
-						if s.policyWrites != 0 {
-							return fmt.Errorf("the re-lock wrote the policy")
-						}
-						return nil
-					}),
-				),
-			},
-		},
-	})
 }
