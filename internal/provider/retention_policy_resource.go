@@ -33,10 +33,11 @@ var (
 	_ resource.ResourceWithValidateConfig = &RetentionPolicyResource{}
 )
 
-// retentionUpdatedAtKey is the private state key of the stored rows'
-// updatedAt ("class/resolution" -> updatedAt), each sent back as the row's
-// expectedUpdatedAt.
-const retentionUpdatedAtKey = "updated_at"
+// retentionRowsReadKey is the private state key of the stream's rows as last
+// read ("class/resolution" -> value, unit and updatedAt), every row, managed
+// or not: an update sends only the rules whose value differs from it, each
+// with its updatedAt as the row's expectedUpdatedAt.
+const retentionRowsReadKey = "rows_read"
 
 // NewRetentionPolicyResource returns the kloudfuse_retention_policy resource.
 func NewRetentionPolicyResource() resource.Resource { return &RetentionPolicyResource{} }
@@ -97,11 +98,11 @@ func (r *RetentionPolicyResource) Schema(ctx context.Context, req resource.Schem
 			"`global.retentionPolicy`: this resource sets their values, and can't add or remove a class. Declare one " +
 			"resource per stream you manage; changing `stream` replaces it. It manages the classes listed in `rules`; " +
 			"the stream's other classes keep their values. While Terraform manages a stream's retention it's locked: " +
-			"the Retention page can't change any of the stream's classes. Destroying the resource, or removing a rule " +
+			"the Tiered Storage page can't change any of the stream's classes. Destroying the resource, or removing a rule " +
 			"from `rules`, stops managing the values and leaves them as they are (Kloudfuse has no way to put a " +
 			"class back to the chart's value); destroying also removes the lock.\n\n" +
 			"Pinot's deletion guards apply a retention below the retention floor (1 day by default), or one that " +
-			"would delete a large part of a table in one run, only once it's confirmed, as the Retention page asks " +
+			"would delete a large part of a table in one run, only once it's confirmed, as the Tiered Storage page asks " +
 			"after its delete preview. An apply that needs a confirmation fails and says why; set `confirm = true` " +
 			"to save the change confirmed.",
 		Attributes: map[string]schema.Attribute{
@@ -155,7 +156,7 @@ func (r *RetentionPolicyResource) Schema(ctx context.Context, req resource.Schem
 				}},
 			},
 			"confirm": schema.BoolAttribute{
-				MarkdownDescription: "Saves this apply's changes as confirmed, as the Retention page's confirmation after " +
+				MarkdownDescription: "Saves this apply's changes as confirmed, as the Tiered Storage page's confirmation after " +
 					"its delete preview does: Pinot then applies a retention below the retention floor, or one that " +
 					"deletes a large part of a table. Set it only after the apply without it failed asking for a " +
 					"confirmation (the error shows what the change would delete), and set it back to `false` once " +
@@ -344,14 +345,36 @@ func (m *RetentionPolicyResourceModel) set(ctx context.Context, stream string, l
 	return diags
 }
 
-// retentionUpdatedAts is the private state's rows' updatedAt.
-type retentionUpdatedAts map[string]string
+// retentionRowRead is one stored row as last read.
+type retentionRowRead struct {
+	Value     int64  `json:"value"`
+	Unit      string `json:"unit"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// retentionRowsRead are the stream's rows as last read, by
+// retentionPrivateKey.
+type retentionRowsRead map[string]retentionRowRead
 
 func retentionPrivateKey(class, resolution string) string { return class + "/" + resolution }
 
-func loadRetentionUpdatedAts(ctx context.Context, priv privateGetter, diags *diag.Diagnostics) retentionUpdatedAts {
-	out := retentionUpdatedAts{}
-	raw, d := priv.GetKey(ctx, retentionUpdatedAtKey)
+// rowsRead indexes rows as read.
+func rowsRead(rows []client.RetentionPolicy) retentionRowsRead {
+	out := retentionRowsRead{}
+	out.record(rows)
+	return out
+}
+
+// record replaces the rows' entries with what was read or saved.
+func (m retentionRowsRead) record(rows []client.RetentionPolicy) {
+	for _, p := range rows {
+		m[retentionPrivateKey(p.Class, p.Resolution)] = retentionRowRead{Value: p.Value, Unit: p.Unit, UpdatedAt: p.UpdatedAt}
+	}
+}
+
+func loadRetentionRowsRead(ctx context.Context, priv privateGetter, diags *diag.Diagnostics) retentionRowsRead {
+	out := retentionRowsRead{}
+	raw, d := priv.GetKey(ctx, retentionRowsReadKey)
 	diags.Append(d...)
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &out)
@@ -359,26 +382,30 @@ func loadRetentionUpdatedAts(ctx context.Context, priv privateGetter, diags *dia
 	return out
 }
 
-func (u retentionUpdatedAts) save(ctx context.Context, priv privateSetter, diags *diag.Diagnostics) {
-	b, _ := json.Marshal(u)
-	diags.Append(priv.SetKey(ctx, retentionUpdatedAtKey, b)...)
+func (m retentionRowsRead) save(ctx context.Context, priv privateSetter, diags *diag.Diagnostics) {
+	b, _ := json.Marshal(m)
+	diags.Append(priv.SetKey(ctx, retentionRowsReadKey, b)...)
 }
 
-// retentionChanges are the plan's rules whose value differs from base's (the
-// stored rows, or the last state), as setRetentionPolicies' input, each with
-// the updatedAt last read, when there is one; ordered by class, then
-// resolution. A rule base doesn't hold is sent: config-mgmt-service writes
-// nothing for a value it already has.
-func retentionChanges(stream string, plan []retentionRuleModel, base map[[2]string][2]string, updatedAt retentionUpdatedAts) []client.RetentionPolicyUpdate {
+// retentionChanges are the plan's rules whose value differs from the row's
+// as last read, as setRetentionPolicies' input, each with that read's
+// updatedAt; ordered by class, then resolution. A rule whose row wasn't read
+// (ModifyPlan refuses one the stream doesn't have) is sent, and
+// config-mgmt-service refuses it. Comparing with every row read, not only
+// the rules in state, keeps a newly listed rule whose value is already
+// stored from being sent: it would need a preview for nothing, and confirm =
+// true would confirm it.
+func retentionChanges(stream string, plan []retentionRuleModel, read retentionRowsRead) []client.RetentionPolicyUpdate {
 	var out []client.RetentionPolicyUpdate
 	for _, r := range plan {
-		value, unit := fmt.Sprint(r.Value.ValueInt64()), r.Unit.ValueString()
-		if b, ok := base[r.key()]; ok && b == [2]string{value, unit} {
+		u := client.RetentionPolicyUpdate{Stream: stream, Class: r.Class.ValueString(), Resolution: r.Resolution.ValueString(),
+			Value: r.Value.ValueInt64(), Unit: r.Unit.ValueString()}
+		row, ok := read[retentionPrivateKey(u.Class, u.Resolution)]
+		if ok && row.Value == u.Value && row.Unit == u.Unit {
 			continue
 		}
-		u := client.RetentionPolicyUpdate{Stream: stream, Class: r.Class.ValueString(), Resolution: r.Resolution.ValueString(),
-			Value: r.Value.ValueInt64(), Unit: unit}
-		if at, ok := updatedAt[retentionPrivateKey(u.Class, u.Resolution)]; ok && at != "" {
+		if ok && row.UpdatedAt != "" {
+			at := row.UpdatedAt
 			u.ExpectedUpdatedAt = &at
 		}
 		out = append(out, u)
@@ -392,28 +419,10 @@ func retentionChanges(stream string, plan []retentionRuleModel, base map[[2]stri
 	return out
 }
 
-// storedValues indexes rows' values by key.
-func storedValues(live []client.RetentionPolicy) map[[2]string][2]string {
-	out := map[[2]string][2]string{}
-	for _, p := range live {
-		out[retentionRowKey(p)] = [2]string{fmt.Sprint(p.Value), p.Unit}
-	}
-	return out
-}
-
-// ruleValues indexes rules' values by key.
-func ruleValues(rules []retentionRuleModel) map[[2]string][2]string {
-	out := map[[2]string][2]string{}
-	for _, r := range rules {
-		out[r.key()] = [2]string{fmt.Sprint(r.Value.ValueInt64()), r.Unit.ValueString()}
-	}
-	return out
-}
-
 // write saves the changes (none: nothing is sent) and records the saved
-// rows' updatedAt. It reports false after adding the error.
+// rows in read. It reports false after adding the error.
 func (r *RetentionPolicyResource) write(ctx context.Context, stream string, changes []client.RetentionPolicyUpdate, confirm bool,
-	updatedAt retentionUpdatedAts, diags *diag.Diagnostics) bool {
+	read retentionRowsRead, diags *diag.Diagnostics) bool {
 	if len(changes) == 0 {
 		return true
 	}
@@ -422,9 +431,7 @@ func (r *RetentionPolicyResource) write(ctx context.Context, stream string, chan
 		writeRetentionError(stream, err, diags)
 		return false
 	}
-	for _, p := range saved {
-		updatedAt[retentionPrivateKey(p.Class, p.Resolution)] = p.UpdatedAt
-	}
+	read.record(saved)
 	return true
 }
 
@@ -445,7 +452,7 @@ func writeRetentionError(stream string, err error, diags *diag.Diagnostics) {
 	case code == client.RetentionCodePreviewUnavailable:
 		diags.AddError("Couldn't check whether the retention change needs a confirmation",
 			fmt.Sprintf("Kloudfuse didn't save stream %s's retention, because the Pinot controller couldn't say what "+
-				"it would delete: %s. Apply again later; or, after checking the delete preview on the Retention page, "+
+				"it would delete: %s. Apply again later; or, after checking the delete preview on the Tiered Storage page, "+
 				"set confirm = true to save it confirmed without the check.", stream, err))
 	case client.IsGraphQLConflict(err):
 		diags.AddError("Retention policy changed since the plan",
@@ -473,22 +480,19 @@ func (r *RetentionPolicyResource) Create(ctx context.Context, req resource.Creat
 		return
 	}
 	// The classes exist already, with the chart's values or ones saved on the
-	// Retention page: the create sets the ones that differ, each bound to the
+	// Tiered Storage page: the create sets the ones that differ, each bound to the
 	// version read here.
 	live, err := r.client.GetRetentionPolicies(ctx, stream)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read the retention policies", err.Error())
 		return
 	}
-	updatedAt := retentionUpdatedAts{}
-	for _, p := range live {
-		updatedAt[retentionPrivateKey(p.Class, p.Resolution)] = p.UpdatedAt
-	}
-	changes := retentionChanges(stream, rules, storedValues(live), updatedAt)
-	if !r.write(ctx, stream, changes, plan.Confirm.ValueBool(), updatedAt, &resp.Diagnostics) {
+	read := rowsRead(live)
+	changes := retentionChanges(stream, rules, read)
+	if !r.write(ctx, stream, changes, plan.Confirm.ValueBool(), read, &resp.Diagnostics) {
 		return
 	}
-	updatedAt.save(ctx, resp.Private, &resp.Diagnostics)
+	read.save(ctx, resp.Private, &resp.Diagnostics)
 	plan.ID = types.StringValue(stream)
 	plan.Managed = lockAfterCreate(ctx, r.client, client.ManagedTypeRetentionPolicy, key, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -509,37 +513,32 @@ func (r *RetentionPolicyResource) Read(ctx context.Context, req resource.ReadReq
 	imported := state.Rules.IsNull()
 	prior, _ := state.rules(ctx, &resp.Diagnostics)
 	resp.Diagnostics.Append(state.set(ctx, stream, live, prior, imported)...)
-	updatedAt := retentionUpdatedAts{}
-	for _, p := range live {
-		updatedAt[retentionPrivateKey(p.Class, p.Resolution)] = p.UpdatedAt
-	}
-	updatedAt.save(ctx, resp.Private, &resp.Diagnostics)
+	rowsRead(live).save(ctx, resp.Private, &resp.Diagnostics)
 	state.Managed = readLocked(ctx, r.client, client.ManagedTypeRetentionPolicy, client.ObjectStoreStreamKey(stream), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *RetentionPolicyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan, state RetentionPolicyResourceModel
+	var plan RetentionPolicyResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	rules, _ := plan.rules(ctx, &resp.Diagnostics)
-	prior, _ := state.rules(ctx, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	stream := plan.Stream.ValueString()
-	// Only what changed since the last read, each bound to the version read
-	// then: a save by someone else in between (the page, while the lock was
-	// detached) fails with CONFLICT instead of being overwritten unseen.
-	updatedAt := loadRetentionUpdatedAts(ctx, req.Private, &resp.Diagnostics)
-	changes := retentionChanges(stream, rules, ruleValues(prior), updatedAt)
-	if !r.write(ctx, stream, changes, plan.Confirm.ValueBool(), updatedAt, &resp.Diagnostics) {
+	// Only what differs from the rows as the refresh read them (every row,
+	// listed in state or not), each bound to the version read then: a save by
+	// someone else in between (the page, while the lock was detached) fails
+	// with CONFLICT instead of being overwritten unseen.
+	read := loadRetentionRowsRead(ctx, req.Private, &resp.Diagnostics)
+	changes := retentionChanges(stream, rules, read)
+	if !r.write(ctx, stream, changes, plan.Confirm.ValueBool(), read, &resp.Diagnostics) {
 		return
 	}
-	updatedAt.save(ctx, resp.Private, &resp.Diagnostics)
+	read.save(ctx, resp.Private, &resp.Diagnostics)
 	plan.Managed = lockObject(ctx, r.client, client.ManagedTypeRetentionPolicy, client.ObjectStoreStreamKey(stream), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -557,7 +556,7 @@ func (r *RetentionPolicyResource) Delete(ctx context.Context, req resource.Delet
 	key := client.ObjectStoreStreamKey(state.Stream.ValueString())
 	if err := r.client.DetachManagedObject(ctx, client.ManagedTypeRetentionPolicy, key); err != nil {
 		resp.Diagnostics.AddError("Failed to remove the retention policy's Managed by Terraform marker",
-			fmt.Sprintf("Stream %s's marker in user-mgmt-service couldn't be removed, so the Retention page still "+
+			fmt.Sprintf("Stream %s's marker in user-mgmt-service couldn't be removed, so the Tiered Storage page still "+
 				"can't change its retention. Run destroy again to retry: %s", state.Stream.ValueString(),
 				markerErrorDetail(client.ManagedTypeRetentionPolicy, err)))
 	}

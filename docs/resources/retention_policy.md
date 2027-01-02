@@ -3,15 +3,15 @@
 page_title: "kloudfuse_retention_policy Resource - kloudfuse"
 subcategory: ""
 description: |-
-  A stream's retention: how long each retention class's data, per rollup resolution for METRICS, is kept before the Pinot controller deletes it. The classes come from the Helm chart's global.retentionPolicy: this resource sets their values, and can't add or remove a class. Declare one resource per stream you manage; changing stream replaces it. It manages the classes listed in rules; the stream's other classes keep their values. While Terraform manages a stream's retention it's locked: the Retention page can't change any of the stream's classes. Destroying the resource, or removing a rule from rules, stops managing the values and leaves them as they are (Kloudfuse has no way to put a class back to the chart's value); destroying also removes the lock.
-  Pinot's deletion guards apply a retention below the retention floor (1 day by default), or one that would delete a large part of a table in one run, only once it's confirmed, as the Retention page asks after its delete preview. An apply that needs a confirmation fails and says why; set confirm = true to save the change confirmed.
+  A stream's retention: how long each retention class's data, per rollup resolution for METRICS, is kept before the Pinot controller deletes it. The classes come from the Helm chart's global.retentionPolicy: this resource sets their values, and can't add or remove a class. Declare one resource per stream you manage; changing stream replaces it. It manages the classes listed in rules; the stream's other classes keep their values. While Terraform manages a stream's retention it's locked: the Tiered Storage page can't change any of the stream's classes. Destroying the resource, or removing a rule from rules, stops managing the values and leaves them as they are (Kloudfuse has no way to put a class back to the chart's value); destroying also removes the lock.
+  Pinot's deletion guards apply a retention below the retention floor (1 day by default), or one that would delete a large part of a table in one run, only once it's confirmed, as the Tiered Storage page asks after its delete preview. An apply that needs a confirmation fails and says why; set confirm = true to save the change confirmed.
 ---
 
 # kloudfuse_retention_policy (Resource)
 
-A stream's retention: how long each retention class's data, per rollup resolution for `METRICS`, is kept before the Pinot controller deletes it. The classes come from the Helm chart's `global.retentionPolicy`: this resource sets their values, and can't add or remove a class. Declare one resource per stream you manage; changing `stream` replaces it. It manages the classes listed in `rules`; the stream's other classes keep their values. While Terraform manages a stream's retention it's locked: the Retention page can't change any of the stream's classes. Destroying the resource, or removing a rule from `rules`, stops managing the values and leaves them as they are (Kloudfuse has no way to put a class back to the chart's value); destroying also removes the lock.
+A stream's retention: how long each retention class's data, per rollup resolution for `METRICS`, is kept before the Pinot controller deletes it. The classes come from the Helm chart's `global.retentionPolicy`: this resource sets their values, and can't add or remove a class. Declare one resource per stream you manage; changing `stream` replaces it. It manages the classes listed in `rules`; the stream's other classes keep their values. While Terraform manages a stream's retention it's locked: the Tiered Storage page can't change any of the stream's classes. Destroying the resource, or removing a rule from `rules`, stops managing the values and leaves them as they are (Kloudfuse has no way to put a class back to the chart's value); destroying also removes the lock.
 
-Pinot's deletion guards apply a retention below the retention floor (1 day by default), or one that would delete a large part of a table in one run, only once it's confirmed, as the Retention page asks after its delete preview. An apply that needs a confirmation fails and says why; set `confirm = true` to save the change confirmed.
+Pinot's deletion guards apply a retention below the retention floor (1 day by default), or one that would delete a large part of a table in one run, only once it's confirmed, as the Tiered Storage page asks after its delete preview. An apply that needs a confirmation fails and says why; set `confirm = true` to save the change confirmed.
 
 ## Example Usage
 
@@ -59,7 +59,7 @@ resource "kloudfuse_retention_policy" "traces" {
 
 ### Optional
 
-- `confirm` (Boolean) Saves this apply's changes as confirmed, as the Retention page's confirmation after its delete preview does: Pinot then applies a retention below the retention floor, or one that deletes a large part of a table. Set it only after the apply without it failed asking for a confirmation (the error shows what the change would delete), and set it back to `false` once applied, so a later change is checked again. It changes nothing on its own. Defaults to `false`.
+- `confirm` (Boolean) Saves this apply's changes as confirmed, as the Tiered Storage page's confirmation after its delete preview does: Pinot then applies a retention below the retention floor, or one that deletes a large part of a table. Set it only after the apply without it failed asking for a confirmation (the error shows what the change would delete), and set it back to `false` once applied, so a later change is checked again. It changes nothing on its own. Defaults to `false`.
 
 ### Read-Only
 
