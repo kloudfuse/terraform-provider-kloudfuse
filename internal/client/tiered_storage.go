@@ -23,7 +23,10 @@ const (
 )
 
 // ObjectStoreStreams are the ObjectStoreStream enum values, in enum order.
-var ObjectStoreStreams = []string{"LOGS", "LOGS_VIEWS", "METRICS", "TRACES", "EVENTS", "RUM", "AGENTIC"}
+// AGENT is the agent spans (kf_genai_traces) and AGENT_EVALUATIONS their
+// evaluations (kf_genai_evaluations): two policies, shown together under the
+// Tiered Storage page's Agent section.
+var ObjectStoreStreams = []string{"LOGS", "LOGS_VIEWS", "METRICS", "TRACES", "EVENTS", "RUM", "AGENT", "AGENT_EVALUATIONS"}
 
 const (
 	// ObjectStoreDefaultClass is a stream's default retention class, whose

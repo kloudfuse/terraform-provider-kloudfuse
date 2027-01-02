@@ -114,8 +114,9 @@ func (r *TieredStoragePolicyResource) Schema(ctx context.Context, req resource.S
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"stream": schema.StringAttribute{
-				MarkdownDescription: "The stream: `LOGS`, `LOGS_VIEWS`, `METRICS`, `TRACES`, `EVENTS`, `RUM` or `AGENTIC`. " +
-					"Changing it replaces the resource.",
+				MarkdownDescription: "The stream: `LOGS`, `LOGS_VIEWS`, `METRICS`, `TRACES`, `EVENTS`, `RUM`, `AGENT` (agent spans) " +
+					"or `AGENT_EVALUATIONS` (agent evaluations); the Tiered Storage page shows the last two under Agent, " +
+					"each with its own policy. Changing it replaces the resource.",
 				Required:      true,
 				Validators:    []validator.String{stringvalidator.OneOf(client.ObjectStoreStreams...)},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},

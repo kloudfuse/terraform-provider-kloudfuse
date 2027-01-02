@@ -399,7 +399,9 @@ func (c saveBeforeApplyCheck) CheckPlan(context.Context, plancheck.CheckPlanRequ
 }
 
 // Every stream can tier: a policy that moves data is accepted on any of
-// them, AGENTIC included.
+// them, the two agent streams included. AGENT (spans) and AGENT_EVALUATIONS
+// are separate policies: moving the resource from one to the other leaves
+// the first one's rules as they were.
 func TestTieredStoragePolicy_EveryStream(t *testing.T) {
 	ums := newFakeUMS(t)
 	resource.UnitTest(t, resource.TestCase{
@@ -407,13 +409,33 @@ func TestTieredStoragePolicy_EveryStream(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: tsPolicyConfig(ums.URL(), `
-  stream = "AGENTIC"
+  stream = "AGENT"
   rules  = [`+tsRule("7d")+`]`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(tsPolicyAddr, "paused", "false"),
 					checkTieredStorage(ums, func(s *fakeTieredStorage) error {
-						if got := storedRules(s, "AGENTIC"); got != "__kf_default/=7 DAYS" {
-							return fmt.Errorf("stored = %s", got)
+						if got := storedRules(s, "AGENT"); got != "__kf_default/=7 DAYS" {
+							return fmt.Errorf("AGENT stored = %s", got)
+						}
+						if got := storedRules(s, "AGENT_EVALUATIONS"); got != "(none stored)" {
+							return fmt.Errorf("AGENT_EVALUATIONS stored = %s", got)
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				Config: tsPolicyConfig(ums.URL(), `
+  stream = "AGENT_EVALUATIONS"
+  rules  = [`+tsRule("30d")+`]`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(tsPolicyAddr, "stream", "AGENT_EVALUATIONS"),
+					checkTieredStorage(ums, func(s *fakeTieredStorage) error {
+						if got := storedRules(s, "AGENT_EVALUATIONS"); got != "__kf_default/=30 DAYS" {
+							return fmt.Errorf("AGENT_EVALUATIONS stored = %s", got)
+						}
+						if got := storedRules(s, "AGENT"); got != "__kf_default/=7 DAYS" {
+							return fmt.Errorf("AGENT stored = %s", got)
 						}
 						return nil
 					}),
