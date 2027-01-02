@@ -144,7 +144,8 @@ func TestRetentionPolicy_MetricsAndUnlistedClasses(t *testing.T) {
 				),
 			},
 			{
-				// Drop the rollup rule, add gold and the 1800 s resolution (gold unchanged: nothing sent for it).
+				// Drop the rollup rule, add gold and the 1800 s resolution. gold is
+				// listed for the first time with the value it has: nothing is sent for it.
 				Config: rpConfig(ums.URL(), `
   stream = "METRICS"
   rules = [
@@ -163,7 +164,7 @@ func TestRetentionPolicy_MetricsAndUnlistedClasses(t *testing.T) {
 						for _, r := range s.lastRules {
 							sent = append(sent, r.Class+"/"+r.Resolution)
 						}
-						if strings.Join(sent, ",") != "__kf_default/1800,gold/" {
+						if strings.Join(sent, ",") != "__kf_default/1800" {
 							return fmt.Errorf("update sent %v", sent)
 						}
 						return nil
@@ -214,6 +215,56 @@ func TestRetentionPolicy_NoChangeWritesNothing(t *testing.T) {
 						return fmt.Errorf("%d setRetentionPolicies calls, want none", s.calls)
 					}
 					return wantStored("TRACES", "__kf_default/=30 DAYS")(s)
+				}),
+			},
+		},
+	})
+}
+
+// Listing a row for the first time with the value it already has sends
+// nothing: not without confirm while the controller can't compute a preview
+// (which would fail PREVIEW_UNAVAILABLE for a no-op), and not with
+// confirm = true (which would confirm a row nobody changed).
+func TestRetentionPolicy_NewlyListedUnchangedRowNotSent(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() { ums.retention().add("LOGS", "gold", "", 60) })
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: rpConfig(ums.URL(), `
+  stream = "LOGS"
+  rules  = [`+rpRule("", 7, "DAYS")+`]`)},
+			{
+				PreConfig: func() { ums.withConfig(func() { ums.retention().previewDown = true }) },
+				Config: rpConfig(ums.URL(), `
+  stream = "LOGS"
+  rules  = [`+rpRule("", 7, "DAYS")+`, `+rpRule("gold", 60, "DAYS")+`]`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rpAddr, plancheck.ResourceActionUpdate),
+				}},
+				Check: checkRetention(ums, func(s *fakeRetention) error {
+					if s.calls != 1 {
+						return fmt.Errorf("%d setRetentionPolicies calls, want only the create's", s.calls)
+					}
+					return wantStored("LOGS", "__kf_default/=7 DAYS, gold/=60 DAYS")(s)
+				}),
+			},
+			{
+				// Drop gold, then list it again with confirm = true: still nothing sent, nothing confirmed.
+				Config: rpConfig(ums.URL(), `
+  stream = "LOGS"
+  rules  = [`+rpRule("", 7, "DAYS")+`]`),
+			},
+			{
+				Config: rpConfig(ums.URL(), `
+  stream  = "LOGS"
+  confirm = true
+  rules   = [`+rpRule("", 7, "DAYS")+`, `+rpRule("gold", 60, "DAYS")+`]`),
+				Check: checkRetention(ums, func(s *fakeRetention) error {
+					if s.calls != 1 {
+						return fmt.Errorf("%d setRetentionPolicies calls, want only the create's", s.calls)
+					}
+					return wantStored("LOGS", "__kf_default/=7 DAYS, gold/=60 DAYS")(s)
 				}),
 			},
 		},
