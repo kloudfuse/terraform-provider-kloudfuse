@@ -2,27 +2,27 @@ package provider
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/kloudfuse/terraform-provider-kloudfuse/internal/client"
 )
 
-// The fake's Tiered Storage: config-mgmt-service's objectStorePolicies /
-// setObjectStorePolicy (defaults for a stream without a stored policy,
-// validation, the disabled-stream rule, expectNew / expectedUpdatedAt, a
+// The fake's Tiered Storage: config-mgmt-service's objectStoreTiering /
+// setObjectStoreTiering (defaults for a stream without a stored tiering,
+// validation, expectNew / expectedUpdatedAt, a
 // no-change save writing nothing, the lock) and objectStoreCache /
 // setObjectStoreCachePercent (the controller's bounds, null resetting to
 // the default, the lock).
 
 type fakeTieredStorage struct {
-	// stored is the saved policies by stream; a stream without one reads as
+	// stored is the saved tierings by stream; a stream without one reads as
 	// the defaults.
-	stored map[string]*client.ObjectStorePolicy
-	// disabled streams have object store off (enabled false).
-	disabled map[string]bool
-	// policyWrites counts saves that wrote.
-	policyWrites int
-	clock        int
+	stored map[string]*client.ObjectStoreTiering
+	// tieringWrites counts saves that wrote; lastInput is the last input.
+	tieringWrites int
+	lastInput     *client.ObjectStoreTieringInput
+	clock         int
 
 	percent     *float64
 	cacheWrites int
@@ -35,45 +35,104 @@ type fakeTieredStorage struct {
 
 func (f *fakeUMS) tieredStorage() *fakeTieredStorage {
 	return configState(f, "tieredStorage", func() *fakeTieredStorage {
-		return &fakeTieredStorage{stored: map[string]*client.ObjectStorePolicy{}, disabled: map[string]bool{}}
+		return &fakeTieredStorage{stored: map[string]*client.ObjectStoreTiering{}}
 	})
 }
 
-// policy is a stream's policy as objectStorePolicies returns it.
-func (s *fakeTieredStorage) policy(stream string) client.ObjectStorePolicy {
-	p := client.ObjectStorePolicy{Stream: stream, MinAge: "7d", MaxTasks: 4, QueryUseObjectStore: true}
+// tiering is a stream's tiering as objectStoreTiering returns it.
+func (s *fakeTieredStorage) tiering(stream string) client.ObjectStoreTiering {
+	t := client.ObjectStoreTiering{Stream: stream, MaxTasks: 4, Rules: []client.ObjectStoreTierRule{}}
 	if st := s.stored[stream]; st != nil {
-		p = *st
+		t = *st
+		t.Rules = append([]client.ObjectStoreTierRule{}, st.Rules...)
 	}
-	p.Enabled = !s.disabled[stream]
-	return p
+	return t
 }
 
-// save stores a policy as a UI save would, bumping updatedAt.
-func (s *fakeTieredStorage) save(p client.ObjectStorePolicy, by string) {
+// save stores a tiering as a UI save would, bumping updatedAt.
+func (s *fakeTieredStorage) save(t client.ObjectStoreTiering, by string) {
 	s.clock++
 	at := fmt.Sprintf("2026-12-16T10:00:%02d.000001Z", s.clock)
-	p.UpdatedAt, p.UpdatedBy = &at, &by
-	s.stored[p.Stream] = &p
+	t.UpdatedAt, t.UpdatedBy = &at, &by
+	if t.Rules == nil {
+		t.Rules = []client.ObjectStoreTierRule{}
+	}
+	sortTierRules(t.Rules)
+	s.stored[t.Stream] = &t
 }
 
-func strPtr(s string) *string { return &s }
+func sortTierRules(rules []client.ObjectStoreTierRule) {
+	sort.Slice(rules, func(i, j int) bool {
+		if rules[i].Class != rules[j].Class {
+			return rules[i].Class < rules[j].Class
+		}
+		return rules[i].Resolution < rules[j].Resolution
+	})
+}
+
+// fakeAgeUnits maps the spellings config-mgmt-service accepts to the stored
+// unit.
+var fakeAgeUnits = map[string]string{
+	"seconds": "SECONDS", "second": "SECONDS", "minutes": "MINUTES", "minute": "MINUTES",
+	"hours": "HOURS", "hour": "HOURS", "days": "DAYS", "day": "DAYS", "weeks": "WEEKS", "week": "WEEKS",
+	"months": "MONTHS", "month": "MONTHS", "years": "YEARS", "year": "YEARS",
+}
+
+func age(v int64, unit string) *client.ObjectStoreAge {
+	return &client.ObjectStoreAge{Value: v, Unit: unit}
+}
+
+// normalizeTierRules checks rules as config-mgmt-service's
+// NormalizeObjectStoreTierRules does, and returns them stored and sorted.
+func normalizeTierRules(stream string, in []client.ObjectStoreTierRule) ([]client.ObjectStoreTierRule, *configErr) {
+	out := make([]client.ObjectStoreTierRule, 0, len(in))
+	seen := map[[2]string]bool{}
+	for _, r := range in {
+		if r.Class != client.ObjectStoreDefaultClass {
+			return nil, &configErr{msg: fmt.Sprintf("unknown class %q: the classes are %s", r.Class, client.ObjectStoreDefaultClass)}
+		}
+		if r.Resolution != "" {
+			if stream != client.ObjectStoreStreamMetrics {
+				return nil, &configErr{msg: fmt.Sprintf("class %s: only metrics rules take a resolution, got %q", r.Class, r.Resolution)}
+			}
+			if !tierResolutionPattern.MatchString(r.Resolution) {
+				return nil, &configErr{msg: fmt.Sprintf("resolution %q is neither rollup nor a resolution in seconds", r.Resolution)}
+			}
+		}
+		k := [2]string{r.Class, r.Resolution}
+		if seen[k] {
+			return nil, &configErr{msg: fmt.Sprintf("class %s resolution %q has two rules", r.Class, r.Resolution)}
+		}
+		seen[k] = true
+		if r.ObjectStoreAfter != nil {
+			unit, ok := fakeAgeUnits[strings.ToLower(r.ObjectStoreAfter.Unit)]
+			if !ok || r.ObjectStoreAfter.Value < 0 {
+				return nil, &configErr{msg: fmt.Sprintf("bad objectStoreAfter %+v", *r.ObjectStoreAfter)}
+			}
+			r.ObjectStoreAfter = age(r.ObjectStoreAfter.Value, unit)
+		}
+		out = append(out, r)
+	}
+	sortTierRules(out)
+	return out, nil
+}
 
 func init() {
-	registerConfigOp("objectStorePolicies", func(f *fakeUMS, _ map[string]any, _ bool) (any, *configErr) {
+	registerConfigOp("objectStoreTiering", func(f *fakeUMS, _ map[string]any, _ bool) (any, *configErr) {
 		s := f.tieredStorage()
-		var out []client.ObjectStorePolicy
+		var out []client.ObjectStoreTiering
 		for _, st := range client.ObjectStoreStreams {
-			out = append(out, s.policy(st))
+			out = append(out, s.tiering(st))
 		}
 		return out, nil
 	})
-	registerConfigOp("setObjectStorePolicy", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
+	registerConfigOp("setObjectStoreTiering", func(f *fakeUMS, vars map[string]any, terraform bool) (any, *configErr) {
 		s := f.tieredStorage()
-		var in client.ObjectStorePolicyInput
+		var in client.ObjectStoreTieringInput
 		if err := decodeVar(vars, "input", &in); err != nil {
 			return nil, &configErr{msg: err.Error()}
 		}
+		s.lastInput = &in
 		valid := false
 		for _, st := range client.ObjectStoreStreams {
 			valid = valid || st == in.Stream
@@ -84,40 +143,33 @@ func init() {
 		if gerr := f.configLocked(client.ManagedTypeObjectStorePolicy, strings.ToLower(in.Stream), terraform); gerr != nil {
 			return nil, gerr
 		}
-		lo, ok := parsePeriod(in.MinAge)
-		if !ok || lo <= 0 {
-			return nil, &configErr{msg: fmt.Sprintf("minAge %q is not a period greater than zero", in.MinAge)}
-		}
-		if in.MaxAge != nil {
-			if hi, ok := parsePeriod(*in.MaxAge); !ok || hi <= lo {
-				return nil, &configErr{msg: fmt.Sprintf("maxAge %q must be greater than minAge %q", *in.MaxAge, in.MinAge)}
-			}
-		}
 		if in.MaxTasks < 1 {
 			return nil, &configErr{msg: "maxTasks must be at least 1"}
 		}
+		rules, gerr := normalizeTierRules(in.Stream, in.Rules)
+		if gerr != nil {
+			return nil, gerr
+		}
+		in.Rules = rules
 		if in.ExpectedUpdatedAt != nil && in.ExpectNew != nil && *in.ExpectNew {
 			return nil, &configErr{msg: "give expectedUpdatedAt or expectNew, not both"}
 		}
 		stored := s.stored[in.Stream]
 		if in.ExpectNew != nil && *in.ExpectNew && stored != nil {
-			return nil, &configErr{msg: "the policy was saved by someone else", code: "CONFLICT"}
+			return nil, &configErr{msg: "the tiering was saved by someone else", code: "CONFLICT"}
 		}
 		if in.ExpectedUpdatedAt != nil && (stored == nil || stored.UpdatedAt == nil || *stored.UpdatedAt != *in.ExpectedUpdatedAt) {
-			return nil, &configErr{msg: "the policy was saved by someone else since it was loaded", code: "CONFLICT"}
+			return nil, &configErr{msg: "the tiering was saved by someone else since it was loaded", code: "CONFLICT"}
 		}
-		cur := s.policy(in.Stream)
-		unchanged := stored != nil && samePolicy(&cur, in)
-		if s.disabled[in.Stream] && in.TargetMode != nil && !in.Paused && !unchanged {
-			return nil, &configErr{msg: fmt.Sprintf("object store is not enabled for stream %s", in.Stream)}
-		}
+		cur := s.tiering(in.Stream)
+		unchanged := stored != nil && sameTiering(&cur, in)
 		if unchanged {
 			return cur, nil
 		}
-		s.policyWrites++
-		s.save(client.ObjectStorePolicy{Stream: in.Stream, TargetMode: in.TargetMode, MinAge: in.MinAge, MaxAge: in.MaxAge,
-			MaxTasks: in.MaxTasks, Paused: in.Paused, QueryUseObjectStore: in.QueryUseObjectStore}, "terraform@example.com")
-		return s.policy(in.Stream), nil
+		s.tieringWrites++
+		s.save(client.ObjectStoreTiering{Stream: in.Stream, MaxTasks: in.MaxTasks, Paused: in.Paused, Rules: in.Rules},
+			"terraform@example.com")
+		return s.tiering(in.Stream), nil
 	})
 	registerConfigOp("objectStoreCache", func(f *fakeUMS, _ map[string]any, _ bool) (any, *configErr) {
 		s := f.tieredStorage()

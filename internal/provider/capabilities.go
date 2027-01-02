@@ -23,6 +23,26 @@ const (
 	kindDataSource = "data_source"
 )
 
+// schemaVersions are the server-side contract versions (capabilities'
+// schemaVersion) this provider implements, for the types not at 1. The
+// install bumps a type's version on an incompatible change, so any other
+// version is refused: an older one means the install predates what the
+// provider sends, a newer one that the provider predates the install.
+var schemaVersions = map[string]int{
+	// Version 2: tiering per retention class on segment format v4
+	// (setObjectStoreTiering). Version 1 (target mode and age window,
+	// setObjectStorePolicy) was never listed by any install.
+	"kloudfuse_tiered_storage_policy/" + kindResource: 2,
+}
+
+// schemaVersion is the contract version this provider implements for typ.
+func schemaVersion(typ, kind string) int {
+	if v, ok := schemaVersions[typ+"/"+kind]; ok {
+		return v
+	}
+	return 1
+}
+
 // checkInstall verifies, once per run, that the install supports the
 // provider. Called from the provider's Configure.
 func checkInstall(ctx context.Context, c *client.Client, diags *diag.Diagnostics) {
@@ -133,5 +153,14 @@ func requireAvailable(ctx context.Context, c *client.Client, typ, kind string, d
 		}
 		diags.AddError(fmt.Sprintf("%s isn't available on this install", typ),
 			fmt.Sprintf("Kloudfuse reports %s as unavailable: %s.", typ, reason))
+	case rc.SchemaVersion < schemaVersion(typ, kind):
+		diags.AddError(fmt.Sprintf("%s isn't supported by this Kloudfuse release", typ),
+			fmt.Sprintf("Kloudfuse %s offers %s (%s) at schema version %d; this provider needs version %d. Upgrade "+
+				"Kloudfuse to a release that offers it, or remove it from the configuration.",
+				caps.KfuseVersion, typ, kind, rc.SchemaVersion, schemaVersion(typ, kind)))
+	case rc.SchemaVersion > schemaVersion(typ, kind):
+		diags.AddError(fmt.Sprintf("Provider too old for %s on this Kloudfuse release", typ),
+			fmt.Sprintf("Kloudfuse %s offers %s (%s) at schema version %d; this provider implements version %d. "+
+				"Upgrade the Kloudfuse provider.", caps.KfuseVersion, typ, kind, rc.SchemaVersion, schemaVersion(typ, kind)))
 	}
 }

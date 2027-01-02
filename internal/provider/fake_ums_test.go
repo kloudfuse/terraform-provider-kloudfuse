@@ -64,6 +64,7 @@ type fakeUMS struct {
 	capsAPIVersion   int               // 0 = 1
 	capsUnavailable  map[string]string // type -> reason
 	capsOmit         map[string]bool   // types not listed at all
+	capsSchema       map[string]int    // type -> schemaVersion (default: the provider's)
 	lockMissing      bool              // no /rbac/managed-objects endpoint
 	capsRequestCount int
 
@@ -1463,7 +1464,7 @@ var allResourceTypes = []struct{ typ, kind string }{
 }
 
 // capabilitiesJSON builds a capabilities response.
-func capabilitiesJSON(apiVersion int, unavailable map[string]string, omit map[string]bool) []byte {
+func capabilitiesJSON(apiVersion int, unavailable map[string]string, omit map[string]bool, versions ...map[string]int) []byte {
 	if apiVersion == 0 {
 		apiVersion = 1
 	}
@@ -1472,7 +1473,13 @@ func capabilitiesJSON(apiVersion int, unavailable map[string]string, omit map[st
 		if omit[t.typ] {
 			continue
 		}
-		e := map[string]any{"type": t.typ, "kind": t.kind, "schemaVersion": 1, "available": true, "reason": nil}
+		version := schemaVersion(t.typ, t.kind)
+		for _, m := range versions {
+			if v, ok := m[t.typ]; ok {
+				version = v
+			}
+		}
+		e := map[string]any{"type": t.typ, "kind": t.kind, "schemaVersion": version, "available": true, "reason": nil}
 		if reason, ok := unavailable[t.typ]; ok {
 			e["available"], e["reason"] = false, reason
 		}
@@ -1494,7 +1501,7 @@ func (f *fakeUMS) serveCapabilities(w http.ResponseWriter) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(capabilitiesJSON(f.capsAPIVersion, f.capsUnavailable, f.capsOmit))
+	_, _ = w.Write(capabilitiesJSON(f.capsAPIVersion, f.capsUnavailable, f.capsOmit, f.capsSchema))
 }
 
 type fakeDashboard struct {

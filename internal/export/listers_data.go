@@ -211,13 +211,13 @@ func listRateControlPolicies(ctx context.Context, c *client.Client) ([]Object, e
 }
 
 func listTieredStoragePolicies(ctx context.Context, c *client.Client) ([]Object, error) {
-	ps, err := c.GetObjectStorePolicies(ctx)
+	ts, err := c.GetObjectStoreTierings(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Object, 0, len(ps))
-	for _, p := range ps {
-		out = append(out, Object{Type: "kloudfuse_tiered_storage_policy", ID: p.Stream, Label: p.Stream})
+	out := make([]Object, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, Object{Type: "kloudfuse_tiered_storage_policy", ID: t.Stream, Label: t.Stream})
 	}
 	return out, nil
 }
