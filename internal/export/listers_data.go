@@ -222,6 +222,25 @@ func listTieredStoragePolicies(ctx context.Context, c *client.Client) ([]Object,
 	return out, nil
 }
 
+// listRetentionPolicies lists one object per stream that has retention
+// rows.
+func listRetentionPolicies(ctx context.Context, c *client.Client) ([]Object, error) {
+	rows, err := c.ListRetentionPolicies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []Object
+	seen := map[string]bool{}
+	for _, r := range rows {
+		if seen[r.Stream] {
+			continue
+		}
+		seen[r.Stream] = true
+		out = append(out, Object{Type: "kloudfuse_retention_policy", ID: r.Stream, Label: r.Stream})
+	}
+	return out, nil
+}
+
 // singleton lists the one object of an install-wide resource type.
 func singleton(typ, id, label string) func(context.Context, *client.Client) ([]Object, error) {
 	return func(context.Context, *client.Client) ([]Object, error) {

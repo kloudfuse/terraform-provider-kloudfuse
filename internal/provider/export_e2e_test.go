@@ -888,6 +888,7 @@ resource "kloudfuse_tiered_storage_policy" "logs" {
 		"kloudfuse_rum_application", "kloudfuse_rum_custom_facet", "kloudfuse_llm_model_price", "kloudfuse_slo",
 		"kloudfuse_rate_control_policy", "kloudfuse_tiered_storage_policy",
 		"kloudfuse_log_parser_settings", "kloudfuse_archives", "kloudfuse_remap_config", "kloudfuse_tiered_storage_cache",
+		"kloudfuse_retention_policy",
 	} {
 		if !strings.Contains(imports, "to = "+typ+".") {
 			t.Errorf("imports.tf has no %s:\n%s", typ, imports)

@@ -9,7 +9,7 @@ import (
 )
 
 // The fake's retention: config-mgmt-service's retentionPolicies /
-// setRetentionPolicies. Rows come from the chart (every
+// setRetentionPolicies / retentionPreview. Rows come from the chart (every
 // stream's default class, 30 days; metrics' rollup too, 90 days); a save
 // sets values only (a missing or retired row is refused), checks each row's
 // expectedUpdatedAt, the lock, and, without confirm, whether a changed row
@@ -21,15 +21,17 @@ type fakeRetention struct {
 	order []string
 	clock int
 	// largeCut makes every changed row need a confirmation (a large cut);
-	// previewDown makes the save without confirm fail PREVIEW_UNAVAILABLE.
+	// previewDown makes the save without confirm fail PREVIEW_UNAVAILABLE and
+	// the preview fail.
 	largeCut    bool
 	previewDown bool
-	// writes counts rows saves wrote and calls the saves; lastRules and
-	// lastConfirm are the last save's input.
+	// writes counts saves that wrote a row; lastRules and lastConfirm are the
+	// last save's input; previews counts retentionPreview calls.
 	writes      int
 	calls       int
 	lastRules   []client.RetentionPolicyUpdate
 	lastConfirm bool
+	previews    int
 }
 
 func retentionFakeKey(stream, class, resolution string) string {
@@ -50,7 +52,7 @@ func (f *fakeUMS) retention() *fakeRetention {
 }
 
 // add inserts a row of days as the chart bootstrap would.
-func (s *fakeRetention) add(stream, class, resolution string, days int64) {
+func (s *fakeRetention) add(stream, class, resolution string, days int64) *client.RetentionPolicy {
 	s.clock++
 	k := retentionFakeKey(stream, class, resolution)
 	p := &client.RetentionPolicy{Stream: stream, Class: class, Name: class, IsDefault: class == client.ObjectStoreDefaultClass,
@@ -60,6 +62,7 @@ func (s *fakeRetention) add(stream, class, resolution string, days int64) {
 		s.order = append(s.order, k)
 	}
 	s.rows[k] = p
+	return p
 }
 
 // row returns a stored row, or nil.
@@ -199,5 +202,29 @@ func init() {
 			out = append(out, *p)
 		}
 		return out, nil
+	})
+	registerConfigOp("retentionPreview", func(f *fakeUMS, vars map[string]any, _ bool) (any, *configErr) {
+		s := f.retention()
+		s.previews++
+		if s.previewDown {
+			return nil, &configErr{msg: "the Pinot controller cannot compute the retention preview now"}
+		}
+		var in []client.RetentionRule
+		if err := decodeVar(vars, "rules", &in); err != nil {
+			return nil, &configErr{msg: err.Error()}
+		}
+		p := client.RetentionPreview{Added: client.RetentionPreviewDelta{Segments: 42, Bytes: 3 << 30}, Runs: 3, DeferredSegments: 12,
+			Rules: []client.RetentionPreviewRule{}}
+		for _, r := range in {
+			below, large := s.needsConfirmation(r.Value, r.Unit)
+			rule := client.RetentionPreviewRule{Stream: r.Stream, Class: r.Class, Resolution: r.Resolution, BelowFloor: below,
+				LargeCutTables: []string{}, ConfirmationNeeded: below || large}
+			if large {
+				rule.LargeCutTables = []string{"kf_logs_REALTIME"}
+			}
+			p.ConfirmationNeeded = p.ConfirmationNeeded || rule.ConfirmationNeeded
+			p.Rules = append(p.Rules, rule)
+		}
+		return p, nil
 	})
 }

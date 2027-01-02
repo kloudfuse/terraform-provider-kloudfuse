@@ -6,7 +6,7 @@ import (
 
 // Retention: config-mgmt-service's retention per stream, retention class and,
 // for metrics, rollup resolution (retention_policy.graphqls:
-// retentionPolicies and setRetentionPolicies). The chart's
+// retentionPolicies, setRetentionPolicies and retentionPreview). The chart's
 // global.retentionPolicy owns the classes; only the values are set here. The
 // Pinot controller's lifecycle manager deletes by them.
 
@@ -98,4 +98,58 @@ func (c *Client) SetRetentionPolicies(ctx context.Context, rules []RetentionPoli
 		return nil, err
 	}
 	return out, nil
+}
+
+// RetentionRule is a proposed retention for RetentionPreview.
+type RetentionRule struct {
+	Stream     string `json:"stream"`
+	Class      string `json:"class"`
+	Resolution string `json:"resolution"`
+	Value      int64  `json:"value"`
+	Unit       string `json:"unit"`
+}
+
+// RetentionPreviewDelta is segments and their bytes.
+type RetentionPreviewDelta struct {
+	Segments int64   `json:"segments"`
+	Bytes    float64 `json:"bytes"`
+}
+
+// RetentionPreviewRule is one proposed rule checked against Pinot's
+// deletion guards as if saved without a confirmation. Class and Resolution
+// name the rule; the stream is the preview's.
+type RetentionPreviewRule struct {
+	Stream             string   `json:"stream"`
+	Class              string   `json:"class"`
+	Resolution         string   `json:"resolution"`
+	BelowFloor         bool     `json:"belowFloor"`
+	LargeCutTables     []string `json:"largeCutTables"`
+	ConfirmationNeeded bool     `json:"confirmationNeeded"`
+}
+
+// RetentionPreview is what proposed rules would delete, summed over the
+// tables (the Pinot controller's snapshot).
+type RetentionPreview struct {
+	ConfirmationNeeded bool                   `json:"confirmationNeeded"`
+	Rules              []RetentionPreviewRule `json:"rules"`
+	Added              RetentionPreviewDelta  `json:"added"`
+	Spared             RetentionPreviewDelta  `json:"spared"`
+	DeferredSegments   int64                  `json:"deferredSegments"`
+	Runs               int64                  `json:"runs"`
+}
+
+// RetentionPreview asks for the delete preview of proposed rules. It writes
+// nothing, but is costly (the controller plans every table) and may take up
+// to 2 minutes.
+func (c *Client) RetentionPreview(ctx context.Context, rules []RetentionRule) (*RetentionPreview, error) {
+	var out RetentionPreview
+	ctx = context.WithValue(ctx, longRequestKey{}, true)
+	err := c.ConfigGraphQL(ctx, `mutation($rules: [RetentionRuleInput!]!) { retentionPreview(rules: $rules) { `+
+		`confirmationNeeded rules { stream class resolution belowFloor largeCutTables confirmationNeeded } `+
+		`added { segments bytes } spared { segments bytes } deferredSegments runs } }`,
+		map[string]any{"rules": rules}, "retentionPreview", &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
