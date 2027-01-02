@@ -82,6 +82,7 @@ var listers = []lister{
 	{typ: "kloudfuse_rate_control_policy", file: installFile, list: listRateControlPolicies},
 	{typ: "kloudfuse_tiered_storage_policy", file: installFile, list: listTieredStoragePolicies},
 	{typ: "kloudfuse_tiered_storage_cache", file: installFile, list: singleton("kloudfuse_tiered_storage_cache", "default", "tiered storage cache")},
+	{typ: "kloudfuse_retention_policy", file: installFile, list: listRetentionPolicies},
 }
 
 // SupportedTypes returns the resource types the exporter can list.

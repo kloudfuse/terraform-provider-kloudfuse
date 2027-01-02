@@ -1,11 +1,16 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -258,8 +263,8 @@ func TestRetentionPolicy_UnknownAndRetiredClasses(t *testing.T) {
 	})
 }
 
-// A change below the floor fails with a diagnostic that says why and asks
-// for confirm = true; with it, the change saves confirmed.
+// A change below the floor fails with a diagnostic that says why, shows the
+// preview and asks for confirm = true; with it, the change saves confirmed.
 func TestRetentionPolicy_ConfirmationNeeded(t *testing.T) {
 	ums := newFakeUMS(t)
 	resource.UnitTest(t, resource.TestCase{
@@ -269,7 +274,7 @@ func TestRetentionPolicy_ConfirmationNeeded(t *testing.T) {
 				Config: rpConfig(ums.URL(), `
   stream = "RUM"
   rules  = [`+rpRule("", 12, "HOURS")+`]`),
-				ExpectError: regexp.MustCompile(`(?s)Retention change needs a confirmation.*rum/__kf_default/\s+is\s+below\s+the\s+retention\s+floor.*set\s+confirm\s+=\s+true`),
+				ExpectError: regexp.MustCompile(`(?s)Retention change needs a confirmation.*rum/__kf_default/\s+is\s+below\s+the\s+retention\s+floor.*deletes\s+42\s+segments\s+\(3\.0\s+GiB\).*over\s+3\s+runs.*set\s+confirm\s+=\s+true`),
 			},
 			{
 				// The failed create saved nothing and took no lock.
@@ -457,4 +462,92 @@ func TestRetentionPolicy_NotOffered(t *testing.T) {
 			ExpectError: regexp.MustCompile(`kloudfuse_retention_policy isn't supported by this Kloudfuse release`),
 		}},
 	})
+}
+
+// rpPlanner calls the resource's ModifyPlan directly, against ums.
+type rpPlanner struct {
+	r         *RetentionPolicyResource
+	sr        fwresource.SchemaResponse
+	typ       tftypes.Object
+	rulesType tftypes.Set
+}
+
+func newRPPlanner(t *testing.T, ums *fakeUMS) *rpPlanner {
+	t.Helper()
+	c, err := client.New(client.Config{URL: ums.URL(), Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &rpPlanner{r: &RetentionPolicyResource{client: c}}
+	p.r.Schema(context.Background(), fwresource.SchemaRequest{}, &p.sr)
+	p.typ, _ = p.sr.Schema.Type().TerraformType(context.Background()).(tftypes.Object)
+	p.rulesType, _ = p.typ.AttributeTypes["rules"].(tftypes.Set)
+	return p
+}
+
+func (p *rpPlanner) rule(class string, value int, unit string) tftypes.Value {
+	return tftypes.NewValue(p.rulesType.ElementType, map[string]tftypes.Value{
+		"class": tftypes.NewValue(tftypes.String, class), "resolution": tftypes.NewValue(tftypes.String, nil),
+		"value": tftypes.NewValue(tftypes.Number, value), "unit": tftypes.NewValue(tftypes.String, unit)})
+}
+
+// value is stream LOGS with every value known.
+func (p *rpPlanner) value(confirm bool, rules ...tftypes.Value) tftypes.Value {
+	const stream = "LOGS"
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	return objValue(p.typ, map[string]tftypes.Value{
+		"id": str(stream), "stream": str(stream), "confirm": tftypes.NewValue(tftypes.Bool, confirm),
+		"managed": tftypes.NewValue(tftypes.Bool, true), "rules": tftypes.NewValue(p.rulesType, rules),
+	})
+}
+
+func (p *rpPlanner) plan(state, plan tftypes.Value) diag.Diagnostics {
+	req := fwresource.ModifyPlanRequest{
+		State: tfsdk.State{Schema: p.sr.Schema, Raw: state},
+		Plan:  tfsdk.Plan{Schema: p.sr.Schema, Raw: plan},
+	}
+	resp := fwresource.ModifyPlanResponse{Plan: req.Plan}
+	p.r.ModifyPlan(context.Background(), req, &resp)
+	return resp.Diagnostics
+}
+
+// warnings are diags' warnings as "summary: detail".
+func warnings(t *testing.T, diags diag.Diagnostics) []string {
+	t.Helper()
+	var out []string
+	for _, d := range diags {
+		if d.Severity() == diag.SeverityError {
+			t.Errorf("error %s: %s", d.Summary(), d.Detail())
+			continue
+		}
+		out = append(out, d.Summary()+": "+d.Detail())
+	}
+	return out
+}
+
+// A create warns which stored values it changes; confirm = true warns what
+// it confirms; a retired class kept unchanged warns to remove it.
+func TestRetentionPolicy_PlanWarnings(t *testing.T) {
+	ums := newFakeUMS(t)
+	ums.withConfig(func() { ums.retention().add("LOGS", "bronze", "", 10).Retired = true })
+	p := newRPPlanner(t, ums)
+	null := tftypes.NewValue(p.typ, nil)
+
+	got := warnings(t, p.plan(null, p.value(false, p.rule(client.ObjectStoreDefaultClass, 7, "DAYS"))))
+	if len(got) != 1 || !strings.Contains(got[0], "Creating this resource changes retention") ||
+		!strings.Contains(got[0], "class __kf_default (the stream's data): 30 DAYS -> 7 DAYS") {
+		t.Errorf("create warnings = %q", got)
+	}
+	// A create that changes nothing doesn't warn.
+	if got := warnings(t, p.plan(null, p.value(false, p.rule(client.ObjectStoreDefaultClass, 30, "DAYS")))); len(got) != 0 {
+		t.Errorf("no-change create warnings = %q", got)
+	}
+
+	state := p.value(false, p.rule(client.ObjectStoreDefaultClass, 30, "DAYS"), p.rule("bronze", 10, "DAYS"))
+	got = warnings(t, p.plan(state, p.value(true, p.rule(client.ObjectStoreDefaultClass, 12, "HOURS"), p.rule("bronze", 10, "DAYS"))))
+	joined := strings.Join(got, "\n")
+	if len(got) != 2 || !strings.Contains(joined, "Retention changes saved as confirmed: confirm = true saves stream LOGS's changes (class __kf_default (the stream's data): 30 DAYS -> 12 HOURS)") ||
+		!strings.Contains(joined, "Retired retention class: Stream LOGS's retention class bronze (the stream's data) is retired") {
+		t.Errorf("update warnings = %q", got)
+	}
 }

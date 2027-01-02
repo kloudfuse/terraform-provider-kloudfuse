@@ -235,7 +235,8 @@ func (r *RetentionPolicyResource) Configure(ctx context.Context, req resource.Co
 }
 
 // ModifyPlan checks each rule against the stream's stored rows: a class (or
-// resolution) the chart doesn't define, or a retired one, can't be set.
+// resolution) the chart doesn't define, or a retired one, can't be set. A
+// create warns which values it changes, and confirm warns what it confirms.
 func (r *RetentionPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -266,7 +267,7 @@ func (r *RetentionPolicyResource) ModifyPlan(ctx context.Context, req resource.M
 	for _, p := range live {
 		rows[retentionRowKey(p)] = p
 	}
-	var retiredKept []string
+	var changes, retiredKept []string
 	for _, rule := range rules {
 		row, ok := rows[rule.key()]
 		if !ok {
@@ -287,7 +288,10 @@ func (r *RetentionPolicyResource) ModifyPlan(ctx context.Context, req resource.M
 				fmt.Sprintf("Stream %s's retention %s is retired: the Helm chart no longer defines it, so it can't be "+
 					"changed (Pinot still applies %d %s to the segments stamped with it). Remove its rule.",
 					stream, describeRetentionRow(row.Class, row.Resolution), row.Value, row.Unit))
+			continue
 		}
+		changes = append(changes, fmt.Sprintf("%s: %d %s -> %d %s", describeRetentionRow(row.Class, row.Resolution),
+			row.Value, row.Unit, rule.Value.ValueInt64(), rule.Unit.ValueString()))
 	}
 	if resp.Diagnostics.HasError() {
 		return
@@ -296,6 +300,20 @@ func (r *RetentionPolicyResource) ModifyPlan(ctx context.Context, req resource.M
 		resp.Diagnostics.AddAttributeWarning(path.Root("rules"), "Retired retention class",
 			fmt.Sprintf("Stream %s's retention %s is retired: the Helm chart no longer defines it, and it can't be "+
 				"changed. Remove its rule from the configuration.", stream, strings.Join(retiredKept, ", ")))
+	}
+	if len(changes) == 0 {
+		return
+	}
+	if req.State.Raw.IsNull() {
+		resp.Diagnostics.AddAttributeWarning(path.Root("rules"), "Creating this resource changes retention",
+			fmt.Sprintf("Stream %s's stored retention differs from the configuration, so this apply changes it: %s. "+
+				"A shorter retention deletes the older data for good.", stream, strings.Join(changes, "; ")))
+	}
+	if plan.Confirm.ValueBool() {
+		resp.Diagnostics.AddAttributeWarning(path.Root("confirm"), "Retention changes saved as confirmed",
+			fmt.Sprintf("confirm = true saves stream %s's changes (%s) as confirmed: Pinot applies them even below the "+
+				"retention floor or when they delete a large part of a table. Set confirm back to false after this "+
+				"apply.", stream, strings.Join(changes, "; ")))
 	}
 }
 
@@ -419,7 +437,7 @@ func (r *RetentionPolicyResource) write(ctx context.Context, stream string, chan
 	}
 	saved, err := r.client.SetRetentionPolicies(ctx, changes, confirm)
 	if err != nil {
-		writeRetentionError(stream, err, diags)
+		r.writeError(ctx, stream, changes, err, diags)
 		return false
 	}
 	for _, p := range saved {
@@ -428,8 +446,8 @@ func (r *RetentionPolicyResource) write(ctx context.Context, stream string, chan
 	return true
 }
 
-// writeRetentionError explains a failed setRetentionPolicies.
-func writeRetentionError(stream string, err error, diags *diag.Diagnostics) {
+// writeError explains a failed setRetentionPolicies.
+func (r *RetentionPolicyResource) writeError(ctx context.Context, stream string, changes []client.RetentionPolicyUpdate, err error, diags *diag.Diagnostics) {
 	var gerr *client.ConfigGraphQLError
 	code := ""
 	if errors.As(err, &gerr) {
@@ -438,10 +456,10 @@ func writeRetentionError(stream string, err error, diags *diag.Diagnostics) {
 	switch {
 	case code == client.RetentionCodeConfirmationNeeded:
 		diags.AddAttributeError(path.Root("confirm"), "Retention change needs a confirmation",
-			fmt.Sprintf("Kloudfuse didn't save stream %s's retention: %s.\n\nPinot applies a retention below the "+
+			fmt.Sprintf("Kloudfuse didn't save stream %s's retention: %s.%s\n\nPinot applies a retention below the "+
 				"retention floor, or one that deletes a large part of a table in one run, only once it's confirmed. If "+
 				"the change is what you want, set confirm = true and apply again, then set it back to false.",
-				stream, strings.TrimSuffix(err.Error(), ".")))
+				stream, strings.TrimSuffix(err.Error(), "."), r.previewSummary(ctx, changes)))
 	case code == client.RetentionCodePreviewUnavailable:
 		diags.AddError("Couldn't check whether the retention change needs a confirmation",
 			fmt.Sprintf("Kloudfuse didn't save stream %s's retention, because the Pinot controller couldn't say what "+
@@ -454,6 +472,42 @@ func writeRetentionError(stream string, err error, diags *diag.Diagnostics) {
 	default:
 		diags.AddError("Failed to save the retention policy", tieredStorageWriteError(err))
 	}
+}
+
+// previewSummary is the delete preview of the changes, in a sentence, or ""
+// when it can't be read (the error already says what needs confirming).
+func (r *RetentionPolicyResource) previewSummary(ctx context.Context, changes []client.RetentionPolicyUpdate) string {
+	rules := make([]client.RetentionRule, len(changes))
+	for i, c := range changes {
+		rules[i] = client.RetentionRule{Stream: c.Stream, Class: c.Class, Resolution: c.Resolution, Value: c.Value, Unit: c.Unit}
+	}
+	p, err := r.client.RetentionPreview(ctx, rules)
+	if err != nil {
+		return ""
+	}
+	s := fmt.Sprintf("\n\nThe delete preview: the change deletes %d segments (%s) the current retention keeps",
+		p.Added.Segments, formatBytes(p.Added.Bytes))
+	if p.Spared.Segments > 0 {
+		s += fmt.Sprintf(", and keeps %d (%s) it deletes", p.Spared.Segments, formatBytes(p.Spared.Bytes))
+	}
+	if p.Runs > 1 {
+		s += fmt.Sprintf("; Pinot deletes them over %d runs (%d segments after the first)", p.Runs, p.DeferredSegments)
+	}
+	return s + "."
+}
+
+// formatBytes is n bytes in binary units, e.g. 1.5 GiB.
+func formatBytes(n float64) string {
+	units := []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB"}
+	i := 0
+	for n >= 1024 && i < len(units)-1 {
+		n /= 1024
+		i++
+	}
+	if i == 0 {
+		return fmt.Sprintf("%.0f B", n)
+	}
+	return fmt.Sprintf("%.1f %s", n, units[i])
 }
 
 func (r *RetentionPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
